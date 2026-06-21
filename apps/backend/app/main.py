@@ -851,7 +851,12 @@ nslookup api.ulukman.top >/dev/null 2>&1 && DNS_OK=true || DNS_OK=false
 PAYLOAD="{{\"token\":\"$TOKEN\",\"hostname\":\"$HOSTNAME\",\"model\":\"$MODEL\",\"board\":\"$BOARD\",\"architecture\":\"$ARCH\",\"openwrt_version\":\"$OPENWRT_VERSION\",\"kernel_version\":\"$KERNEL\",\"external_ip\":\"$EXTERNAL_IP\",\"default_route\":\"$DEFAULT_ROUTE\",\"wan_interface\":\"$WAN_INTERFACE\",\"has_podkop\":$HAS_PODKOP,\"podkop_status\":\"$PODKOP_STATUS\",\"has_wget\":$HAS_WGET,\"has_curl\":$HAS_CURL,\"has_jq\":$HAS_JQ,\"has_uci\":$HAS_UCI,\"overlay_free_kb\":\"$OVERLAY_FREE_KB\",\"dns_ok\":$DNS_OK,\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)\"}}"
 echo "Sending audit to $API_BASE"
 RESP="$(wget -qO- -T 30 --header='Content-Type: application/json' --post-data="$PAYLOAD" "$API_BASE/api/router/enroll" 2>/dev/null || true)"
-echo "$RESP" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"' && echo "Backend accepted enrollment." || echo "Backend enrollment failed or returned unexpected response."
+if echo "$RESP" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+  echo "Backend accepted enrollment."
+else
+  echo "Backend enrollment failed or returned unexpected response."
+  echo "$RESP" | sed 's/"agent_token":"[^"]*"/"agent_token":"***"/g'
+fi
 if [ "$HAS_PODKOP" = "0" ]; then
   echo "Podkop not installed. Router enrolled as podkop_missing. Install Podkop manually and rerun audit/enrollment."
   exit 0
