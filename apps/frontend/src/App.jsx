@@ -342,7 +342,9 @@ function BackupsPage({ backupStatus }) {
       <div className="status-row"><span>gdrive remote configured</span><Badge tone={backupStatus?.gdrive_remote_configured ? 'ok' : 'warn'}>{String(backupStatus?.gdrive_remote_configured)}</Badge></div>
       <div className="status-row"><span>restic installed</span><Badge tone={backupStatus?.restic_installed ? 'ok' : 'warn'}>{String(backupStatus?.restic_installed)}</Badge></div>
       <div className="status-row"><span>RESTIC_PASSWORD present</span><Badge tone={backupStatus?.restic_password_present ? 'ok' : 'warn'}>{String(backupStatus?.restic_password_present)}</Badge></div>
+      <div className="status-row"><span>restic repository initialized</span><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{String(backupStatus?.restic_repository_initialized)}</Badge></div>
       <div className="status-row"><span>Status</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.status}</Badge></div>
+      {backupStatus?.restic_error && <p className="error">restic: {backupStatus.restic_error}</p>}
       <h3>Google Drive about</h3>
       <pre>{backupStatus?.remote_about || 'Нет данных'}</pre>
       <h3>Если OAuth отсутствует</h3>
