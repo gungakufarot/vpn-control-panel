@@ -20,3 +20,7 @@ backup/
 backups/
 postgres-data/
 redis-data/
+node_modules/
+dist/
+apps/frontend/node_modules/
+apps/frontend/dist/
