@@ -100,6 +100,7 @@ ALTER TABLE stealthsurf_accounts ADD COLUMN IF NOT EXISTS api_status TEXT NOT NU
 ALTER TABLE stealthsurf_accounts ADD COLUMN IF NOT EXISTS last_sync_at TIMESTAMPTZ;
 ALTER TABLE stealthsurf_accounts ADD COLUMN IF NOT EXISTS renewal_responsible TEXT NOT NULL DEFAULT 'me';
 ALTER TABLE stealthsurf_accounts ADD COLUMN IF NOT EXISTS payment_flow TEXT NOT NULL DEFAULT 'client_pays_me';
+ALTER TABLE stealthsurf_accounts ADD COLUMN IF NOT EXISTS notes TEXT;
 UPDATE stealthsurf_accounts SET label = title WHERE label IS NULL;
 
 CREATE TABLE IF NOT EXISTS stealthsurf_locations (
