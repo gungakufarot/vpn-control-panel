@@ -127,7 +127,7 @@ ALTER TABLE vpn_configs ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
 UPDATE vpn_configs SET stealthsurf_config_id = external_config_id WHERE stealthsurf_config_id IS NULL AND external_config_id IS NOT NULL;
 UPDATE vpn_configs SET title = coalesce(protocol, 'VPN Config') || ' ' || substring(id::text from 1 for 8) WHERE title IS NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_vpn_configs_account_config ON vpn_configs(stealthsurf_account_id, stealthsurf_config_id) WHERE stealthsurf_account_id IS NOT NULL AND stealthsurf_config_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vpn_configs_account_config ON vpn_configs(stealthsurf_account_id, stealthsurf_config_id);
 
 CREATE TABLE IF NOT EXISTS enrollment_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
