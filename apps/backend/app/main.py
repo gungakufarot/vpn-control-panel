@@ -1247,14 +1247,20 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     restic_repository_initialized = False
     restic_error = None
     if gdrive_configured:
-        proc = subprocess.run(["rclone", "about", "gdrive:"], capture_output=True, text=True, timeout=20)
-        about = proc.stdout if proc.returncode == 0 else proc.stderr
+        try:
+            proc = subprocess.run(["rclone", "about", "gdrive:"], capture_output=True, text=True, timeout=20)
+            about = proc.stdout if proc.returncode == 0 else proc.stderr
+        except subprocess.TimeoutExpired:
+            about = "rclone about timed out"
     if restic_installed and gdrive_configured and settings.restic_password:
         env = {**os.environ, "RESTIC_PASSWORD": settings.restic_password}
-        proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots"], capture_output=True, text=True, timeout=30, env=env)
-        restic_repository_initialized = proc.returncode == 0
-        if proc.returncode != 0:
-            restic_error = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else "restic_snapshots_failed"
+        try:
+            proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots"], capture_output=True, text=True, timeout=30, env=env)
+            restic_repository_initialized = proc.returncode == 0
+            if proc.returncode != 0:
+                restic_error = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else "restic_snapshots_failed"
+        except subprocess.TimeoutExpired:
+            restic_error = "restic snapshots timed out"
     last_backup = query_one("select * from backups order by created_at desc limit 1")
     prerequisites_ready = rclone_installed and restic_installed and gdrive_configured and bool(settings.restic_password)
     if not prerequisites_ready:
