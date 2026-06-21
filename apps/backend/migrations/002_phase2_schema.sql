@@ -83,8 +83,10 @@ ALTER TABLE routers ADD COLUMN IF NOT EXISTS kernel_version TEXT;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS agent_version TEXT;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS agent_token_hash TEXT;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new';
+ALTER TABLE routers ADD COLUMN IF NOT EXISTS current_external_ip INET;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS current_wan_interface TEXT;
 UPDATE routers SET name = hostname WHERE name IS NULL AND hostname IS NOT NULL;
+UPDATE routers SET current_external_ip = external_ip WHERE current_external_ip IS NULL AND external_ip IS NOT NULL;
 
 ALTER TABLE router_channel_bindings ADD COLUMN IF NOT EXISTS wan_interface TEXT;
 ALTER TABLE router_channel_bindings ADD COLUMN IF NOT EXISTS is_primary BOOLEAN NOT NULL DEFAULT true;
