@@ -848,9 +848,27 @@ EXTERNAL_IP="$(wget -qO- -T 15 https://api.ipify.org 2>/dev/null || true)"
 DEFAULT_ROUTE="$(ip route 2>/dev/null | awk '/^default/ {{print; exit}}')"
 WAN_INTERFACE="$(ip route 2>/dev/null | awk '/^default/ {{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}}')"
 nslookup api.ulukman.top >/dev/null 2>&1 && DNS_OK=true || DNS_OK=false
-PAYLOAD="{{\"token\":\"$TOKEN\",\"hostname\":\"$HOSTNAME\",\"model\":\"$MODEL\",\"board\":\"$BOARD\",\"architecture\":\"$ARCH\",\"openwrt_version\":\"$OPENWRT_VERSION\",\"kernel_version\":\"$KERNEL\",\"external_ip\":\"$EXTERNAL_IP\",\"default_route\":\"$DEFAULT_ROUTE\",\"wan_interface\":\"$WAN_INTERFACE\",\"has_podkop\":$HAS_PODKOP,\"podkop_status\":\"$PODKOP_STATUS\",\"has_wget\":$HAS_WGET,\"has_curl\":$HAS_CURL,\"has_jq\":$HAS_JQ,\"has_uci\":$HAS_UCI,\"overlay_free_kb\":\"$OVERLAY_FREE_KB\",\"dns_ok\":$DNS_OK,\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)\"}}"
+PAYLOAD="token=$TOKEN
+hostname=$HOSTNAME
+model=$MODEL
+board=$BOARD
+architecture=$ARCH
+openwrt_version=$OPENWRT_VERSION
+kernel_version=$KERNEL
+external_ip=$EXTERNAL_IP
+default_route=$DEFAULT_ROUTE
+wan_interface=$WAN_INTERFACE
+has_podkop=$HAS_PODKOP
+podkop_status=$PODKOP_STATUS
+has_wget=$HAS_WGET
+has_curl=$HAS_CURL
+has_jq=$HAS_JQ
+has_uci=$HAS_UCI
+overlay_free_kb=$OVERLAY_FREE_KB
+dns_ok=$DNS_OK
+timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)"
 echo "Sending audit to $API_BASE"
-RESP="$(wget -qO- -T 30 --header='Content-Type: application/json' --post-data="$PAYLOAD" "$API_BASE/api/router/enroll" 2>/dev/null || true)"
+RESP="$(wget -qO- -T 30 --header='Content-Type: text/plain' --post-data="$PAYLOAD" "$API_BASE/api/router/enroll" 2>/dev/null || true)"
 if echo "$RESP" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
   echo "Backend accepted enrollment."
 else
@@ -881,8 +899,26 @@ def install_placeholder() -> PlainTextResponse:
     return PlainTextResponse("Use /i/{token}. Phase 2 installer is audit-only and does not install Podkop.\n")
 
 
+async def parse_router_payload(request: Request) -> dict[str, Any]:
+    body = await request.body()
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        try:
+            return json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="invalid_json_payload") from exc
+    payload: dict[str, Any] = {}
+    for line in body.decode("utf-8", errors="replace").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        payload[key.strip()] = value.strip()
+    return payload
+
+
 @app.post("/api/router/enroll")
-def router_enroll(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+async def router_enroll(request: Request) -> dict[str, Any]:
+    payload = await parse_router_payload(request)
     token = payload.get("token")
     if not token:
         raise HTTPException(status_code=400, detail="token_required")
@@ -892,7 +928,7 @@ def router_enroll(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     )
     if not token_row:
         raise HTTPException(status_code=401, detail="invalid_or_expired_token")
-    podkop_status = payload.get("podkop_status") or ("podkop_installed" if payload.get("has_podkop") else "podkop_missing")
+    podkop_status = payload.get("podkop_status") or ("podkop_installed" if str(payload.get("has_podkop")).lower() in {"1", "true", "yes"} else "podkop_missing")
     router_status = "podkop_missing" if podkop_status == "podkop_missing" else "waiting_config"
     agent_token = py_secrets.token_urlsafe(32)
     data = {
