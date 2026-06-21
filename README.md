@@ -9,6 +9,7 @@ Minimal Phase 1 server bootstrap for a centralized OpenWrt/Podkop and StealthSur
 - Frontend login/dashboard skeleton.
 - Initial database schema for Phase 2 enrollment work.
 - rclone preparation docs only; production backups are not enabled yet.
+- restic+rclone backup scripts prepared; daily timer is not enabled yet.
 
 ## Safety
 

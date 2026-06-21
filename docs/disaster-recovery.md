@@ -8,20 +8,33 @@ Phase 1 does not change DNS records.
 
 ## Backup Strategy
 
-Use server-side rclone with Google Drive after manual OAuth authorization.
+Use server-side rclone with Google Drive and restic encryption after manual OAuth authorization.
 
-Recommended remote:
+Recommended restic repository:
 
 ```text
-gdrive:control-panel-backups/<hostname>/
+rclone:gdrive:control-panel-backups
 ```
 
 Recommended contents:
 
 - PostgreSQL dump.
-- Project deployment files excluding `.env` and `.git`.
-- Docker volume snapshots when needed.
+- `/opt/vpn-control-panel/.env`.
+- `/opt/vpn-control-panel/secrets/app_master_key`.
+- Docker Compose and Caddy config.
+- Migration files and docs.
+- Current git commit hash.
 - Checksums.
+
+Because restic encrypts the repository, `.env` and `app_master_key` may be included inside backups. They must still never be committed to git.
+
+Required external secret:
+
+```text
+RESTIC_PASSWORD
+```
+
+The user must store this outside the server. Without it, encrypted backups cannot be restored.
 
 ## rclone OAuth Steps
 
@@ -52,3 +65,23 @@ Never commit `rclone.conf`.
 5. Restore PostgreSQL dump.
 6. Start backend, frontend, and Caddy.
 7. Verify `https://health.ulukman.top/health`.
+
+## Timeweb DNS Dry Run
+
+Use `scripts/timeweb-dns-dry-run.sh` to compare the current server public IP with `auto.ulukman.top` in Timeweb.
+
+Dry-run only:
+
+```bash
+TIMEWEB_API_TOKEN=... scripts/timeweb-dns-dry-run.sh
+```
+
+The script does not change DNS by default. The `--apply` path is intentionally guarded and should only be completed in a confirmed maintenance window.
+
+## Must Be Stored Outside The Server
+
+- `RESTIC_PASSWORD`.
+- Google account access for `gdrive:`.
+- Timeweb API token.
+- GitHub access.
+- Server SSH key.
