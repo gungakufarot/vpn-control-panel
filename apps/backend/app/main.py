@@ -828,8 +828,8 @@ fi
 . /etc/openwrt_release 2>/dev/null || true
 HOSTNAME="$(hostname 2>/dev/null || echo OpenWrt)"
 BOARD_JSON="$(ubus call system board 2>/dev/null || echo '{{}}')"
-MODEL="$(echo "$BOARD_JSON" | sed -n 's/.*"model"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-BOARD="$(echo "$BOARD_JSON" | sed -n 's/.*"board_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+MODEL="$(echo "$BOARD_JSON" | sed -n 's/.*"model"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)"
+BOARD="$(echo "$BOARD_JSON" | sed -n 's/.*"board_name"[[:space:]]*:[[:space:]]*"\\([^"]*\\)".*/\\1/p' | head -n 1)"
 KERNEL="$(uname -r 2>/dev/null || true)"
 ARCH="$(uname -m 2>/dev/null || true)"
 OPENWRT_VERSION="${{DISTRIB_RELEASE:-unknown}}"
