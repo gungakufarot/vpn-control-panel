@@ -15,7 +15,6 @@ api.ulukman.top {
 
 install.ulukman.top {
     encode zstd gzip
-    rewrite * /install
     reverse_proxy backend:8000
 }
 

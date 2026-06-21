@@ -7,6 +7,8 @@ id_rsa*
 id_ed25519*
 rclone.conf
 secrets.*
+secrets/
+runtime/
 *.log
 logs/
 *.backup

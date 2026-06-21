@@ -1,40 +1,242 @@
-from datetime import UTC, datetime
-from typing import Any
+from __future__ import annotations
 
+import base64
+import hashlib
+import json
+import os
+import secrets as py_secrets
+import subprocess
+import uuid
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterable
+
+import bcrypt
+import httpx
 import psycopg
 import redis
-from fastapi import FastAPI, Request, status
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     app_name: str = "vpn-control-panel"
-    app_version: str = "0.1.0-phase1"
-    phase: str = "1"
+    app_version: str = "0.2.0-phase2"
+    phase: str = "2"
     database_url: str
     redis_url: str
     cors_origins: str = ""
+    session_cookie_name: str = "vcp_session"
+    session_cookie_domain: str | None = ".ulukman.top"
+    session_cookie_secure: bool = True
+    app_master_key_path: str = "/run/app-secrets/app_master_key"
+    admin_email: str | None = None
+    admin_password: str | None = None
+    backup_rclone_remote: str = "gdrive:"
+    backup_restic_repository: str = "rclone:gdrive:control-panel-backups"
+    restic_password: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 
 settings = Settings()
+fernet: Fernet | None = None
+master_key_fingerprint: str | None = None
+recovery_mode = False
 
 
 def parse_cors_origins(raw: str) -> list[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
-app = FastAPI(title="VPN Control Panel", version=settings.app_version)
+def now_utc() -> datetime:
+    return datetime.now(UTC)
+
+
+def get_conn() -> psycopg.Connection[Any]:
+    return psycopg.connect(settings.database_url, row_factory=dict_row)
+
+
+def hash_token(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def hash_password(raw: str) -> str:
+    return bcrypt.hashpw(raw.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(raw: str, hashed: str) -> bool:
+    return bcrypt.checkpw(raw.encode("utf-8"), hashed.encode("utf-8"))
+
+
+def mask_secret(raw: str) -> str:
+    if not raw:
+        return "*** len=0"
+    if "://" in raw:
+        scheme = raw.split("://", 1)[0]
+        return f"{scheme}://*** len={len(raw)}"
+    if len(raw) <= 8:
+        return f"*** len={len(raw)}"
+    return f"{raw[:4]}***{raw[-2:]} len={len(raw)}"
+
+
+def ensure_master_key() -> tuple[Fernet, str]:
+    key_path = Path(settings.app_master_key_path)
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    if key_path.exists():
+        key = key_path.read_bytes().strip()
+    else:
+        key = Fernet.generate_key()
+        key_path.write_bytes(key + b"\n")
+        os.chmod(key_path, 0o600)
+    if key_path.stat().st_mode & 0o777 != 0o600:
+        os.chmod(key_path, 0o600)
+    fingerprint = hashlib.sha256(key).hexdigest()[:24]
+    return Fernet(key), fingerprint
+
+
+def encrypt_secret(raw: str) -> str:
+    if recovery_mode or not fernet:
+        raise HTTPException(status_code=503, detail="secret_storage_recovery_mode")
+    return fernet.encrypt(raw.encode("utf-8")).decode("utf-8")
+
+
+def decrypt_secret(encrypted: str) -> str:
+    if recovery_mode or not fernet:
+        raise HTTPException(status_code=503, detail="secret_storage_recovery_mode")
+    try:
+        return fernet.decrypt(encrypted.encode("utf-8")).decode("utf-8")
+    except InvalidToken as exc:
+        raise HTTPException(status_code=503, detail="secret_decrypt_failed") from exc
+
+
+def query_one(sql: str, params: Iterable[Any] = ()) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            return cur.fetchone()
+
+
+def query_all(sql: str, params: Iterable[Any] = ()) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            return list(cur.fetchall())
+
+
+def execute_one(sql: str, params: Iterable[Any] = ()) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+            row = cur.fetchone()
+        conn.commit()
+    return row
+
+
+def execute(sql: str, params: Iterable[Any] = ()) -> None:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, tuple(params))
+        conn.commit()
+
+
+def apply_migrations() -> None:
+    migrations_dir = Path("/app/migrations")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "create table if not exists schema_migrations "
+                "(version text primary key, applied_at timestamptz not null default now())"
+            )
+            for migration in sorted(migrations_dir.glob("*.sql")):
+                version = migration.name
+                cur.execute("select 1 from schema_migrations where version = %s", (version,))
+                if cur.fetchone():
+                    continue
+                cur.execute(migration.read_text())
+                cur.execute("insert into schema_migrations(version) values (%s)", (version,))
+        conn.commit()
+
+
+def get_setting(key: str) -> str | None:
+    row = query_one("select value from system_settings where key = %s", (key,))
+    return row["value"] if row else None
+
+
+def set_setting(key: str, value: str) -> None:
+    execute(
+        "insert into system_settings(key, value) values (%s, %s) "
+        "on conflict (key) do update set value = excluded.value, updated_at = now()",
+        (key, value),
+    )
+
+
+def initialize_installation() -> None:
+    global recovery_mode
+    stored_fingerprint = get_setting("app_master_key_fingerprint")
+    initialized_at = get_setting("initialized_at")
+    if stored_fingerprint and stored_fingerprint != master_key_fingerprint:
+        recovery_mode = True
+        return
+    if not stored_fingerprint:
+        set_setting("app_master_key_fingerprint", master_key_fingerprint or "unknown")
+    if not get_setting("installation_id"):
+        set_setting("installation_id", str(uuid.uuid4()))
+    if not initialized_at:
+        set_setting("initialized_at", now_utc().isoformat())
+
+
+def ensure_admin_user() -> None:
+    if not settings.admin_email or not settings.admin_password:
+        return
+    row = query_one("select id from users where lower(email) = lower(%s)", (settings.admin_email,))
+    if row:
+        return
+    execute(
+        "insert into users(email, password_hash, role, status) values (%s, %s, 'admin', 'active')",
+        (settings.admin_email, hash_password(settings.admin_password)),
+    )
+
+
+def audit_log(
+    action: str,
+    entity_type: str | None = None,
+    entity_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    actor_id: str | None = None,
+    ip_address: str | None = None,
+) -> None:
+    safe_metadata = metadata or {}
+    execute(
+        "insert into audit_logs(actor_id, action, entity_type, entity_id, metadata_json, ip_address) "
+        "values (%s, %s, %s, %s, %s::jsonb, %s)",
+        (actor_id, action, entity_type, entity_id, json.dumps(safe_metadata), ip_address),
+    )
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global fernet, master_key_fingerprint
+    fernet, master_key_fingerprint = ensure_master_key()
+    apply_migrations()
+    initialize_installation()
+    ensure_admin_user()
+    yield
+
+
+app = FastAPI(title="VPN Control Panel", version=settings.app_version, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=parse_cors_origins(settings.cors_origins),
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -56,7 +258,7 @@ def check_database() -> tuple[str, str | None]:
                 cur.execute("select 1")
                 cur.fetchone()
         return "ok", None
-    except Exception as exc:  # pragma: no cover - used for operational diagnostics
+    except Exception as exc:  # pragma: no cover - operational diagnostics
         return "error", exc.__class__.__name__
 
 
@@ -70,15 +272,123 @@ def check_redis() -> tuple[str, str | None]:
         )
         client.ping()
         return "ok", None
-    except Exception as exc:  # pragma: no cover - used for operational diagnostics
+    except Exception as exc:  # pragma: no cover - operational diagnostics
         return "error", exc.__class__.__name__
+
+
+def require_user(request: Request) -> dict[str, Any]:
+    token = request.cookies.get(settings.session_cookie_name)
+    auth_header = request.headers.get("authorization", "")
+    if not token and auth_header.lower().startswith("bearer "):
+        token = auth_header.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="not_authenticated")
+    token_hash = hash_token(token)
+    row = query_one(
+        "select u.id, u.email, u.role, u.status from user_sessions s "
+        "join users u on u.id = s.user_id "
+        "where s.token_hash = %s and s.expires_at > now() and u.status = 'active'",
+        (token_hash,),
+    )
+    if not row:
+        raise HTTPException(status_code=401, detail="invalid_session")
+    return row
+
+
+def require_admin(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    if user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="admin_required")
+    return user
+
+
+def set_session_cookie(response: Response, token: str) -> None:
+    kwargs: dict[str, Any] = {
+        "key": settings.session_cookie_name,
+        "value": token,
+        "httponly": True,
+        "secure": settings.session_cookie_secure,
+        "samesite": "lax",
+        "max_age": 60 * 60 * 24 * 7,
+        "path": "/",
+    }
+    if settings.session_cookie_domain:
+        kwargs["domain"] = settings.session_cookie_domain
+    response.set_cookie(**kwargs)
+
+
+def clear_session_cookie(response: Response) -> None:
+    kwargs: dict[str, Any] = {"key": settings.session_cookie_name, "path": "/"}
+    if settings.session_cookie_domain:
+        kwargs["domain"] = settings.session_cookie_domain
+    response.delete_cookie(**kwargs)
+
+
+def allowed_fields(data: dict[str, Any], fields: set[str]) -> dict[str, Any]:
+    return {key: value for key, value in data.items() if key in fields}
+
+
+def insert_row(table: str, data: dict[str, Any]) -> dict[str, Any]:
+    if not data:
+        raise HTTPException(status_code=400, detail="empty_payload")
+    columns = list(data.keys())
+    placeholders = ", ".join(["%s"] * len(columns))
+    sql = f"insert into {table} ({', '.join(columns)}) values ({placeholders}) returning *"
+    row = execute_one(sql, [data[column] for column in columns])
+    if not row:
+        raise HTTPException(status_code=500, detail="insert_failed")
+    return row
+
+
+def update_row(table: str, row_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    if not data:
+        raise HTTPException(status_code=400, detail="empty_payload")
+    columns = list(data.keys())
+    assignments = ", ".join([f"{column} = %s" for column in columns])
+    sql = f"update {table} set {assignments}, updated_at = now() where id = %s returning *"
+    row = execute_one(sql, [data[column] for column in columns] + [row_id])
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row
+
+
+def create_secret(secret_type: str, raw_value: str) -> dict[str, Any]:
+    encrypted = encrypt_secret(raw_value)
+    masked = mask_secret(raw_value)
+    row = execute_one(
+        "insert into secrets(secret_type, encrypted_value, masked_value, fingerprint) "
+        "values (%s, %s, %s, %s) returning id, masked_value",
+        (secret_type, encrypted, masked, master_key_fingerprint),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="secret_create_failed")
+    return row
+
+
+def update_secret(secret_id: str, raw_value: str) -> dict[str, Any]:
+    encrypted = encrypt_secret(raw_value)
+    masked = mask_secret(raw_value)
+    row = execute_one(
+        "update secrets set encrypted_value = %s, masked_value = %s, fingerprint = %s, updated_at = now() "
+        "where id = %s returning id, masked_value",
+        (encrypted, masked, master_key_fingerprint, secret_id),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="secret_not_found")
+    return row
+
+
+def get_secret(secret_id: str) -> str:
+    row = query_one("select encrypted_value from secrets where id = %s", (secret_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="secret_not_found")
+    return decrypt_secret(row["encrypted_value"])
 
 
 @app.get("/health")
 def health() -> JSONResponse:
     database, database_error = check_database()
     redis_status, redis_error = check_redis()
-    healthy = database == "ok" and redis_status == "ok"
+    healthy = database == "ok" and redis_status == "ok" and not recovery_mode
     body: dict[str, Any] = {
         "status": "ok" if healthy else "error",
         "service": settings.app_name,
@@ -86,6 +396,8 @@ def health() -> JSONResponse:
         "database": database,
         "redis": redis_status,
     }
+    if recovery_mode:
+        body["mode"] = "recovery"
     if database_error:
         body["database_error"] = database_error
     if redis_error:
@@ -98,33 +410,526 @@ def health() -> JSONResponse:
 
 @app.get("/version")
 def version() -> dict[str, str]:
-    return {
-        "service": settings.app_name,
-        "version": settings.app_version,
-        "phase": settings.phase,
-    }
+    return {"service": settings.app_name, "version": settings.app_version, "phase": settings.phase}
 
 
 @app.get("/api/system/status")
 def system_status(request: Request) -> dict[str, Any]:
     database, _ = check_database()
     redis_status, _ = check_redis()
+    counts = query_one(
+        "select "
+        "(select count(*) from clients) clients, "
+        "(select count(*) from sites) sites, "
+        "(select count(*) from internet_channels) internet_channels, "
+        "(select count(*) from routers) routers, "
+        "(select count(*) from vpn_configs) vpn_configs"
+    ) or {}
     return {
         "service": settings.app_name,
         "phase": settings.phase,
         "version": settings.app_version,
-        "timestamp": datetime.now(UTC).isoformat(),
+        "timestamp": now_utc().isoformat(),
         "database": database,
         "redis": redis_status,
+        "recovery_mode": recovery_mode,
+        "counts": counts,
         "client_host": request.client.host if request.client else None,
     }
 
 
+@app.get("/api/system/config")
+def system_config(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return {
+        "service": settings.app_name,
+        "phase": settings.phase,
+        "version": settings.app_version,
+        "installation_id": get_setting("installation_id"),
+        "master_key_fingerprint": master_key_fingerprint,
+        "recovery_mode": recovery_mode,
+        "user": {"email": user["email"], "role": user["role"]},
+    }
+
+
+@app.post("/api/auth/login")
+def login(request: Request, response: Response, payload: dict[str, str] = Body(...)) -> dict[str, Any]:
+    email = (payload.get("email") or "").strip().lower()
+    password = payload.get("password") or ""
+    row = query_one("select * from users where lower(email) = lower(%s)", (email,))
+    if not row or row["status"] != "active" or not verify_password(password, row["password_hash"]):
+        audit_log("login_failed", "user", email, {"email": email}, ip_address=request.client.host if request.client else None)
+        raise HTTPException(status_code=401, detail="invalid_credentials")
+    token = py_secrets.token_urlsafe(48)
+    execute(
+        "insert into user_sessions(user_id, token_hash, expires_at) values (%s, %s, %s)",
+        (row["id"], hash_token(token), now_utc() + timedelta(days=7)),
+    )
+    set_session_cookie(response, token)
+    audit_log("login_success", "user", str(row["id"]), {}, str(row["id"]), request.client.host if request.client else None)
+    return {"status": "ok", "user": {"id": row["id"], "email": row["email"], "role": row["role"]}}
+
+
+@app.post("/api/auth/logout")
+def logout(response: Response, request: Request, user: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    token = request.cookies.get(settings.session_cookie_name)
+    if token:
+        execute("delete from user_sessions where token_hash = %s", (hash_token(token),))
+    clear_session_cookie(response)
+    return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+def me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return {"user": user}
+
+
+CLIENT_FIELDS = {"name", "type", "status", "phone", "telegram", "email", "notes"}
+SITE_FIELDS = {"client_id", "name", "type", "city", "address_note", "status", "notes"}
+CHANNEL_FIELDS = {
+    "client_id",
+    "site_id",
+    "name",
+    "code",
+    "label",
+    "provider_name",
+    "wan_label",
+    "current_external_ip",
+    "current_asn",
+    "current_geo",
+    "status",
+    "auto_rotation_enabled",
+    "fail_threshold_seconds",
+    "cooldown_seconds",
+    "notes",
+}
+ROUTER_FIELDS = {
+    "client_id",
+    "site_id",
+    "name",
+    "model",
+    "board",
+    "architecture",
+    "openwrt_version",
+    "kernel_version",
+    "agent_version",
+    "status",
+    "current_external_ip",
+    "current_wan_interface",
+    "notes",
+}
+VPN_CONFIG_FIELDS = {
+    "title",
+    "source_type",
+    "protocol",
+    "location_id",
+    "server_id",
+    "expires_at",
+    "is_online",
+    "auto_renewal",
+    "status",
+}
+ALLOWED_COMMAND_TYPES = {
+    "audit",
+    "restart_podkop",
+    "apply_connection_url",
+    "run_healthcheck",
+    "collect_diagnostics",
+    "disable_vpn",
+    "enable_vpn",
+    "update_agent",
+}
+
+
+@app.get("/api/clients")
+def list_clients(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select c.*, "
+        "(select count(*) from sites s where s.client_id = c.id) sites_count, "
+        "(select count(*) from internet_channels ic where ic.client_id = c.id) internet_channels_count, "
+        "(select count(*) from routers r where r.client_id = c.id) routers_count "
+        "from clients c order by c.created_at desc"
+    )
+
+
+@app.post("/api/clients")
+def create_client(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    data = allowed_fields(payload, CLIENT_FIELDS)
+    if not data.get("name"):
+        raise HTTPException(status_code=400, detail="name_required")
+    row = insert_row("clients", data)
+    audit_log("client_created", "client", str(row["id"]), {"name": row["name"]}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.get("/api/clients/{client_id}")
+def get_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = query_one("select * from clients where id = %s", (client_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row
+
+
+@app.patch("/api/clients/{client_id}")
+def patch_client(client_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("clients", client_id, allowed_fields(payload, CLIENT_FIELDS))
+
+
+@app.delete("/api/clients/{client_id}")
+def delete_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("clients", client_id, {"status": "blocked"})
+
+
+@app.get("/api/sites")
+def list_sites(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select s.*, c.name client_name from sites s left join clients c on c.id = s.client_id order by s.created_at desc"
+    )
+
+
+@app.get("/api/clients/{client_id}/sites")
+def list_client_sites(client_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from sites where client_id = %s order by created_at desc", (client_id,))
+
+
+@app.post("/api/clients/{client_id}/sites")
+def create_site(request: Request, client_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    data = allowed_fields(payload, SITE_FIELDS)
+    data["client_id"] = client_id
+    if not data.get("name"):
+        raise HTTPException(status_code=400, detail="name_required")
+    row = insert_row("sites", data)
+    audit_log("site_created", "site", str(row["id"]), {"name": row["name"]}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.get("/api/sites/{site_id}")
+def get_site(site_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = query_one("select * from sites where id = %s", (site_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row
+
+
+@app.patch("/api/sites/{site_id}")
+def patch_site(site_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("sites", site_id, allowed_fields(payload, SITE_FIELDS - {"client_id"}))
+
+
+@app.delete("/api/sites/{site_id}")
+def delete_site(site_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("sites", site_id, {"status": "disabled"})
+
+
+@app.get("/api/internet-channels")
+def list_channels(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select ic.*, c.name client_name, s.name site_name, vc.title vpn_config_title, vc.connection_url_masked vpn_config_masked, "
+        "(select count(*) from router_channel_bindings rcb where rcb.internet_channel_id = ic.id) routers_count "
+        "from internet_channels ic "
+        "left join clients c on c.id = ic.client_id "
+        "left join sites s on s.id = ic.site_id "
+        "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "order by ic.created_at desc"
+    )
+
+
+@app.post("/api/internet-channels")
+def create_channel(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    data = allowed_fields(payload, CHANNEL_FIELDS)
+    if not data.get("code"):
+        data["code"] = f"wan-{py_secrets.token_hex(3)}"
+    if not data.get("label"):
+        data["label"] = data["code"]
+    data["name"] = data.get("name") or data.get("label") or data["code"]
+    row = insert_row("internet_channels", data)
+    audit_log("internet_channel_created", "internet_channel", str(row["id"]), {"code": row["code"]}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.get("/api/internet-channels/{channel_id}")
+def get_channel(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = query_one("select * from internet_channels where id = %s", (channel_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row
+
+
+@app.patch("/api/internet-channels/{channel_id}")
+def patch_channel(channel_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("internet_channels", channel_id, allowed_fields(payload, CHANNEL_FIELDS))
+
+
+@app.delete("/api/internet-channels/{channel_id}")
+def delete_channel(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("internet_channels", channel_id, {"status": "disabled"})
+
+
+@app.get("/api/internet-channels/{channel_id}/routers")
+def channel_routers(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select r.*, rcb.wan_interface, rcb.is_primary, rcb.priority binding_priority "
+        "from router_channel_bindings rcb join routers r on r.id = rcb.router_id "
+        "where rcb.internet_channel_id = %s order by rcb.priority asc, r.created_at desc",
+        (channel_id,),
+    )
+
+
+@app.get("/api/internet-channels/{channel_id}/events")
+def channel_events(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select * from audit_logs where entity_id = %s or metadata_json->>'internet_channel_id' = %s order by created_at desc limit 100",
+        (channel_id, channel_id),
+    )
+
+
+@app.post("/api/internet-channels/{channel_id}/assign-vpn-config")
+def assign_channel_config(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    config_id = payload.get("vpn_config_id")
+    if not config_id:
+        raise HTTPException(status_code=400, detail="vpn_config_id_required")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select id from internet_channels where id = %s", (channel_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="channel_not_found")
+            cur.execute("select id, status from vpn_configs where id = %s", (config_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="vpn_config_not_found")
+            cur.execute("update vpn_configs set assigned_internet_channel_id = null, status = 'free', updated_at = now() where assigned_internet_channel_id = %s", (channel_id,))
+            cur.execute("update internet_channels set assigned_vpn_config_id = %s, updated_at = now() where id = %s returning *", (config_id, channel_id))
+            channel = cur.fetchone()
+            cur.execute("update vpn_configs set assigned_internet_channel_id = %s, status = 'assigned', updated_at = now() where id = %s", (channel_id, config_id))
+        conn.commit()
+    audit_log("vpn_config_assigned", "internet_channel", channel_id, {"vpn_config_id": str(config_id)}, str(user["id"]), request.client.host if request.client else None)
+    return channel
+
+
+@app.post("/api/internet-channels/{channel_id}/unassign-vpn-config")
+def unassign_channel_config(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select assigned_vpn_config_id from internet_channels where id = %s", (channel_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="channel_not_found")
+            if row["assigned_vpn_config_id"]:
+                cur.execute("update vpn_configs set assigned_internet_channel_id = null, status = 'free', updated_at = now() where id = %s", (row["assigned_vpn_config_id"],))
+            cur.execute("update internet_channels set assigned_vpn_config_id = null, updated_at = now() where id = %s", (channel_id,))
+        conn.commit()
+    return {"status": "ok"}
+
+
+@app.get("/api/routers")
+def list_routers(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select r.*, c.name client_name, s.name site_name, ic.code internet_channel_code "
+        "from routers r "
+        "left join clients c on c.id = r.client_id "
+        "left join sites s on s.id = r.site_id "
+        "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true "
+        "left join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "order by r.created_at desc"
+    )
+
+
+@app.get("/api/routers/{router_id}")
+def get_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = query_one("select * from routers where id = %s", (router_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row
+
+
+@app.patch("/api/routers/{router_id}")
+def patch_router(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("routers", router_id, allowed_fields(payload, ROUTER_FIELDS))
+
+
+@app.post("/api/routers/{router_id}/bind-channel")
+def bind_router_channel(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    channel_id = payload.get("internet_channel_id")
+    if not channel_id:
+        raise HTTPException(status_code=400, detail="internet_channel_id_required")
+    row = execute_one(
+        "insert into router_channel_bindings(router_id, internet_channel_id, wan_interface, is_primary, priority, status) "
+        "values (%s, %s, %s, %s, %s, 'active') "
+        "on conflict (router_id, internet_channel_id) do update set wan_interface = excluded.wan_interface, "
+        "is_primary = excluded.is_primary, priority = excluded.priority, status = 'active', updated_at = now() returning *",
+        (router_id, channel_id, payload.get("wan_interface"), payload.get("is_primary", True), payload.get("priority", 100)),
+    )
+    return row or {"status": "ok"}
+
+
+@app.post("/api/routers/{router_id}/queue-command")
+def queue_command(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    command_type = payload.get("command_type")
+    if command_type not in ALLOWED_COMMAND_TYPES:
+        raise HTTPException(status_code=400, detail="command_type_not_allowed")
+    row = execute_one(
+        "insert into commands(router_id, internet_channel_id, command_type, payload_json) values (%s, %s, %s, %s::jsonb) returning *",
+        (router_id, payload.get("internet_channel_id"), command_type, json.dumps(payload.get("payload", {}))),
+    )
+    return row or {"status": "queued"}
+
+
+@app.get("/api/routers/{router_id}/commands")
+def router_commands(router_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from commands where router_id = %s order by created_at desc limit 100", (router_id,))
+
+
+@app.get("/api/routers/{router_id}/events")
+def router_events(router_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from audit_logs where entity_id = %s order by created_at desc limit 100", (router_id,))
+
+
+@app.post("/api/enrollment-tokens")
+def create_enrollment_token(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    token = py_secrets.token_urlsafe(24)
+    expires_at = now_utc() + timedelta(hours=int(payload.get("expires_in_hours") or 24))
+    row = execute_one(
+        "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, status, expires_at, created_by, notes) "
+        "values (%s, %s, %s, %s, 'active', %s, %s, %s) returning *",
+        (hash_token(token), payload.get("client_id"), payload.get("site_id"), payload.get("internet_channel_id"), expires_at, str(user["id"]), payload.get("notes")),
+    )
+    command = f"sh -c \"$(wget -qO- https://install.ulukman.top/i/{token})\""
+    audit_log("enrollment_token_created", "enrollment_token", str(row["id"]), {"expires_at": expires_at.isoformat()}, str(user["id"]), request.client.host if request.client else None)
+    return {**row, "token": token, "command": command}
+
+
+@app.get("/api/enrollment-tokens")
+def list_enrollment_tokens(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select et.id, et.client_id, c.name client_name, et.site_id, s.name site_name, et.internet_channel_id, "
+        "ic.code internet_channel_code, et.router_id, et.status, et.expires_at, et.used_at, et.created_at, et.notes "
+        "from enrollment_tokens et "
+        "left join clients c on c.id = et.client_id "
+        "left join sites s on s.id = et.site_id "
+        "left join internet_channels ic on ic.id = et.internet_channel_id "
+        "order by et.created_at desc"
+    )
+
+
+@app.delete("/api/enrollment-tokens/{token_id}")
+def revoke_enrollment_token(token_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    execute("update enrollment_tokens set status = 'revoked' where id = %s", (token_id,))
+    return {"status": "ok"}
+
+
+def installer_script(token: str) -> str:
+    return f"""#!/bin/sh
+set -u
+API_BASE="https://api.ulukman.top"
+TOKEN="{token}"
+echo "=== VPN Control Panel OpenWrt enrollment audit ==="
+if [ ! -f /etc/openwrt_release ]; then
+  echo "This device does not look like OpenWrt. Stop."
+  exit 1
+fi
+. /etc/openwrt_release 2>/dev/null || true
+HOSTNAME="$(hostname 2>/dev/null || echo OpenWrt)"
+BOARD_JSON="$(ubus call system board 2>/dev/null || echo '{{}}')"
+MODEL="$(echo "$BOARD_JSON" | sed -n 's/.*"model"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+BOARD="$(echo "$BOARD_JSON" | sed -n 's/.*"board_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+KERNEL="$(uname -r 2>/dev/null || true)"
+ARCH="$(uname -m 2>/dev/null || true)"
+OPENWRT_VERSION="${{DISTRIB_RELEASE:-unknown}}"
+OVERLAY_FREE_KB="$(df -k /overlay 2>/dev/null | awk 'NR==2 {{print $4}}')"
+HAS_WGET=0; command -v wget >/dev/null 2>&1 && HAS_WGET=1
+HAS_CURL=0; command -v curl >/dev/null 2>&1 && HAS_CURL=1
+HAS_JQ=0; command -v jq >/dev/null 2>&1 && HAS_JQ=1
+HAS_UCI=0; command -v uci >/dev/null 2>&1 && HAS_UCI=1
+HAS_PODKOP=0
+PODKOP_STATUS="podkop_missing"
+if uci show podkop >/dev/null 2>&1; then
+  HAS_PODKOP=1
+  if service podkop status >/dev/null 2>&1; then PODKOP_STATUS="podkop_running"; else PODKOP_STATUS="podkop_stopped"; fi
+fi
+EXTERNAL_IP="$(wget -qO- -T 15 https://api.ipify.org 2>/dev/null || true)"
+DEFAULT_ROUTE="$(ip route 2>/dev/null | awk '/^default/ {{print; exit}}')"
+WAN_INTERFACE="$(ip route 2>/dev/null | awk '/^default/ {{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}}')"
+nslookup api.ulukman.top >/dev/null 2>&1 && DNS_OK=true || DNS_OK=false
+PAYLOAD="{{\"token\":\"$TOKEN\",\"hostname\":\"$HOSTNAME\",\"model\":\"$MODEL\",\"board\":\"$BOARD\",\"architecture\":\"$ARCH\",\"openwrt_version\":\"$OPENWRT_VERSION\",\"kernel_version\":\"$KERNEL\",\"external_ip\":\"$EXTERNAL_IP\",\"default_route\":\"$DEFAULT_ROUTE\",\"wan_interface\":\"$WAN_INTERFACE\",\"has_podkop\":$HAS_PODKOP,\"podkop_status\":\"$PODKOP_STATUS\",\"has_wget\":$HAS_WGET,\"has_curl\":$HAS_CURL,\"has_jq\":$HAS_JQ,\"has_uci\":$HAS_UCI,\"overlay_free_kb\":\"$OVERLAY_FREE_KB\",\"dns_ok\":$DNS_OK,\"timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)\"}}"
+echo "Sending audit to $API_BASE"
+RESP="$(wget -qO- -T 30 --header='Content-Type: application/json' --post-data="$PAYLOAD" "$API_BASE/api/router/enroll" 2>/dev/null || true)"
+echo "$RESP"
+if [ "$HAS_PODKOP" = "0" ]; then
+  echo "Podkop not installed. Router enrolled as podkop_missing. Install Podkop manually and rerun audit/enrollment."
+  exit 0
+fi
+echo "Audit finished. Phase 2 does not apply VPN config."
+"""
+
+
+@app.get("/i/{token}")
+def installer(token: str) -> PlainTextResponse:
+    row = query_one(
+        "select id from enrollment_tokens where token_hash = %s and status = 'active' and expires_at > now()",
+        (hash_token(token),),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="invalid_or_expired_token")
+    return PlainTextResponse(installer_script(token), media_type="text/x-shellscript")
+
+
 @app.get("/install")
 def install_placeholder() -> PlainTextResponse:
-    return PlainTextResponse(
-        "OpenWrt installer endpoint placeholder. Phase 1 does not install Podkop or modify routers.\n"
+    return PlainTextResponse("Use /i/{token}. Phase 2 installer is audit-only and does not install Podkop.\n")
+
+
+@app.post("/api/router/enroll")
+def router_enroll(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    token = payload.get("token")
+    if not token:
+        raise HTTPException(status_code=400, detail="token_required")
+    token_row = query_one(
+        "select * from enrollment_tokens where token_hash = %s and status = 'active' and expires_at > now()",
+        (hash_token(token),),
     )
+    if not token_row:
+        raise HTTPException(status_code=401, detail="invalid_or_expired_token")
+    podkop_status = payload.get("podkop_status") or ("podkop_installed" if payload.get("has_podkop") else "podkop_missing")
+    router_status = "podkop_missing" if podkop_status == "podkop_missing" else "waiting_config"
+    agent_token = py_secrets.token_urlsafe(32)
+    data = {
+        "client_id": token_row.get("client_id"),
+        "site_id": token_row.get("site_id"),
+        "name": payload.get("hostname") or "OpenWrt",
+        "model": payload.get("model"),
+        "board": payload.get("board"),
+        "architecture": payload.get("architecture"),
+        "openwrt_version": payload.get("openwrt_version"),
+        "kernel_version": payload.get("kernel_version"),
+        "agent_version": "0.1.0",
+        "agent_token_hash": hash_token(agent_token),
+        "status": router_status,
+        "current_external_ip": payload.get("external_ip") or None,
+        "current_wan_interface": payload.get("wan_interface"),
+        "last_seen_at": now_utc(),
+    }
+    router = insert_row("routers", {k: v for k, v in data.items() if v is not None})
+    if token_row.get("internet_channel_id"):
+        execute(
+            "insert into router_channel_bindings(router_id, internet_channel_id, wan_interface, is_primary, priority, status) "
+            "values (%s, %s, %s, true, 100, 'active') "
+            "on conflict (router_id, internet_channel_id) do nothing",
+            (router["id"], token_row["internet_channel_id"], payload.get("wan_interface")),
+        )
+        if payload.get("external_ip"):
+            execute(
+                "update internet_channels set current_external_ip = %s, last_seen_at = now(), updated_at = now() where id = %s",
+                (payload.get("external_ip"), token_row["internet_channel_id"]),
+            )
+            execute(
+                "insert into internet_channel_ip_history(internet_channel_id, external_ip, seen_by_router_id, source) "
+                "values (%s, %s, %s, 'router_enroll')",
+                (token_row["internet_channel_id"], payload.get("external_ip"), router["id"]),
+            )
+    execute(
+        "update enrollment_tokens set status = 'used', used_at = now(), router_id = %s where id = %s",
+        (router["id"], token_row["id"]),
+    )
+    audit_log("router_enrolled", "router", str(router["id"]), {"podkop_status": podkop_status, "internet_channel_id": str(token_row.get("internet_channel_id") or "")})
+    return {"status": "ok", "router_id": router["id"], "agent_token": agent_token, "podkop_status": podkop_status}
 
 
 @app.post("/api/router/enroll/audit")
@@ -133,6 +938,338 @@ def router_enroll_audit(payload: RouterAuditPayload) -> dict[str, Any]:
         "status": "accepted",
         "mode": "mock",
         "phase": settings.phase,
-        "message": "Router audit payload accepted. No router changes are performed in Phase 1.",
+        "message": "Router audit payload accepted. No router changes are performed in Phase 2.",
         "received": payload.model_dump(),
     }
+
+
+@app.post("/api/router/heartbeat")
+def router_heartbeat(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    router_id = payload.get("router_id")
+    agent_token = payload.get("agent_token")
+    if not router_id or not agent_token:
+        raise HTTPException(status_code=400, detail="router_id_and_agent_token_required")
+    row = query_one("select id, agent_token_hash from routers where id = %s", (router_id,))
+    if not row or row["agent_token_hash"] != hash_token(agent_token):
+        raise HTTPException(status_code=401, detail="invalid_agent_token")
+    status_value = payload.get("podkop_status") or payload.get("vpn_status") or "online"
+    execute(
+        "update routers set last_seen_at = now(), current_external_ip = coalesce(%s, current_external_ip), "
+        "agent_version = coalesce(%s, agent_version), status = %s, updated_at = now() where id = %s",
+        (payload.get("external_ip"), payload.get("agent_version"), status_value, router_id),
+    )
+    commands = query_all(
+        "select id, command_type, payload_json from commands where router_id = %s and status = 'queued' order by created_at asc limit 5",
+        (router_id,),
+    )
+    return {"status": "ok", "commands": commands}
+
+
+@app.post("/api/router/command-result")
+def router_command_result(payload: dict[str, Any] = Body(...)) -> dict[str, str]:
+    command_id = payload.get("command_id")
+    status_value = payload.get("status")
+    if status_value not in {"success", "failed"}:
+        raise HTTPException(status_code=400, detail="invalid_status")
+    execute(
+        "update commands set status = %s, result = %s::jsonb, error_message = %s, finished_at = now(), updated_at = now() where id = %s",
+        (status_value, json.dumps(payload.get("result", {})), payload.get("error_message"), command_id),
+    )
+    return {"status": "ok"}
+
+
+@app.get("/api/stealthsurf/accounts")
+def list_stealthsurf_accounts(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select ssa.id, ssa.label, ssa.owner_type, ssa.owner_client_id, c.name owner_client_name, ssa.api_base_url, "
+        "ssa.api_status, ssa.last_sync_at, ssa.renewal_responsible, ssa.payment_flow, ssa.notes, ssa.created_at, s.masked_value api_key_masked "
+        "from stealthsurf_accounts ssa "
+        "left join clients c on c.id = ssa.owner_client_id "
+        "left join secrets s on s.id = ssa.api_key_secret_id "
+        "order by ssa.created_at desc"
+    )
+
+
+@app.post("/api/stealthsurf/accounts")
+def create_stealthsurf_account(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    api_key = payload.get("api_key")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="api_key_required")
+    secret_row = create_secret("stealthsurf_api_key", api_key)
+    row = execute_one(
+        "insert into stealthsurf_accounts(label, title, owner_type, owner_client_id, api_base_url, api_key_secret_id, "
+        "renewal_responsible, payment_flow, notes) values (%s, %s, %s, %s, %s, %s, %s, %s, %s) returning *",
+        (
+            payload.get("label") or "StealthSurf",
+            payload.get("label") or "StealthSurf",
+            payload.get("owner_type") or "my_account",
+            payload.get("owner_client_id"),
+            payload.get("api_base_url") or "https://api.stealthsurf.net",
+            secret_row["id"],
+            payload.get("renewal_responsible") or "me",
+            payload.get("payment_flow") or "client_pays_me",
+            payload.get("notes"),
+        ),
+    )
+    audit_log("stealthsurf_account_created", "stealthsurf_account", str(row["id"]), {"label": row["label"]}, str(user["id"]), request.client.host if request.client else None)
+    return {**row, "api_key_masked": secret_row["masked_value"]}
+
+
+@app.get("/api/stealthsurf/accounts/{account_id}")
+def get_stealthsurf_account(account_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = query_one("select * from stealthsurf_accounts where id = %s", (account_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    row.pop("api_key_secret_id", None)
+    return row
+
+
+@app.patch("/api/stealthsurf/accounts/{account_id}")
+def patch_stealthsurf_account(account_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    fields = {"label", "owner_type", "owner_client_id", "api_base_url", "renewal_responsible", "payment_flow", "notes"}
+    data = allowed_fields(payload, fields)
+    if "label" in data:
+        data["title"] = data["label"]
+    row = update_row("stealthsurf_accounts", account_id, data)
+    if payload.get("api_key"):
+        secret_id = row.get("api_key_secret_id")
+        if secret_id:
+            update_secret(str(secret_id), payload["api_key"])
+        else:
+            secret_row = create_secret("stealthsurf_api_key", payload["api_key"])
+            row = update_row("stealthsurf_accounts", account_id, {"api_key_secret_id": secret_row["id"]})
+    return row
+
+
+@app.delete("/api/stealthsurf/accounts/{account_id}")
+def delete_stealthsurf_account(account_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return update_row("stealthsurf_accounts", account_id, {"api_status": "disabled"})
+
+
+def stealthsurf_headers(account: dict[str, Any]) -> dict[str, str]:
+    api_key = get_secret(str(account["api_key_secret_id"]))
+    return {"Authorization": f"Bearer {api_key}"}
+
+
+def get_stealthsurf_account_raw(account_id: str) -> dict[str, Any]:
+    account = query_one("select * from stealthsurf_accounts where id = %s", (account_id,))
+    if not account:
+        raise HTTPException(status_code=404, detail="not_found")
+    if not account.get("api_key_secret_id"):
+        raise HTTPException(status_code=400, detail="api_key_missing")
+    return account
+
+
+@app.post("/api/stealthsurf/accounts/{account_id}/test")
+def test_stealthsurf_account(request: Request, account_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    account = get_stealthsurf_account_raw(account_id)
+    try:
+        with httpx.Client(timeout=20) as client:
+            resp = client.get(f"{account['api_base_url'].rstrip('/')}/locations", headers=stealthsurf_headers(account))
+        ok = resp.status_code == 200
+        data = resp.json().get("data", []) if ok else []
+        execute("update stealthsurf_accounts set api_status = %s, updated_at = now() where id = %s", ("ok" if ok else "error", account_id))
+        audit_log("stealthsurf_account_tested", "stealthsurf_account", account_id, {"status_code": resp.status_code, "locations_count": len(data)}, str(user["id"]), request.client.host if request.client else None)
+        return {"status": "ok" if ok else "error", "status_code": resp.status_code, "locations_count": len(data)}
+    except Exception as exc:
+        execute("update stealthsurf_accounts set api_status = 'error', updated_at = now() where id = %s", (account_id,))
+        return {"status": "error", "error": exc.__class__.__name__}
+
+
+@app.post("/api/stealthsurf/accounts/{account_id}/sync")
+def sync_stealthsurf_account(request: Request, account_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    account = get_stealthsurf_account_raw(account_id)
+    base = account["api_base_url"].rstrip("/")
+    with httpx.Client(timeout=30) as client:
+        locations_resp = client.get(f"{base}/locations", headers=stealthsurf_headers(account))
+        configs_resp = client.get(f"{base}/configs", headers=stealthsurf_headers(account))
+    if locations_resp.status_code != 200 or configs_resp.status_code != 200:
+        execute("update stealthsurf_accounts set api_status = 'error', updated_at = now() where id = %s", (account_id,))
+        raise HTTPException(status_code=502, detail="stealthsurf_sync_failed")
+    locations = locations_resp.json().get("data", [])
+    configs = configs_resp.json().get("data", [])
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            for location in locations:
+                cur.execute(
+                    "insert into stealthsurf_locations(stealthsurf_location_id, code, title, caption, ping_ip, is_active, raw_json, last_synced_at) "
+                    "values (%s, %s, %s, %s, %s, %s, %s::jsonb, now()) "
+                    "on conflict (stealthsurf_location_id) do update set code = excluded.code, title = excluded.title, "
+                    "caption = excluded.caption, ping_ip = excluded.ping_ip, is_active = excluded.is_active, raw_json = excluded.raw_json, last_synced_at = now()",
+                    (str(location.get("id")), location.get("code"), location.get("title"), location.get("caption"), location.get("ping_ip"), location.get("is_active"), json.dumps(location)),
+                )
+            for config in configs:
+                connection_url = config.get("connection_url") or ""
+                existing = None
+                cur.execute(
+                    "select id, connection_url_secret_id from vpn_configs where stealthsurf_account_id = %s and stealthsurf_config_id = %s",
+                    (account_id, str(config.get("id"))),
+                )
+                existing = cur.fetchone()
+                if existing and existing.get("connection_url_secret_id"):
+                    secret_row = update_secret(str(existing["connection_url_secret_id"]), connection_url)
+                    secret_id = existing["connection_url_secret_id"]
+                else:
+                    secret_row = create_secret("vpn_connection_url", connection_url)
+                    secret_id = secret_row["id"]
+                expires_at = datetime.fromtimestamp(config["expires_at"], UTC) if config.get("expires_at") else None
+                cur.execute(
+                    "insert into vpn_configs(stealthsurf_account_id, stealthsurf_config_id, external_config_id, source_type, title, protocol, "
+                    "location_id, server_id, expires_at, is_online, auto_renewal, connection_url_secret_id, connection_url_masked, status, last_synced_at) "
+                    "values (%s, %s, %s, 'stealthsurf_api', %s, %s, %s, %s, %s, %s, %s, %s, %s, 'free', now()) "
+                    "on conflict (stealthsurf_account_id, stealthsurf_config_id) do update set title = excluded.title, protocol = excluded.protocol, "
+                    "location_id = excluded.location_id, server_id = excluded.server_id, expires_at = excluded.expires_at, is_online = excluded.is_online, "
+                    "auto_renewal = excluded.auto_renewal, connection_url_secret_id = excluded.connection_url_secret_id, "
+                    "connection_url_masked = excluded.connection_url_masked, last_synced_at = now(), updated_at = now()",
+                    (
+                        account_id,
+                        str(config.get("id")),
+                        str(config.get("id")),
+                        config.get("title") or f"StealthSurf {config.get('id')}",
+                        config.get("protocol"),
+                        str(config.get("location_id")) if config.get("location_id") is not None else None,
+                        str(config.get("server_id")) if config.get("server_id") is not None else None,
+                        expires_at,
+                        config.get("is_online"),
+                        config.get("auto_renewal"),
+                        secret_id,
+                        secret_row["masked_value"],
+                    ),
+                )
+            cur.execute("update stealthsurf_accounts set api_status = 'ok', last_sync_at = now(), updated_at = now() where id = %s", (account_id,))
+        conn.commit()
+    audit_log("stealthsurf_configs_synced", "stealthsurf_account", account_id, {"locations_count": len(locations), "configs_count": len(configs)}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "ok", "locations_count": len(locations), "configs_count": len(configs)}
+
+
+@app.get("/api/stealthsurf/accounts/{account_id}/configs")
+def list_account_configs(account_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from vpn_configs where stealthsurf_account_id = %s order by created_at desc", (account_id,))
+
+
+@app.get("/api/stealthsurf/locations")
+def list_stealthsurf_locations(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from stealthsurf_locations order by title nulls last, code nulls last")
+
+
+@app.get("/api/vpn-configs")
+def list_vpn_configs(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select vc.*, ic.code assigned_channel_code, ssa.label stealthsurf_account_label "
+        "from vpn_configs vc "
+        "left join internet_channels ic on ic.id = vc.assigned_internet_channel_id "
+        "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
+        "order by vc.created_at desc"
+    )
+
+
+@app.post("/api/vpn-configs/manual")
+def create_manual_vpn_config(payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    raw_url = payload.get("connection_url")
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="connection_url_required")
+    secret_row = create_secret("vpn_connection_url", raw_url)
+    row = execute_one(
+        "insert into vpn_configs(source_type, title, protocol, connection_url_secret_id, connection_url_masked, status) "
+        "values ('manual_link', %s, %s, %s, %s, 'free') returning *",
+        (payload.get("title") or "Manual VPN config", payload.get("protocol"), secret_row["id"], secret_row["masked_value"]),
+    )
+    return row or {"status": "created"}
+
+
+@app.get("/api/vpn-configs/{config_id}")
+def get_vpn_config(config_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = query_one("select * from vpn_configs where id = %s", (config_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row
+
+
+@app.patch("/api/vpn-configs/{config_id}")
+def patch_vpn_config(config_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    data = allowed_fields(payload, VPN_CONFIG_FIELDS)
+    row = update_row("vpn_configs", config_id, data)
+    if payload.get("connection_url"):
+        secret_id = row.get("connection_url_secret_id")
+        if secret_id:
+            secret_row = update_secret(str(secret_id), payload["connection_url"])
+        else:
+            secret_row = create_secret("vpn_connection_url", payload["connection_url"])
+        row = update_row("vpn_configs", config_id, {"connection_url_secret_id": secret_row["id"], "connection_url_masked": secret_row["masked_value"]})
+    return row
+
+
+@app.post("/api/vpn-configs/{config_id}/assign-channel")
+def assign_vpn_config(request: Request, config_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    channel_id = payload.get("internet_channel_id")
+    if not channel_id:
+        raise HTTPException(status_code=400, detail="internet_channel_id_required")
+    return assign_channel_config(request, channel_id, {"vpn_config_id": config_id}, user)
+
+
+@app.post("/api/vpn-configs/{config_id}/unassign-channel")
+def unassign_vpn_config(config_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    row = query_one("select assigned_internet_channel_id from vpn_configs where id = %s", (config_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
+    if row.get("assigned_internet_channel_id"):
+        unassign_channel_config(str(row["assigned_internet_channel_id"]), _)
+    return {"status": "ok"}
+
+
+@app.post("/api/vpn-configs/{config_id}/reveal")
+def reveal_vpn_config(request: Request, config_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
+    row = query_one("select connection_url_secret_id, connection_url_masked from vpn_configs where id = %s", (config_id,))
+    if not row or not row.get("connection_url_secret_id"):
+        raise HTTPException(status_code=404, detail="secret_not_found")
+    raw = get_secret(str(row["connection_url_secret_id"]))
+    audit_log("secret_revealed", "vpn_config", config_id, {"masked": row.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
+    return {"connection_url": raw, "masked": row.get("connection_url_masked")}
+
+
+@app.get("/api/backups")
+def list_backups(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from backups order by created_at desc limit 100")
+
+
+def command_exists(command: str) -> bool:
+    return subprocess.run(["sh", "-lc", f"command -v {command} >/dev/null 2>&1"], check=False).returncode == 0
+
+
+@app.get("/api/backups/status")
+def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    rclone_installed = command_exists("rclone")
+    restic_installed = command_exists("restic")
+    listremotes = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=10) if rclone_installed else None
+    remotes = listremotes.stdout.splitlines() if listremotes and listremotes.returncode == 0 else []
+    gdrive_configured = "gdrive:" in remotes
+    about = None
+    if gdrive_configured:
+        proc = subprocess.run(["rclone", "about", "gdrive:"], capture_output=True, text=True, timeout=20)
+        about = proc.stdout if proc.returncode == 0 else proc.stderr
+    last_backup = query_one("select * from backups order by created_at desc limit 1")
+    return {
+        "rclone_installed": rclone_installed,
+        "restic_installed": restic_installed,
+        "gdrive_remote_configured": gdrive_configured,
+        "restic_password_present": bool(settings.restic_password),
+        "repository": settings.backup_restic_repository,
+        "remote_about": about,
+        "last_backup": last_backup,
+        "status": "ready" if rclone_installed and restic_installed and gdrive_configured and settings.restic_password else "backup_destination_not_configured",
+    }
+
+
+@app.post("/api/backups/run")
+def backup_run(_: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
+    return {"status": "not_started", "reason": "manual_host_script_required_in_phase2"}
+
+
+@app.post("/api/backups/test-restore")
+def backup_test_restore(_: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
+    return {"status": "not_started", "reason": "restore_test_not_enabled_in_phase2"}
+
+
+@app.get("/api/audit-logs")
+def list_audit_logs(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from audit_logs order by created_at desc limit 200")
