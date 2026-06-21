@@ -82,6 +82,7 @@ ALTER TABLE routers ADD COLUMN IF NOT EXISTS architecture TEXT;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS kernel_version TEXT;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS agent_version TEXT;
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS agent_token_hash TEXT;
+ALTER TABLE routers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'new';
 ALTER TABLE routers ADD COLUMN IF NOT EXISTS current_wan_interface TEXT;
 UPDATE routers SET name = hostname WHERE name IS NULL AND hostname IS NOT NULL;
 

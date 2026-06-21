@@ -943,6 +943,7 @@ async def router_enroll(request: Request) -> dict[str, Any]:
         "agent_version": "0.1.0",
         "agent_token_hash": hash_token(agent_token),
         "status": router_status,
+        "podkop_status": podkop_status,
         "current_external_ip": payload.get("external_ip") or None,
         "current_wan_interface": payload.get("wan_interface"),
         "last_seen_at": now_utc(),
