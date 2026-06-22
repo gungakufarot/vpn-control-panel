@@ -59,7 +59,7 @@ fi
 
 mkdir -p "${WORKDIR}"
 
-BACKUP_ID="$(psql_exec -tAc "insert into backups(backup_type, destination, status, file_name, started_at, created_at) values ('full', '${RESTIC_REPOSITORY}', 'running', '${STAMP}', now(), now()) returning id" | tr -d '[:space:]')"
+BACKUP_ID="$(psql_exec -tAc "insert into backups(backup_type, destination, remote_path, status, file_name, started_at, created_at) values ('full', '${RESTIC_REPOSITORY}', '${RESTIC_REPOSITORY}', 'running', '${STAMP}', now(), now()) returning id" | tr -d '[:space:]')"
 
 docker compose --project-directory "${PROJECT_DIR}" -f "${PROJECT_DIR}/deploy/docker-compose.yml" exec -T postgres \
   pg_dump -U "${POSTGRES_USER:-vpn_control_panel}" "${POSTGRES_DB:-vpn_control_panel}" > "${WORKDIR}/postgres.sql"
