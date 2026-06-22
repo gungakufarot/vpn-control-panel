@@ -513,6 +513,7 @@ ROUTER_FIELDS = {
     "kernel_version",
     "agent_version",
     "status",
+    "podkop_status",
     "current_external_ip",
     "current_wan_interface",
     "notes",
@@ -994,11 +995,13 @@ def router_heartbeat(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     row = query_one("select id, agent_token_hash from routers where id = %s", (router_id,))
     if not row or row["agent_token_hash"] != hash_token(agent_token):
         raise HTTPException(status_code=401, detail="invalid_agent_token")
-    status_value = payload.get("podkop_status") or payload.get("vpn_status") or "online"
+    podkop_status = payload.get("podkop_status")
+    status_value = podkop_status or payload.get("vpn_status") or "online"
     execute(
         "update routers set last_seen_at = now(), current_external_ip = coalesce(%s, current_external_ip), "
-        "agent_version = coalesce(%s, agent_version), status = %s, updated_at = now() where id = %s",
-        (payload.get("external_ip"), payload.get("agent_version"), status_value, router_id),
+        "agent_version = coalesce(%s, agent_version), status = %s, podkop_status = coalesce(%s, podkop_status), "
+        "updated_at = now() where id = %s",
+        (payload.get("external_ip"), payload.get("agent_version"), status_value, podkop_status, router_id),
     )
     commands = query_all(
         "select id, command_type, payload_json from commands where router_id = %s and status = 'queued' order by created_at asc limit 5",
