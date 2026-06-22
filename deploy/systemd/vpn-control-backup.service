@@ -1,0 +1,11 @@
+[Unit]
+Description=VPN Control Panel encrypted backup
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/vpn-control-panel/scripts/backup-now.sh
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

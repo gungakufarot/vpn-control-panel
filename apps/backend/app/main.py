@@ -1278,6 +1278,20 @@ def command_exists(command: str) -> bool:
     return subprocess.run(["sh", "-lc", f"command -v {command} >/dev/null 2>&1"], check=False).returncode == 0
 
 
+def parse_rclone_about(raw: str | None) -> dict[str, str | None]:
+    result = {"total": None, "used": None, "free": None, "trashed": None, "other": None}
+    if not raw:
+        return result
+    for line in raw.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        normalized = key.strip().lower()
+        if normalized in result:
+            result[normalized] = value.strip()
+    return result
+
+
 @app.get("/api/backups/status")
 def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rclone_installed = command_exists("rclone")
@@ -1286,29 +1300,46 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     remotes = listremotes.stdout.splitlines() if listremotes and listremotes.returncode == 0 else []
     gdrive_configured = "gdrive:" in remotes
     about = None
+    quota = parse_rclone_about(None)
     restic_repository_initialized = False
     restic_error = None
+    restic_broken_repository = False
+    last_snapshot = None
     if gdrive_configured:
         try:
             proc = subprocess.run(["rclone", "about", "gdrive:"], capture_output=True, text=True, timeout=20)
             about = proc.stdout if proc.returncode == 0 else proc.stderr
+            quota = parse_rclone_about(about)
         except subprocess.TimeoutExpired:
             about = "rclone about timed out"
+        config_check = subprocess.run(["rclone", "lsf", "gdrive:control-panel-backups/config"], capture_output=True, text=True, timeout=20)
+        dir_check = subprocess.run(["rclone", "lsf", "gdrive:control-panel-backups"], capture_output=True, text=True, timeout=20)
+        restic_broken_repository = dir_check.returncode == 0 and config_check.returncode != 0
     if restic_installed and gdrive_configured and settings.restic_password:
         env = {**os.environ, "RESTIC_PASSWORD": settings.restic_password}
         try:
-            proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots"], capture_output=True, text=True, timeout=30, env=env)
+            proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots", "--json"], capture_output=True, text=True, timeout=30, env=env)
             restic_repository_initialized = proc.returncode == 0
+            if proc.returncode == 0:
+                snapshots = json.loads(proc.stdout or "[]")
+                if snapshots:
+                    last_snapshot = snapshots[-1]
             if proc.returncode != 0:
                 restic_error = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else "restic_snapshots_failed"
         except subprocess.TimeoutExpired:
             restic_error = "restic snapshots timed out"
+        except json.JSONDecodeError:
+            restic_error = "restic snapshots json parse failed"
     last_backup = query_one("select * from backups order by created_at desc limit 1")
     prerequisites_ready = rclone_installed and restic_installed and gdrive_configured and bool(settings.restic_password)
     if not prerequisites_ready:
         status_value = "backup_destination_not_configured"
+    elif restic_broken_repository and not restic_repository_initialized:
+        status_value = "broken_repository"
     elif not restic_repository_initialized:
         status_value = "backup_repository_not_initialized"
+    elif last_backup and last_backup.get("status") == "failed":
+        status_value = "last_backup_failed"
     else:
         status_value = "ready"
     return {
@@ -1317,9 +1348,16 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         "gdrive_remote_configured": gdrive_configured,
         "restic_password_present": bool(settings.restic_password),
         "restic_repository_initialized": restic_repository_initialized,
+        "restic_broken_repository": restic_broken_repository,
         "restic_error": restic_error,
         "repository": settings.backup_restic_repository,
+        "quota": quota,
+        "quota_total": quota.get("total"),
+        "quota_free": quota.get("free"),
         "remote_about": about,
+        "last_snapshot": last_snapshot,
+        "last_snapshot_id": last_snapshot.get("short_id") if last_snapshot else None,
+        "last_snapshot_time": last_snapshot.get("time") if last_snapshot else None,
         "last_backup": last_backup,
         "status": status_value,
     }

@@ -343,7 +343,12 @@ function BackupsPage({ backupStatus }) {
       <div className="status-row"><span>restic installed</span><Badge tone={backupStatus?.restic_installed ? 'ok' : 'warn'}>{String(backupStatus?.restic_installed)}</Badge></div>
       <div className="status-row"><span>RESTIC_PASSWORD present</span><Badge tone={backupStatus?.restic_password_present ? 'ok' : 'warn'}>{String(backupStatus?.restic_password_present)}</Badge></div>
       <div className="status-row"><span>restic repository initialized</span><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{String(backupStatus?.restic_repository_initialized)}</Badge></div>
+      <div className="status-row"><span>broken repository detected</span><Badge tone={backupStatus?.restic_broken_repository ? 'danger' : 'ok'}>{String(backupStatus?.restic_broken_repository)}</Badge></div>
       <div className="status-row"><span>Status</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.status}</Badge></div>
+      <div className="status-row"><span>Google Drive total</span><strong>{backupStatus?.quota_total || 'unknown'}</strong></div>
+      <div className="status-row"><span>Google Drive free</span><strong>{backupStatus?.quota_free || 'unknown'}</strong></div>
+      <div className="status-row"><span>Last snapshot</span><strong>{backupStatus?.last_snapshot_id || 'none'}</strong></div>
+      <div className="status-row"><span>Last backup</span><strong>{backupStatus?.last_backup?.status || 'none'}</strong></div>
       {backupStatus?.restic_error && <p className="error">restic: {backupStatus.restic_error}</p>}
       <h3>Google Drive about</h3>
       <pre>{backupStatus?.remote_about || 'Нет данных'}</pre>
