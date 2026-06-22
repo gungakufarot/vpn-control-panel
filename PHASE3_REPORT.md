@@ -1,4 +1,4 @@
-# Phase 3 Report - Backup Repair and Router Preflight
+# Phase 3 Report - Backup Repair, Podkop Install, and Router Audit
 
 Date: 2026-06-22
 
@@ -13,11 +13,11 @@ Router SSH target used in this phase: `root@192.168.2.1:22`
 ## Safety Notes
 
 - No `.env`, API keys, router tokens, rclone config, restic password, Timeweb token, SSH keys, DB dumps, backup archives, app master key, or raw VPN URLs were committed.
-- No StealthSurf PATCH requests were made.
+- No StealthSurf PATCH requests were made by OpenCode. A pre-existing router cron job made automatic StealthSurf PATCH attempts and was disabled after explicit user confirmation.
 - No DNS records were changed.
-- No OpenWrt network/firewall settings were changed.
-- Podkop installation was not performed because a stop condition triggered during preflight.
-- No VPN config was applied to Podkop.
+- No OpenWrt `network` or `firewall` config was changed. Podkop startup changed `dhcp` and `podkop` config as part of service operation.
+- Podkop was installed only after router backup and user confirmation to preserve the existing Podkop config.
+- No new VPN config was applied by OpenCode. Existing router-side Podkop URL was preserved and then changed by the pre-existing failover cron before it was disabled.
 - No Phase 4 or Phase 5 work was started.
 
 ## Git State
@@ -34,12 +34,13 @@ Backup repair commits pushed during this run:
 29cfa2d Improve backup repair and status reporting
 16e0fe4 Populate backup remote path
 4e1bf0d Harden backup database status updates
+89fe430 Add phase 3 backup and router preflight report
 ```
 
-HEAD before this report commit:
+HEAD before this report update:
 
 ```text
-4e1bf0d Harden backup database status updates
+89fe430 Add phase 3 backup and router preflight report
 ```
 
 ## Phase 3A - Backup Repair
@@ -204,7 +205,7 @@ mixed_proxy_port_field=podkop.main.mixed_proxy_port
 mapping_status=detected_from_existing_config_but_service_missing
 ```
 
-### Stop Condition
+### Initial Stop Condition
 
 Stop condition triggered:
 
@@ -214,43 +215,265 @@ full URL appeared in command output during preflight uci show podkop
 
 The full URL is not written into this report or committed to git. Because it appeared in runtime command output, treat that router-side config URL as exposed and rotate/replace it later through the safe manual flow.
 
-Actions stopped:
+Actions initially stopped:
 
-- Podkop was not installed.
-- Router pre-install backup was not created because stop occurred before install step.
-- No `/etc/vpn-agent` files were installed.
+- Podkop install was paused.
 - No `/etc/config/network` or `/etc/config/firewall` changes were made.
-- No `/etc/config/podkop` changes were made.
 - No VPN apply/rollback was attempted.
+
+User then explicitly approved continuing with `Backup and preserve` for the existing `/etc/config/podkop`.
+
+## Phase 3B Continuation - Backup and Install
+
+### Official Podkop Install Source
+
+Official docs used:
+
+```text
+https://podkop.net/docs/install/
+https://github.com/itdoginfo/podkop
+```
+
+Docs requirement matched this router:
+
+- OpenWrt `24.10.7`
+- Overlay free before install: `52.7M`
+- Architecture: `aarch64_cortex-a53`
+- Router model: `Xiaomi Mi Router AX3000T`
+
+Conflict package check before install:
+
+```text
+getdomains_packages=
+https_dns_proxy_packages=
+iptables_legacy_packages=
+podkop_packages=jq=1.8.1-r1
+```
+
+### Pre-Install Backup
+
+Pre-install backup created on the router:
+
+```text
+/etc/vpn-agent/backups/pre-podkop-install-20260622T105537Z
+```
+
+Saved 20 files including config copies and UCI exports. The backup includes the preserved existing `/etc/config/podkop`; do not print or commit it because it contains a raw VPN URL.
+
+### Install Result
+
+Official installer script used from:
+
+```text
+https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh
+```
+
+Installer result:
+
+```text
+installer_exit=0
+podkop=v0.7.19-r1
+luci-app-podkop=v0.7.19-r1
+sing-box=1.12.22-r1
+jq=1.8.1-r1
+```
+
+Russian LuCI translation was not installed.
+
+Existing config was preserved by opkg:
+
+```text
+/etc/config/podkop preserved
+/etc/config/podkop-opkg created as package default
+/etc/config/sing-box preserved
+/etc/config/sing-box-opkg created as package default
+/etc/sing-box/config.json preserved/used
+/etc/sing-box/config.json-opkg created as package default
+```
+
+No raw VPN URL was printed during install output.
+
+### Runtime Fix
+
+Initial after-install audit showed:
+
+```text
+service podkop status -> not running
+sing-box process -> present
+127.0.0.1:2080 listener -> missing
+proxy health -> failed
+```
+
+Recent log showed `sing-box` failed to open `/tmp/sing-box/cache.db` because `/tmp/sing-box` did not exist.
+
+Runtime-only fix applied:
+
+```text
+mkdir -p /tmp/sing-box
+chmod 700 /tmp/sing-box
+service podkop stop
+service podkop start
+```
+
+After this fix:
+
+```text
+service podkop start rc=0
+service sing-box status=running
+listener 127.0.0.1:2080=active
+listener 127.0.0.1:9090=active
+```
+
+Note: `service podkop status` later returns `not running` again because the Podkop init service starts the controller script through procd while the active runtime daemon is `sing-box`. Health should be judged by `sing-box`, listeners, DNS, and proxy checks.
+
+### Runtime Health
+
+Final masked health check:
+
+```text
+direct_ip=92.62.70.24
+proxy_ip=77.90.61.174
+backend_health={"status":"ok","service":"vpn-control-panel","phase":"2","database":"ok","redis":"ok"}
+sing_box_status=running rc=0
+dnsmasq_status=running rc=0
+listener_2080=1
+failover_cron_lines=0
+```
+
+Current masked mapping:
+
+```text
+connection_type=proxy
+proxy_config_type=url
+proxy_string_scheme=vless
+proxy_string_length=272
+mixed_proxy_enabled=1
+mixed_proxy_port=2080
+source_network_interfaces=br-lan
+dns_server=77.88.8.8
+url_field=podkop.main.proxy_string
+```
+
+No raw URL is included in this report.
+
+### Post-Install Backup
+
+Post-install-success backup created:
+
+```text
+/etc/vpn-agent/backups/post-podkop-install-success-20260622T115700Z
+```
+
+Saved current router config, UCI exports, crontab, package list, and masked health summary. Do not print or commit backup contents because they may include raw VPN URLs.
+
+## Pre-Existing StealthSurf Failover Cron
+
+Read-only audit discovered an existing router automation:
+
+```text
+/root/podkop-stealthsurf-failover/stealthsurf-podkop-failover.sh
+```
+
+It was not created by OpenCode in this run. It was active in crontab and made StealthSurf PATCH attempts before it was disabled, including:
+
+```text
+PATCH settings failed ... http=429
+failover succeeded location_id=1
+```
+
+This explains why current `proxy_string_length` changed from the pre-install value. This also means the existing router-side URL should be considered exposed and externally mutated by previous automation.
+
+User approved disabling the old cron line.
+
+Crontab backup and disable record:
+
+```text
+/etc/vpn-agent/backups/disable-stealthsurf-failover-20260622T115622Z
+removed_failover_lines=1
+failover_lines_remaining=0
+podkop_list_update_lines_remaining=1
+```
+
+Only the cron line was removed. The directory, script, config, and secret files under `/root/podkop-stealthsurf-failover` were not deleted or edited.
 
 ## Router Files Changed
 
-No persistent config files were intentionally changed by OpenCode.
+Persistent file/config changes made or caused during Phase 3B:
 
-The preflight command included `opkg update` as requested by the spec; this refreshes package lists under OpenWrt runtime package list locations. No network/firewall/Podkop config was modified.
+- Installed packages: `podkop`, `luci-app-podkop`, `sing-box`.
+- Created package default conffiles: `/etc/config/podkop-opkg`, `/etc/config/sing-box-opkg`, `/etc/sing-box/config.json-opkg`.
+- Podkop startup changed `/etc/config/dhcp` and `/etc/config/podkop` compared with the pre-install backup.
+- OpenCode created `/tmp/sing-box` as a runtime directory for the configured cache path.
+- OpenCode removed only the old StealthSurf failover cron line after user approval.
+- Podkop created its own daily list update cron line: `13 9 * * * /usr/bin/podkop list_update`.
+
+Config comparison against pre-install backup:
+
+```text
+network_changed=no
+firewall_changed=no
+dhcp_changed=yes
+podkop_changed=yes
+system_changed=no
+dropbear_changed=no
+wireless_changed=no
+```
+
+No direct manual edits were made to `/etc/config/network` or `/etc/config/firewall`.
+
+## Backend Status Update
+
+Backend/router database was updated after successful masked runtime health:
+
+```text
+router_id=eea7432f-634e-4411-99bb-af433d35f8aa
+status=podkop_running
+podkop_status=podkop_running
+current_external_ip=92.62.70.24
+current_wan_interface=pppoe-wan
+internet_channel_id=87740697-1496-4ca1-a584-b35dda0b618a
+internet_channel_code=phase2-wan-083513
+internet_channel.current_external_ip=92.62.70.24
+```
+
+Server verification:
+
+```text
+postgres=healthy
+redis=healthy
+backend=healthy
+frontend=running
+caddy=running
+```
+
+Backend gap discovered:
+
+- `/api/router/heartbeat` updates `routers.status` but does not update `routers.podkop_status`.
+- `/api/routers/{router_id}` PATCH currently does not allow `podkop_status`.
+- For this run the router status was updated directly in PostgreSQL to keep the UI accurate.
 
 ## Blockers
 
-1. Router already has Podkop UCI config containing a full VPN URL, but the Podkop service is missing.
-2. The raw URL appeared in runtime command output, triggering the safety stop condition.
-3. Podkop installation method should be chosen only after deciding how to handle the existing partial/stale Podkop config.
-4. The existing router-side URL should be considered exposed and should be rotated/replaced later.
+1. The original router-side URL appeared in runtime command output before masking was added; treat it as exposed.
+2. The pre-existing failover cron made automatic StealthSurf PATCH requests before it was disabled; review/rotate StealthSurf state before Phase 4.
+3. Current Podkop config was changed by the old failover cron to `location_id=1` before disabling, so it is not the same URL seen in the initial preflight backup.
+4. Phase 3D safe `apply_connection_url`/rollback flow has not been implemented or tested yet.
+5. The `/tmp/sing-box` runtime directory is needed for the current cache path; because `/tmp` is volatile, Podkop may need a persistent pre-start fix or a config change before reboot testing.
 
-## Manual Actions Needed
+## Not Done
 
-1. Confirm whether to continue Phase 3B despite the pre-existing Podkop UCI config.
-2. Confirm whether the existing `/etc/config/podkop` should be preserved, backed up, and used as mapping source, or reset/recreated by the official Podkop installer.
-3. Confirm whether to rotate the exposed router-side VPN URL later in Phase 4 after safe apply/rollback is proven.
-4. Confirm if OpenCode should proceed with official Podkop install on this router after creating router backups.
+- No Phase 3D safe apply/rollback implementation was run.
+- No new StealthSurf config was selected or applied by OpenCode.
+- No StealthSurf PATCH was made by OpenCode.
+- No reboot test was performed.
+- Backup timer was still not enabled.
 
-## Next Safe Step If Approved
+## Next Safe Steps
 
-If you approve continuing Phase 3B:
+1. Add backend support so heartbeat updates `podkop_status`, or add a safe router audit endpoint for installed/runtime status.
+2. Add a router-side safe apply script for `podkop.main.proxy_string` with backup, masked logs, restart, healthcheck, and rollback.
+3. Add a persistent fix for `/tmp/sing-box` cache directory or change Podkop cache path to a path that exists at boot.
+4. Test rollback using a harmless masked config transition before any StealthSurf PATCH automation.
+5. Rotate/replace the exposed router-side VPN URL only after safe apply/rollback is proven.
 
-1. Create `/etc/vpn-agent/backups/pre-podkop-install-YYYYMMDD-HHMMSS` on router.
-2. Backup network/firewall/dhcp/podkop and UCI outputs with all future terminal output masked.
-3. Use official Podkop install documentation from `https://podkop.net/docs/install/`.
-4. Stop if the installer asks to remove/change unrelated network packages.
-5. Re-run masked Podkop audit and update backend status.
-
-Do not proceed to Podkop install, Phase 3D, Phase 4, or Phase 5 without explicit confirmation after this stop condition.
+Do not proceed to Phase 4/5 until Phase 3D safe apply/rollback is implemented and verified.
