@@ -35,12 +35,14 @@ Backup repair commits pushed during this run:
 16e0fe4 Populate backup remote path
 4e1bf0d Harden backup database status updates
 89fe430 Add phase 3 backup and router preflight report
+e0aaf7c Update phase 3 Podkop install report
+981df47 Persist router podkop status
 ```
 
 HEAD before this report update:
 
 ```text
-89fe430 Add phase 3 backup and router preflight report
+981df47 Persist router podkop status
 ```
 
 ## Phase 3A - Backup Repair
@@ -326,6 +328,38 @@ listener 127.0.0.1:9090=active
 
 Note: `service podkop status` later returns `not running` again because the Podkop init service starts the controller script through procd while the active runtime daemon is `sing-box`. Health should be judged by `sing-box`, listeners, DNS, and proxy checks.
 
+### Persistent Cache Path Fix
+
+To avoid requiring manual `/tmp/sing-box` creation after reboot, Podkop cache path was changed with backup, restart, healthcheck, and rollback logic:
+
+```text
+backup_dir=/etc/vpn-agent/backups/pre-cache-path-fix-20260622T120834Z
+old_cache_path=/tmp/sing-box/cache.db
+new_cache_path=/tmp/sing-box-cache.db
+cache_path_fix=success
+proxy_ip=77.90.61.174
+listener_2080=1
+```
+
+Post-fix backup:
+
+```text
+/etc/vpn-agent/backups/post-cache-path-fix-20260622T120906Z
+```
+
+Post-fix summary:
+
+```text
+cache_path=/tmp/sing-box-cache.db
+sing_box_status=running rc=0
+dnsmasq_status=running rc=0
+listener_2080=1
+failover_cron_lines=0
+podkop_list_update_cron_lines=1
+proxy_ip=77.90.61.174
+backend_health={"status":"ok","service":"vpn-control-panel","phase":"2","database":"ok","redis":"ok"}
+```
+
 ### Runtime Health
 
 Final masked health check:
@@ -403,7 +437,7 @@ Persistent file/config changes made or caused during Phase 3B:
 - Installed packages: `podkop`, `luci-app-podkop`, `sing-box`.
 - Created package default conffiles: `/etc/config/podkop-opkg`, `/etc/config/sing-box-opkg`, `/etc/sing-box/config.json-opkg`.
 - Podkop startup changed `/etc/config/dhcp` and `/etc/config/podkop` compared with the pre-install backup.
-- OpenCode created `/tmp/sing-box` as a runtime directory for the configured cache path.
+- OpenCode created `/tmp/sing-box` as an initial runtime directory, then changed `podkop.settings.cache_path` to `/tmp/sing-box-cache.db` after backup and healthcheck.
 - OpenCode removed only the old StealthSurf failover cron line after user approval.
 - Podkop created its own daily list update cron line: `13 9 * * * /usr/bin/podkop list_update`.
 
@@ -446,11 +480,14 @@ frontend=running
 caddy=running
 ```
 
-Backend gap discovered:
+Backend gap fixed and deployed:
 
-- `/api/router/heartbeat` updates `routers.status` but does not update `routers.podkop_status`.
-- `/api/routers/{router_id}` PATCH currently does not allow `podkop_status`.
-- For this run the router status was updated directly in PostgreSQL to keep the UI accurate.
+- Commit: `981df47 Persist router podkop status`.
+- Deployment marker: `/opt/vpn-control-panel/.deploy-commit = 981df47`.
+- `/api/router/heartbeat` now persists `podkop_status` when supplied.
+- `/api/routers/{router_id}` PATCH now allows `podkop_status`.
+- Deployed backend verification: `podkop_status_allowed=true`.
+- The router status was initially updated directly in PostgreSQL before this backend fix was deployed.
 
 ## Blockers
 
@@ -458,7 +495,7 @@ Backend gap discovered:
 2. The pre-existing failover cron made automatic StealthSurf PATCH requests before it was disabled; review/rotate StealthSurf state before Phase 4.
 3. Current Podkop config was changed by the old failover cron to `location_id=1` before disabling, so it is not the same URL seen in the initial preflight backup.
 4. Phase 3D safe `apply_connection_url`/rollback flow has not been implemented or tested yet.
-5. The `/tmp/sing-box` runtime directory is needed for the current cache path; because `/tmp` is volatile, Podkop may need a persistent pre-start fix or a config change before reboot testing.
+5. Reboot behavior has not been tested after the cache path fix.
 
 ## Not Done
 
@@ -470,10 +507,9 @@ Backend gap discovered:
 
 ## Next Safe Steps
 
-1. Add backend support so heartbeat updates `podkop_status`, or add a safe router audit endpoint for installed/runtime status.
-2. Add a router-side safe apply script for `podkop.main.proxy_string` with backup, masked logs, restart, healthcheck, and rollback.
-3. Add a persistent fix for `/tmp/sing-box` cache directory or change Podkop cache path to a path that exists at boot.
-4. Test rollback using a harmless masked config transition before any StealthSurf PATCH automation.
-5. Rotate/replace the exposed router-side VPN URL only after safe apply/rollback is proven.
+1. Add a router-side safe apply script for `podkop.main.proxy_string` with backup, masked logs, restart, healthcheck, and rollback.
+2. Test rollback using a harmless masked config transition before any StealthSurf PATCH automation.
+3. Reboot-test the router after confirming a maintenance window.
+4. Rotate/replace the exposed router-side VPN URL only after safe apply/rollback is proven.
 
 Do not proceed to Phase 4/5 until Phase 3D safe apply/rollback is implemented and verified.
