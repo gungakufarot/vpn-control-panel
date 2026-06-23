@@ -1,7 +1,7 @@
 {
-  "name": "vpn-control-panel-frontend",
+  "name": "edgelink-manager-frontend",
   "private": true,
-  "version": "0.2.0-phase2",
+  "version": "0.3.0-phase3e",
   "type": "module",
   "scripts": {
     "build": "vite build",
