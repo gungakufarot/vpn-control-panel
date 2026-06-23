@@ -1,0 +1,111 @@
+#!/bin/sh
+set -u
+
+CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
+[ -f "$CONFIG_FILE" ] || exit 0
+. "$CONFIG_FILE"
+
+API_BASE="${API_BASE%/}"
+POLL_INTERVAL="${POLL_INTERVAL:-20}"
+
+api_get_next() {
+  out="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 25 -H "Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/next-command?router_id=${ROUTER_ID}" > "$out" 2>/dev/null
+    return $?
+  fi
+  wget -qO "$out" -T 25 --header="Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/next-command?router_id=${ROUTER_ID}" 2>/dev/null
+}
+
+api_post() {
+  body="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
+    return
+  fi
+  wget -qO- -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
+}
+
+parse_value() {
+  key="$1"
+  file="$2"
+  awk -F= -v k="$key" '$1 == k { sub($1 "=", ""); print; exit }' "$file"
+}
+
+post_health_result() {
+  command_id="$1"
+  event="$2"
+  out="$3"
+  status_value="$(printf '%s\n' "$out" | awk -F= '/^STATUS=/ {print $2; exit}')"
+  direct_ip="$(printf '%s\n' "$out" | awk -F= '/^DIRECT_IP=/ {print $2; exit}')"
+  proxy_ip="$(printf '%s\n' "$out" | awk -F= '/^PROXY_IP=/ {print $2; exit}')"
+  sing_box_status="$(printf '%s\n' "$out" | awk -F= '/^SING_BOX_STATUS=/ {print $2; exit}')"
+  final_event="$event"
+  case "$status_value" in
+    success_verified|service_running_proxy_verified|healthcheck_success) ;;
+    *)
+      [ "$event" = "router_healthcheck_success" ] && final_event="router_healthcheck_failed"
+      [ "$event" = "router_podkop_audit_success" ] && final_event="router_podkop_audit_failed"
+      ;;
+  esac
+  api_post "router_id=${ROUTER_ID}
+router_token=${ROUTER_TOKEN}
+command_id=${command_id}
+status=${status_value}
+event=${final_event}
+health_status=${status_value}
+direct_ip=${direct_ip}
+proxy_ip=${proxy_ip}
+sing_box_status=${sing_box_status}
+mixed_proxy_port=${MIXED_PROXY_PORT:-2080}"
+  printf 'status=%s\n' "$status_value"
+}
+
+run_once() {
+  tmp="/tmp/vpn-agent-command.$$"
+  rm -f "$tmp"
+  if ! api_get_next "$tmp"; then
+    rm -f "$tmp"
+    return 0
+  fi
+  command="$(parse_value COMMAND "$tmp")"
+  command_id="$(parse_value COMMAND_ID "$tmp")"
+  case "$command" in
+    none|"") rm -f "$tmp"; return 0 ;;
+    run_healthcheck)
+      out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+      post_health_result "$command_id" "router_healthcheck_success" "$out"
+      ;;
+    podkop_audit)
+      out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+      post_health_result "$command_id" "router_podkop_audit_success" "$out"
+      ;;
+    restart_podkop)
+      service podkop restart >/dev/null 2>&1 || true
+      sleep 12
+      out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+      post_health_result "$command_id" "router_command_result" "$out"
+      ;;
+    apply_connection_url|apply_connection_url_test_force_failure)
+      /usr/bin/vpn-agent-apply "$tmp"
+      ;;
+    *)
+      api_post "router_id=${ROUTER_ID}
+router_token=${ROUTER_TOKEN}
+command_id=${command_id}
+status=failed
+event=router_command_rejected
+error_message=command_not_allowed"
+      ;;
+  esac
+  rm -f "$tmp"
+}
+
+if [ "${1:-}" = "daemon" ]; then
+  while true; do
+    run_once
+    sleep "$POLL_INTERVAL"
+  done
+fi
+
+run_once

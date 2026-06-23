@@ -192,7 +192,7 @@ function SitesPage({ clients, sites, reload }) {
   );
 }
 
-function ChannelsPage({ clients, sites, channels, vpnConfigs, reload }) {
+function ChannelsPage({ clients, sites, channels, routers, vpnConfigs, reload }) {
   const [form, setForm] = useState({ client_id: '', site_id: '', code: '', label: '', provider_name: '', wan_label: '', status: 'active' });
 
   async function create(event) {
@@ -230,12 +230,97 @@ function ChannelsPage({ clients, sites, channels, vpnConfigs, reload }) {
           ))}
         </tbody></table>
       </article>
+      <article className="panel table-panel">
+        <h2>Router apply status by channel</h2>
+        <table><thead><tr><th>Channel</th><th>Router</th><th>Assigned VPN</th><th>Applied version</th><th>Assigned version</th><th>Last health</th><th>Last apply</th></tr></thead><tbody>
+          {routers.map((router) => (
+            <tr key={router.id}>
+              <td>{router.internet_channel_code}</td>
+              <td>{router.name}</td>
+              <td>{router.assigned_vpn_config_title || <Badge tone="warn">not assigned</Badge>}</td>
+              <td>{router.applied_config_version || 'none'}</td>
+              <td>{router.assigned_config_version || 'none'}</td>
+              <td><Badge tone={['success_verified', 'service_running_proxy_verified', 'healthcheck_success'].includes(router.last_healthcheck_status) ? 'ok' : 'warn'}>{router.last_healthcheck_status || 'none'}</Badge></td>
+              <td><Badge tone={['success_verified', 'service_running_proxy_verified'].includes(router.last_apply_status) ? 'ok' : 'warn'}>{router.last_apply_status || 'none'}</Badge></td>
+            </tr>
+          ))}
+        </tbody></table>
+      </article>
     </section>
   );
 }
 
-function RoutersPage({ routers }) {
-  return <TablePanel title="Роутеры" headers={['Name', 'Client', 'Site', 'Internet Channel', 'Model', 'OpenWrt', 'Agent', 'External IP', 'Status', 'Last seen']} rows={routers.map((router) => [router.name || router.hostname, router.client_name, router.site_name, router.internet_channel_code, router.model, router.openwrt_version, router.agent_version, router.current_external_ip, <Badge key={router.id} tone={router.status === 'podkop_missing' ? 'warn' : 'neutral'}>{router.status}</Badge>, router.last_seen_at])} />;
+function routerApplyReasons(router, backupStatus) {
+  const reasons = [];
+  if (router.status !== 'podkop_running') reasons.push('router_status_not_podkop_running');
+  if (router.podkop_status !== 'podkop_running') reasons.push('podkop_status_not_running');
+  if (router.podkop_url_field !== 'podkop.main.proxy_string') reasons.push('podkop_url_field_not_confirmed');
+  if (Number(router.mixed_proxy_port || 0) !== 2080) reasons.push('mixed_proxy_port_not_2080');
+  if (!router.internet_channel_id) reasons.push('router_not_bound_to_internet_channel');
+  if (!router.assigned_vpn_config_id) reasons.push('internet_channel_has_no_assigned_vpn_config');
+  if (!router.assigned_vpn_config_masked) reasons.push('assigned_vpn_config_has_no_encrypted_url');
+  if (backupStatus?.status !== 'ready') reasons.push('backup_status_not_ready');
+  return reasons;
+}
+
+function RoutersPage({ routers, backupStatus, reload }) {
+  const [message, setMessage] = useState('');
+
+  async function action(router, path, body = {}) {
+    setMessage('');
+    const data = await api(path, { method: 'POST', body: JSON.stringify(body) });
+    setMessage(`Queued ${data.command_type || 'command'}: ${data.id}`);
+    reload();
+  }
+
+  async function pushConfig(router) {
+    const readiness = await api(`/api/routers/${router.id}/apply-readiness`);
+    if (!readiness.enabled) {
+      setMessage(`Disabled: ${readiness.reasons.join(', ')}`);
+      return;
+    }
+    const c = readiness.confirmation;
+    const ok = window.confirm(`Это действие изменит /etc/config/podkop на роутере.\nПеред изменением будет создан backup.\nЕсли healthcheck не пройдёт, будет выполнен rollback.\nПолная VPN-ссылка не будет показана в логах.\nПродолжить?\n\nRouter: ${c.router}\nInternet Channel: ${c.internet_channel}\nMasked VPN URL: ${c.masked_vpn_url}\nConfig version: ${c.config_version}\nPodkop field: ${c.podkop_field}\nMixed proxy port: ${c.mixed_proxy_port}`);
+    if (!ok) return;
+    await action(router, `/api/routers/${router.id}/commands/apply-current-config`, { confirm: true });
+  }
+
+  return (
+    <section className="stack">
+      {message && <article className="panel"><strong>{message}</strong></article>}
+      <article className="panel table-panel">
+        <h2>Роутеры</h2>
+        <table><thead><tr><th>Name</th><th>Channel</th><th>Podkop</th><th>sing-box</th><th>Port</th><th>Direct IP</th><th>Proxy IP</th><th>Health</th><th>Apply</th><th>Backup</th><th>Assigned VPN</th><th>Actions</th></tr></thead><tbody>
+          {routers.map((router) => {
+            const reasons = routerApplyReasons(router, backupStatus);
+            const disabled = reasons.length > 0;
+            return (
+              <tr key={router.id}>
+                <td>{router.name || router.hostname}<br /><small>{router.model}</small></td>
+                <td>{router.internet_channel_code || <Badge tone="warn">not bound</Badge>}</td>
+                <td><Badge tone={router.podkop_status === 'podkop_running' ? 'ok' : 'warn'}>{router.podkop_status}</Badge></td>
+                <td><Badge tone={router.sing_box_status === 'running' ? 'ok' : 'warn'}>{router.sing_box_status || 'unknown'}</Badge></td>
+                <td>{router.mixed_proxy_port || 'unknown'}</td>
+                <td>{router.direct_ip || router.current_external_ip}</td>
+                <td>{router.proxy_ip || 'unknown'}</td>
+                <td>{router.last_healthcheck_status || 'none'}<br /><small>{router.last_healthcheck_at || ''}</small></td>
+                <td>{router.last_apply_status || 'none'}<br /><small>applied v{router.applied_config_version || 'none'}</small></td>
+                <td><small>{router.last_backup_path || 'none'}</small></td>
+                <td>{router.assigned_vpn_config_title || <Badge tone="warn">not assigned</Badge>}<br /><small>{router.assigned_vpn_config_masked || ''}</small></td>
+                <td>
+                  <button className="small" onClick={() => action(router, `/api/routers/${router.id}/commands/run-healthcheck`)}>Run healthcheck</button>
+                  <button className="small" onClick={() => action(router, `/api/routers/${router.id}/commands/podkop-audit`)}>Run Podkop audit</button>
+                  <button className="small" disabled={disabled} title={reasons.join(', ')} onClick={() => action(router, `/api/routers/${router.id}/commands/rollback-test`)}>Run rollback test</button>
+                  <button className="small" disabled={disabled} title={reasons.join(', ')} onClick={() => pushConfig(router)}>Push current VPN config</button>
+                  {disabled && <small className="muted">Disabled: {reasons.join(', ')}</small>}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody></table>
+      </article>
+    </section>
+  );
 }
 
 function StealthSurfPage({ clients, accounts, reload }) {
@@ -278,16 +363,11 @@ function StealthSurfPage({ clients, accounts, reload }) {
 
 function VpnConfigsPage({ vpnConfigs, channels, reload }) {
   const [manual, setManual] = useState({ title: '', protocol: 'vless', connection_url: '' });
-  const [revealed, setRevealed] = useState('');
   async function createManual(event) {
     event.preventDefault();
     await api('/api/vpn-configs/manual', { method: 'POST', body: JSON.stringify(manual) });
     setManual({ title: '', protocol: 'vless', connection_url: '' });
     reload();
-  }
-  async function reveal(id) {
-    const data = await api(`/api/vpn-configs/${id}/reveal`, { method: 'POST', body: JSON.stringify({}) });
-    setRevealed(data.connection_url);
   }
   return (
     <section className="stack">
@@ -298,11 +378,10 @@ function VpnConfigsPage({ vpnConfigs, channels, reload }) {
         <Field label="connection_url" value={manual.connection_url} onChange={(connection_url) => setManual({ ...manual, connection_url })} type="password" />
         <button>Create encrypted</button>
       </form>
-      {revealed && <article className="panel danger-zone"><h3>Full URL revealed</h3><code>{revealed}</code></article>}
       <article className="panel table-panel">
         <h2>VPN Configs</h2>
-        <table><thead><tr><th>Title</th><th>Source</th><th>ID</th><th>Protocol</th><th>Location</th><th>Server</th><th>Expires</th><th>Assigned channel</th><th>Status</th><th>URL</th><th>Actions</th></tr></thead><tbody>
-          {vpnConfigs.map((config) => <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config.stealthsurf_config_id}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.assigned_channel_code}</td><td><Badge>{config.status}</Badge></td><td>{config.connection_url_masked}</td><td><button className="small" onClick={() => reveal(config.id)}>Reveal URL</button><select defaultValue="" onChange={(event) => event.target.value && api(`/api/vpn-configs/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Assign</option>{channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.code}</option>)}</select></td></tr>)}
+        <table><thead><tr><th>Title</th><th>Source</th><th>ID</th><th>Version</th><th>Protocol</th><th>Location</th><th>Server</th><th>Expires</th><th>Assigned channel</th><th>Status</th><th>URL</th><th>External change</th><th>Actions</th></tr></thead><tbody>
+          {vpnConfigs.map((config) => <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config.stealthsurf_config_id}</td><td>{config.config_version}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.assigned_channel_code}</td><td><Badge>{config.status}</Badge></td><td>{config.connection_url_masked}</td><td>{config.synced_external_change ? <Badge tone="warn">refreshed after old cron disabled</Badge> : <Badge>none</Badge>}</td><td><select defaultValue="" onChange={(event) => event.target.value && api(`/api/vpn-configs/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Assign</option>{channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.code}</option>)}</select></td></tr>)}
         </tbody></table>
       </article>
     </section>
@@ -349,6 +428,10 @@ function BackupsPage({ backupStatus }) {
       <div className="status-row"><span>Google Drive free</span><strong>{backupStatus?.quota_free || 'unknown'}</strong></div>
       <div className="status-row"><span>Last snapshot</span><strong>{backupStatus?.last_snapshot_id || 'none'}</strong></div>
       <div className="status-row"><span>Last backup</span><strong>{backupStatus?.last_backup?.status || 'none'}</strong></div>
+      <div className="status-row"><span>daily timer enabled</span><Badge tone={backupStatus?.daily_timer_enabled ? 'ok' : 'warn'}>{backupStatus?.daily_timer_enabled ? 'yes' : 'no'}</Badge></div>
+      <div className="status-row"><span>next run</span><strong>{backupStatus?.daily_timer_next_run || 'unknown'}</strong></div>
+      <div className="status-row"><span>last run</span><strong>{backupStatus?.daily_timer_last_run || 'unknown'}</strong></div>
+      <div className="status-row"><span>timer status</span><strong>{backupStatus?.daily_timer_status || 'unknown'}</strong></div>
       {backupStatus?.restic_error && <p className="error">restic: {backupStatus.restic_error}</p>}
       <h3>Google Drive about</h3>
       <pre>{backupStatus?.remote_about || 'Нет данных'}</pre>
@@ -438,8 +521,8 @@ function App() {
         {page === 'dashboard' && <Dashboard status={data.status} backupStatus={data.backupStatus} clients={data.clients} channels={data.channels} routers={data.routers} vpnConfigs={data.vpnConfigs} accounts={data.accounts} />}
         {page === 'clients' && <ClientsPage clients={data.clients} reload={loadAll} />}
         {page === 'sites' && <SitesPage clients={data.clients} sites={data.sites} reload={loadAll} />}
-        {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} vpnConfigs={data.vpnConfigs} reload={loadAll} />}
-        {page === 'routers' && <RoutersPage routers={data.routers} />}
+        {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} vpnConfigs={data.vpnConfigs} reload={loadAll} />}
+        {page === 'routers' && <RoutersPage routers={data.routers} backupStatus={data.backupStatus} reload={loadAll} />}
         {page === 'stealthsurf' && <StealthSurfPage clients={data.clients} accounts={data.accounts} reload={loadAll} />}
         {page === 'vpn' && <VpnConfigsPage vpnConfigs={data.vpnConfigs} channels={data.channels} reload={loadAll} />}
         {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} reload={loadAll} />}

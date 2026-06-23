@@ -1,0 +1,69 @@
+#!/bin/sh
+set -u
+
+CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+API_BASE="${API_BASE:-https://api.ulukman.top}"
+MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
+
+fetch_direct() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 8 "$1" 2>/dev/null || true
+    return
+  fi
+  wget -qO- -T 8 "$1" 2>/dev/null || true
+}
+
+DIRECT_IP="$(fetch_direct https://api.ipify.org)"
+PING_OK=0
+ping -c 2 -W 2 77.88.8.8 >/dev/null 2>&1 && PING_OK=1
+
+BACKEND_OK=0
+fetch_direct "${API_BASE%/}/health" | grep -q '"status":"ok"' && BACKEND_OK=1
+
+if ! uci -q show podkop >/dev/null 2>&1; then
+  STATUS="podkop_missing"
+elif ! service sing-box status >/dev/null 2>&1 && ! pgrep -f sing-box >/dev/null 2>&1; then
+  STATUS="sing_box_down"
+else
+  LISTENER_OK=0
+  if command -v netstat >/dev/null 2>&1; then
+    netstat -lntp 2>/dev/null | grep -q ":${MIXED_PROXY_PORT} " && LISTENER_OK=1
+  fi
+  if [ "$LISTENER_OK" = "0" ] && command -v ss >/dev/null 2>&1; then
+    ss -lnt 2>/dev/null | grep -q ":${MIXED_PROXY_PORT} " && LISTENER_OK=1
+  fi
+  if [ "$LISTENER_OK" = "0" ]; then
+    STATUS="proxy_listener_missing"
+  elif [ -z "$DIRECT_IP" ] && [ "$PING_OK" = "0" ]; then
+    STATUS="wan_down"
+  elif command -v curl >/dev/null 2>&1; then
+    PROXY_IP="$(curl -fsS --max-time 12 --proxy "socks5h://127.0.0.1:${MIXED_PROXY_PORT}" https://api.ipify.org 2>/dev/null || true)"
+    curl -fsS --max-time 12 --proxy "socks5h://127.0.0.1:${MIXED_PROXY_PORT}" https://cp.cloudflare.com/generate_204 >/dev/null 2>&1
+    PROXY_HTTP_OK=$?
+    if [ -n "$PROXY_IP" ] && [ "$PROXY_HTTP_OK" = "0" ] && [ "$BACKEND_OK" = "1" ]; then
+      STATUS="success_verified"
+    elif [ -n "$PROXY_IP" ]; then
+      STATUS="service_running_proxy_verified"
+    else
+      STATUS="vpn_proxy_failed"
+    fi
+  else
+    PROXY_IP=""
+    STATUS="service_running_proxy_unverified"
+  fi
+fi
+
+SING_BOX_STATUS="stopped"
+service sing-box status >/dev/null 2>&1 && SING_BOX_STATUS="running"
+[ "$SING_BOX_STATUS" = "stopped" ] && pgrep -f sing-box >/dev/null 2>&1 && SING_BOX_STATUS="running"
+
+printf 'STATUS=%s\n' "$STATUS"
+printf 'HEALTH_STATUS=%s\n' "$STATUS"
+printf 'DIRECT_IP=%s\n' "$DIRECT_IP"
+printf 'PROXY_IP=%s\n' "${PROXY_IP:-}"
+printf 'SING_BOX_STATUS=%s\n' "$SING_BOX_STATUS"
+printf 'MIXED_PROXY_PORT=%s\n' "$MIXED_PROXY_PORT"
+printf 'BACKEND_OK=%s\n' "$BACKEND_OK"
+printf 'PING_OK=%s\n' "$PING_OK"

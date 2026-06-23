@@ -1,0 +1,175 @@
+#!/bin/sh
+set -u
+
+CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
+COMMAND_FILE="${1:-}"
+
+if [ -z "$COMMAND_FILE" ] || [ ! -f "$COMMAND_FILE" ]; then
+  printf 'status=missing_command_file\n'
+  exit 1
+fi
+
+. "$CONFIG_FILE"
+CONFIG_PODKOP_URL_FIELD="${PODKOP_URL_FIELD:-podkop.main.proxy_string}"
+CONFIG_MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
+. "$COMMAND_FILE"
+
+API_BASE="${API_BASE%/}"
+COMMAND_PODKOP_URL_FIELD="${PODKOP_URL_FIELD:-}"
+PODKOP_URL_FIELD="$CONFIG_PODKOP_URL_FIELD"
+MIXED_PROXY_PORT="$CONFIG_MIXED_PROXY_PORT"
+
+api_post() {
+  body="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
+    return
+  fi
+  wget -qO- -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
+}
+
+mask_urls() {
+  sed -e 's#vless://[^[:space:]]*#vless://***#g' \
+      -e 's#trojan://[^[:space:]]*#trojan://***#g' \
+      -e 's#ss://[^[:space:]]*#ss://***#g' \
+      -e 's#hysteria2://[^[:space:]]*#hysteria2://***#g'
+}
+
+post_result() {
+  status="$1"
+  event="$2"
+  extra="$3"
+  api_post "router_id=${ROUTER_ID}
+router_token=${ROUTER_TOKEN}
+command_id=${COMMAND_ID}
+status=${status}
+event=${event}
+config_version=${CONFIG_VERSION:-}
+${extra}"
+}
+
+allowed_url() {
+  case "$1" in
+    vless://*|trojan://*|ss://*|hysteria2://*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if [ "$COMMAND_PODKOP_URL_FIELD" != "$CONFIG_PODKOP_URL_FIELD" ] || [ "$COMMAND_PODKOP_URL_FIELD" != "podkop.main.proxy_string" ]; then
+  post_result "failed" "router_apply_failed" "error_message=podkop_field_mismatch"
+  exit 1
+fi
+
+if [ -z "${COMMAND_ID:-}" ]; then
+  printf 'status=command_id_missing\n'
+  exit 1
+fi
+
+if [ "${USE_CURRENT_URL:-0}" = "1" ]; then
+  NEW_URL="$(uci -q get "$PODKOP_URL_FIELD" 2>/dev/null || true)"
+else
+  if [ -z "${URL_B64:-}" ]; then
+    post_result "failed" "router_apply_failed" "error_message=url_missing"
+    exit 1
+  fi
+  NEW_URL="$(printf '%s' "$URL_B64" | base64 -d 2>/dev/null || true)"
+fi
+
+if ! allowed_url "$NEW_URL"; then
+  post_result "failed" "router_apply_failed" "error_message=url_scheme_not_allowed"
+  exit 1
+fi
+
+STAMP="$(date -u +%Y%m%d-%H%M%S 2>/dev/null || date +%Y%m%d-%H%M%S)"
+BACKUP_DIR="/etc/vpn-agent/backups/apply-${STAMP}"
+umask 077
+mkdir -p "$BACKUP_DIR"
+if [ ! -f /etc/config/podkop ]; then
+  post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+error_message=podkop_config_missing"
+  exit 1
+fi
+cp /etc/config/podkop "$BACKUP_DIR/podkop.before" || {
+  post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+error_message=podkop_backup_failed"
+  exit 1
+}
+uci show podkop > "$BACKUP_DIR/uci-podkop.before.raw.txt" 2>/dev/null || true
+uci show podkop 2>/dev/null | mask_urls > "$BACKUP_DIR/uci-podkop.before.masked.txt" || true
+uci -q get "$PODKOP_URL_FIELD" > "$BACKUP_DIR/old-url.raw" 2>/dev/null || true
+
+post_result "running" "router_podkop_backup_created" "backup_path=${BACKUP_DIR}"
+post_result "running" "router_apply_started" "backup_path=${BACKUP_DIR}"
+
+uci set "${PODKOP_URL_FIELD}=${NEW_URL}" || {
+  post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+error_message=uci_set_failed"
+  exit 1
+}
+uci commit podkop || {
+  post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+error_message=uci_commit_failed"
+  exit 1
+}
+service podkop restart >/dev/null 2>&1 || true
+sleep 15
+
+HEALTH_OUT="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+HEALTH_STATUS="$(printf '%s\n' "$HEALTH_OUT" | awk -F= '/^STATUS=/ {print $2; exit}')"
+DIRECT_IP="$(printf '%s\n' "$HEALTH_OUT" | awk -F= '/^DIRECT_IP=/ {print $2; exit}')"
+PROXY_IP="$(printf '%s\n' "$HEALTH_OUT" | awk -F= '/^PROXY_IP=/ {print $2; exit}')"
+SING_BOX_STATUS="$(printf '%s\n' "$HEALTH_OUT" | awk -F= '/^SING_BOX_STATUS=/ {print $2; exit}')"
+
+if [ "${FORCE_HEALTHCHECK_FAIL:-0}" = "1" ]; then
+  HEALTH_STATUS="forced_fail"
+fi
+
+if [ "$HEALTH_STATUS" = "success_verified" ] || [ "$HEALTH_STATUS" = "service_running_proxy_verified" ]; then
+  printf '%s\n' "${CONFIG_VERSION:-}" > /etc/vpn-agent/last_good_config_version
+  printf '%s\n' "$HEALTH_STATUS" > /etc/vpn-agent/last_apply_status
+  post_result "$HEALTH_STATUS" "router_apply_success" "backup_path=${BACKUP_DIR}
+health_status=${HEALTH_STATUS}
+direct_ip=${DIRECT_IP}
+proxy_ip=${PROXY_IP}
+sing_box_status=${SING_BOX_STATUS}"
+  printf 'status=%s\nbackup_path=%s\n' "$HEALTH_STATUS" "$BACKUP_DIR"
+  exit 0
+fi
+
+post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+health_status=${HEALTH_STATUS}
+direct_ip=${DIRECT_IP}
+proxy_ip=${PROXY_IP}
+sing_box_status=${SING_BOX_STATUS}"
+post_result "running" "router_rollback_started" "backup_path=${BACKUP_DIR}
+health_status=${HEALTH_STATUS}"
+cp "$BACKUP_DIR/podkop.before" /etc/config/podkop
+uci commit podkop >/dev/null 2>&1 || true
+service podkop restart >/dev/null 2>&1 || true
+sleep 10
+
+ROLLBACK_HEALTH_OUT="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+ROLLBACK_STATUS="$(printf '%s\n' "$ROLLBACK_HEALTH_OUT" | awk -F= '/^STATUS=/ {print $2; exit}')"
+ROLLBACK_DIRECT_IP="$(printf '%s\n' "$ROLLBACK_HEALTH_OUT" | awk -F= '/^DIRECT_IP=/ {print $2; exit}')"
+ROLLBACK_PROXY_IP="$(printf '%s\n' "$ROLLBACK_HEALTH_OUT" | awk -F= '/^PROXY_IP=/ {print $2; exit}')"
+ROLLBACK_SING_BOX_STATUS="$(printf '%s\n' "$ROLLBACK_HEALTH_OUT" | awk -F= '/^SING_BOX_STATUS=/ {print $2; exit}')"
+
+if [ "$ROLLBACK_STATUS" = "success_verified" ] || [ "$ROLLBACK_STATUS" = "service_running_proxy_verified" ]; then
+  printf 'failed_rolled_back\n' > /etc/vpn-agent/last_apply_status
+  post_result "failed_rolled_back" "router_rollback_success" "backup_path=${BACKUP_DIR}
+health_status=${ROLLBACK_STATUS}
+direct_ip=${ROLLBACK_DIRECT_IP}
+proxy_ip=${ROLLBACK_PROXY_IP}
+sing_box_status=${ROLLBACK_SING_BOX_STATUS}"
+  printf 'status=failed_rolled_back\nbackup_path=%s\nhealth_status=%s\n' "$BACKUP_DIR" "$ROLLBACK_STATUS"
+  exit 0
+fi
+
+printf 'rollback_failed\n' > /etc/vpn-agent/last_apply_status
+post_result "rollback_failed" "router_rollback_failed" "backup_path=${BACKUP_DIR}
+health_status=${ROLLBACK_STATUS}
+direct_ip=${ROLLBACK_DIRECT_IP}
+proxy_ip=${ROLLBACK_PROXY_IP}
+sing_box_status=${ROLLBACK_SING_BOX_STATUS}"
+printf 'status=rollback_failed\nbackup_path=%s\nhealth_status=%s\n' "$BACKUP_DIR" "$ROLLBACK_STATUS"
+exit 2

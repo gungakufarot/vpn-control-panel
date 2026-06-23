@@ -97,6 +97,7 @@ th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-
 .status-row { display: flex; justify-content: space-between; gap: 18px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .alerts { display: flex; flex-wrap: wrap; gap: 10px; }
 .error { color: var(--danger); }
+.muted, small { color: var(--muted); }
 pre, code.command, .danger-zone code { display: block; white-space: pre-wrap; word-break: break-word; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: rgba(0,0,0,0.24); color: var(--accent); }
 .danger-zone code { color: var(--danger); }
 .readable { max-width: 860px; }

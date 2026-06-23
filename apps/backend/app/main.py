@@ -86,6 +86,38 @@ def mask_secret(raw: str) -> str:
     return f"{raw[:4]}***{raw[-2:]} len={len(raw)}"
 
 
+def sanitize_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).lower()
+            if any(secret_key in normalized for secret_key in ("token", "api_key", "url_b64", "connection_url", "old_url", "new_url", "raw_url")):
+                sanitized[key] = "***"
+            else:
+                sanitized[key] = sanitize_value(item)
+        return sanitized
+    if isinstance(value, list):
+        return [sanitize_value(item) for item in value]
+    if isinstance(value, str) and any(value.startswith(f"{scheme}://") for scheme in ("vless", "trojan", "ss", "hysteria2")):
+        return mask_secret(value)
+    return value
+
+
+def is_allowed_vpn_url(raw: str) -> bool:
+    return any(raw.startswith(f"{scheme}://") for scheme in ("vless", "trojan", "ss", "hysteria2"))
+
+
+def read_backup_timer_status() -> dict[str, Any]:
+    path = Path("/app/runtime/backup-timer-status.json")
+    if not path.exists():
+        return {"enabled": False, "status": "unknown"}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"enabled": False, "status": "unreadable"}
+    return sanitize_value(data)
+
+
 def ensure_master_key() -> tuple[Fernet, str]:
     key_path = Path(settings.app_master_key_path)
     key_path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,7 +244,7 @@ def audit_log(
     actor_id: str | None = None,
     ip_address: str | None = None,
 ) -> None:
-    safe_metadata = metadata or {}
+    safe_metadata = sanitize_value(metadata or {})
     execute(
         "insert into audit_logs(actor_id, action, entity_type, entity_id, metadata_json, ip_address) "
         "values (%s, %s, %s, %s, %s::jsonb, %s)",
@@ -530,15 +562,103 @@ VPN_CONFIG_FIELDS = {
     "status",
 }
 ALLOWED_COMMAND_TYPES = {
-    "audit",
-    "restart_podkop",
     "apply_connection_url",
+    "apply_connection_url_test_force_failure",
     "run_healthcheck",
-    "collect_diagnostics",
-    "disable_vpn",
-    "enable_vpn",
-    "update_agent",
+    "podkop_audit",
+    "restart_podkop",
 }
+APPLY_SUCCESS_STATUSES = {"success_verified", "service_running_proxy_verified"}
+FINAL_SUCCESS_STATUSES = APPLY_SUCCESS_STATUSES | {"success", "healthcheck_success", "podkop_audit_success", "restart_success"}
+FINAL_FAILURE_STATUSES = {"failed", "failed_rolled_back", "rollback_failed", "healthcheck_failed", "vpn_proxy_failed", "proxy_listener_missing", "sing_box_down", "podkop_missing", "wan_down", "unknown"}
+
+
+def router_token_from_request(request: Request, payload: dict[str, Any] | None = None) -> str | None:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header.split(" ", 1)[1].strip()
+    if request.headers.get("x-router-token"):
+        return request.headers.get("x-router-token")
+    if payload:
+        return payload.get("router_token") or payload.get("agent_token")
+    return None
+
+
+def require_router_auth(router_id: str | None, token: str | None) -> dict[str, Any]:
+    if not router_id or not token:
+        raise HTTPException(status_code=400, detail="router_id_and_token_required")
+    row = query_one("select * from routers where id = %s", (router_id,))
+    if not row or row.get("agent_token_hash") != hash_token(token):
+        raise HTTPException(status_code=401, detail="invalid_router_token")
+    return row
+
+
+def get_router_apply_context(router_id: str) -> dict[str, Any]:
+    row = query_one(
+        "select r.*, ic.id internet_channel_id, ic.code internet_channel_code, ic.assigned_vpn_config_id, "
+        "vc.id vpn_config_id, vc.title vpn_config_title, vc.connection_url_secret_id, vc.connection_url_masked, "
+        "vc.config_version, vc.status vpn_config_status "
+        "from routers r "
+        "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
+        "left join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "where r.id = %s",
+        (router_id,),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="router_not_found")
+    return row
+
+
+def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    reasons: list[str] = []
+    if context.get("status") != "podkop_running":
+        reasons.append("router_status_not_podkop_running")
+    if context.get("podkop_status") != "podkop_running":
+        reasons.append("podkop_status_not_running")
+    if context.get("podkop_url_field") != "podkop.main.proxy_string":
+        reasons.append("podkop_url_field_not_confirmed")
+    if int(context.get("mixed_proxy_port") or 0) != 2080:
+        reasons.append("mixed_proxy_port_not_2080")
+    if not context.get("internet_channel_id"):
+        reasons.append("router_not_bound_to_internet_channel")
+    if not context.get("vpn_config_id"):
+        reasons.append("internet_channel_has_no_assigned_vpn_config")
+    if not context.get("connection_url_secret_id"):
+        reasons.append("assigned_vpn_config_has_no_encrypted_url")
+    backup_state = None
+    if include_backup:
+        backup_state = backup_status({})
+        if backup_state.get("status") != "ready":
+            reasons.append("backup_status_not_ready")
+    return {
+        "enabled": not reasons,
+        "reasons": reasons,
+        "router": sanitize_value(context),
+        "backup_status": {"status": backup_state.get("status"), "last_snapshot_id": backup_state.get("last_snapshot_id")} if backup_state else None,
+        "confirmation": {
+            "router": context.get("name") or context.get("id"),
+            "internet_channel": context.get("internet_channel_code"),
+            "masked_vpn_url": context.get("connection_url_masked"),
+            "config_version": context.get("config_version"),
+            "podkop_field": context.get("podkop_url_field"),
+            "mixed_proxy_port": context.get("mixed_proxy_port"),
+        },
+    }
+
+
+def create_router_command(router_id: str, command_type: str, payload: dict[str, Any], internet_channel_id: str | None = None, config_version: int | None = None) -> dict[str, Any]:
+    if command_type not in ALLOWED_COMMAND_TYPES:
+        raise HTTPException(status_code=400, detail="command_type_not_allowed")
+    row = execute_one(
+        "insert into commands(router_id, internet_channel_id, command_type, payload_json, config_version) "
+        "values (%s, %s, %s, %s::jsonb, %s) returning *",
+        (router_id, internet_channel_id, command_type, json.dumps(sanitize_value(payload)), config_version),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="command_create_failed")
+    return row
 
 
 @app.get("/api/clients")
@@ -723,12 +843,15 @@ def unassign_channel_config(channel_id: str, _: dict[str, Any] = Depends(require
 @app.get("/api/routers")
 def list_routers(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all(
-        "select r.*, c.name client_name, s.name site_name, ic.code internet_channel_code "
+        "select r.*, c.name client_name, s.name site_name, ic.id internet_channel_id, ic.code internet_channel_code, "
+        "vc.id assigned_vpn_config_id, vc.title assigned_vpn_config_title, vc.connection_url_masked assigned_vpn_config_masked, "
+        "vc.config_version assigned_config_version "
         "from routers r "
         "left join clients c on c.id = r.client_id "
         "left join sites s on s.id = r.site_id "
         "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true "
         "left join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
         "order by r.created_at desc"
     )
 
@@ -766,11 +889,84 @@ def queue_command(router_id: str, payload: dict[str, Any] = Body(...), _: dict[s
     command_type = payload.get("command_type")
     if command_type not in ALLOWED_COMMAND_TYPES:
         raise HTTPException(status_code=400, detail="command_type_not_allowed")
-    row = execute_one(
-        "insert into commands(router_id, internet_channel_id, command_type, payload_json) values (%s, %s, %s, %s::jsonb) returning *",
-        (router_id, payload.get("internet_channel_id"), command_type, json.dumps(payload.get("payload", {}))),
-    )
-    return row or {"status": "queued"}
+    return create_router_command(router_id, command_type, payload.get("payload", {}), payload.get("internet_channel_id"))
+
+
+@app.get("/api/routers/{router_id}/apply-readiness")
+def get_apply_readiness(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return router_apply_readiness(router_id)
+
+
+@app.post("/api/routers/{router_id}/commands/run-healthcheck")
+def request_router_healthcheck(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    payload = {
+        "podkop_url_field": context.get("podkop_url_field") or "podkop.main.proxy_string",
+        "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+    }
+    row = create_router_command(router_id, "run_healthcheck", payload, context.get("internet_channel_id"))
+    audit_log("router_healthcheck_requested", "router", router_id, {"command_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.post("/api/routers/{router_id}/commands/podkop-audit")
+def request_podkop_audit(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    row = create_router_command(router_id, "podkop_audit", {"mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080)}, context.get("internet_channel_id"))
+    audit_log("router_podkop_audit_requested", "router", router_id, {"command_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.post("/api/routers/{router_id}/commands/restart-podkop")
+def request_podkop_restart(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    row = create_router_command(router_id, "restart_podkop", {"mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080)}, context.get("internet_channel_id"))
+    audit_log("router_podkop_restart_requested", "router", router_id, {"command_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.post("/api/routers/{router_id}/commands/rollback-test")
+def request_rollback_test(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    readiness = router_apply_readiness(router_id)
+    if not readiness["enabled"]:
+        raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"]})
+    context = get_router_apply_context(router_id)
+    payload = {
+        "podkop_url_field": context.get("podkop_url_field"),
+        "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+        "use_current_url": True,
+        "force_healthcheck_fail": True,
+        "rollback_on_fail": True,
+        "vpn_config_id": str(context.get("vpn_config_id")),
+        "masked_vpn_url": context.get("connection_url_masked"),
+    }
+    row = create_router_command(router_id, "apply_connection_url_test_force_failure", payload, context.get("internet_channel_id"), context.get("config_version"))
+    audit_log("apply_connection_url_requested", "router", router_id, {"mode": "rollback_test", "command_id": str(row["id"]), "config_version": context.get("config_version")}, str(user["id"]), request.client.host if request.client else None)
+    audit_log("apply_connection_url_command_created", "router", router_id, {"mode": "rollback_test", "command_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.post("/api/routers/{router_id}/commands/apply-current-config")
+def request_apply_current_config(request: Request, router_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    if not payload.get("confirm"):
+        raise HTTPException(status_code=400, detail="confirmation_required")
+    readiness = router_apply_readiness(router_id)
+    if not readiness["enabled"]:
+        raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"]})
+    context = get_router_apply_context(router_id)
+    command_payload = {
+        "podkop_url_field": context.get("podkop_url_field"),
+        "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+        "url_secret_id": str(context.get("connection_url_secret_id")),
+        "rollback_on_fail": True,
+        "vpn_config_id": str(context.get("vpn_config_id")),
+        "masked_vpn_url": context.get("connection_url_masked"),
+        "config_version": context.get("config_version"),
+    }
+    row = create_router_command(router_id, "apply_connection_url", command_payload, context.get("internet_channel_id"), context.get("config_version"))
+    audit_log("apply_connection_url_requested", "router", router_id, {"command_id": str(row["id"]), "config_version": context.get("config_version"), "masked_vpn_url": context.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
+    audit_log("apply_connection_url_command_created", "router", router_id, {"command_id": str(row["id"]), "podkop_field": context.get("podkop_url_field")}, str(user["id"]), request.client.host if request.client else None)
+    return row
 
 
 @app.get("/api/routers/{router_id}/commands")
@@ -781,6 +977,52 @@ def router_commands(router_id: str, _: dict[str, Any] = Depends(require_user)) -
 @app.get("/api/routers/{router_id}/events")
 def router_events(router_id: str, _: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all("select * from audit_logs where entity_id = %s order by created_at desc limit 100", (router_id,))
+
+
+@app.get("/api/router/next-command")
+def router_next_command(request: Request) -> PlainTextResponse:
+    router_id = request.query_params.get("router_id")
+    token = router_token_from_request(request)
+    router = require_router_auth(router_id, token)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select * from commands where router_id = %s and status = 'queued' and command_type = any(%s) "
+                "order by created_at asc limit 1 for update skip locked",
+                (router_id, list(ALLOWED_COMMAND_TYPES)),
+            )
+            command = cur.fetchone()
+            if not command:
+                cur.execute("update routers set last_seen_at = now(), updated_at = now() where id = %s", (router_id,))
+                conn.commit()
+                return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
+            cur.execute("update commands set status = 'running', picked_up_at = now(), started_at = coalesce(started_at, now()), updated_at = now() where id = %s", (command["id"],))
+        conn.commit()
+    payload = command.get("payload_json") or {}
+    command_type = command["command_type"]
+    lines = [
+        f"COMMAND={command_type}",
+        f"COMMAND_ID={command['id']}",
+        f"CONFIG_VERSION={command.get('config_version') or payload.get('config_version') or ''}",
+        f"PODKOP_URL_FIELD={payload.get('podkop_url_field') or router.get('podkop_url_field') or 'podkop.main.proxy_string'}",
+        f"MIXED_PROXY_PORT={payload.get('mixed_proxy_port') or router.get('mixed_proxy_port') or 2080}",
+        f"ROLLBACK_ON_FAIL={1 if payload.get('rollback_on_fail', True) else 0}",
+    ]
+    if payload.get("force_healthcheck_fail"):
+        lines.append("FORCE_HEALTHCHECK_FAIL=1")
+    if payload.get("use_current_url"):
+        lines.append("USE_CURRENT_URL=1")
+    if command_type == "apply_connection_url":
+        secret_id = payload.get("url_secret_id")
+        if not secret_id:
+            execute("update commands set status = 'failed', error_message = 'url_secret_missing', updated_at = now() where id = %s", (command["id"],))
+            return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
+        raw_url = get_secret(str(secret_id))
+        if not is_allowed_vpn_url(raw_url):
+            execute("update commands set status = 'failed', error_message = 'url_scheme_not_allowed', updated_at = now() where id = %s", (command["id"],))
+            return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
+        lines.append("URL_B64=" + base64.b64encode(raw_url.encode("utf-8")).decode("ascii"))
+    return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain")
 
 
 @app.post("/api/enrollment-tokens")
@@ -1011,15 +1253,95 @@ def router_heartbeat(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
 
 
 @app.post("/api/router/command-result")
-def router_command_result(payload: dict[str, Any] = Body(...)) -> dict[str, str]:
+async def router_command_result(request: Request) -> dict[str, str]:
+    payload = await parse_router_payload(request)
+    router_id = payload.get("router_id")
+    token = router_token_from_request(request, payload)
+    require_router_auth(router_id, token)
     command_id = payload.get("command_id")
     status_value = payload.get("status")
-    if status_value not in {"success", "failed"}:
+    if not command_id:
+        raise HTTPException(status_code=400, detail="command_id_required")
+    if not status_value:
         raise HTTPException(status_code=400, detail="invalid_status")
+    command = query_one("select * from commands where id = %s and router_id = %s", (command_id, router_id))
+    if not command:
+        raise HTTPException(status_code=404, detail="command_not_found")
+    sanitized = sanitize_value({key: value for key, value in payload.items() if key not in {"router_token", "agent_token"}})
+    if status_value in FINAL_SUCCESS_STATUSES:
+        command_status = "success"
+    elif status_value in FINAL_FAILURE_STATUSES:
+        command_status = "failed"
+    else:
+        command_status = "running"
+    direct_ip = payload.get("direct_ip") or None
+    proxy_ip = payload.get("proxy_ip") or None
+    backup_path = payload.get("backup_path") or None
+    config_version = payload.get("config_version") or command.get("config_version")
+    try:
+        config_version_value = int(config_version) if config_version not in {None, ""} else None
+    except (TypeError, ValueError):
+        config_version_value = None
+    result_vpn_config_id = (command.get("payload_json") or {}).get("vpn_config_id")
     execute(
-        "update commands set status = %s, result = %s::jsonb, error_message = %s, finished_at = now(), updated_at = now() where id = %s",
-        (status_value, json.dumps(payload.get("result", {})), payload.get("error_message"), command_id),
+        "update commands set status = %s, result_status = %s, result = %s::jsonb, error_message = %s, "
+        "backup_path = coalesce(%s, backup_path), finished_at = case when %s in ('success','failed') then now() else finished_at end, updated_at = now() where id = %s",
+        (command_status, status_value, json.dumps(sanitized), payload.get("error_message"), backup_path, command_status, command_id),
     )
+    if command["command_type"] in {"run_healthcheck", "apply_connection_url", "apply_connection_url_test_force_failure", "podkop_audit", "restart_podkop"}:
+        execute(
+            "update routers set last_seen_at = now(), direct_ip = coalesce(%s, direct_ip), proxy_ip = coalesce(%s, proxy_ip), "
+            "sing_box_status = coalesce(%s, sing_box_status), last_healthcheck_status = coalesce(%s, last_healthcheck_status), "
+            "last_healthcheck_at = now(), last_backup_path = coalesce(%s, last_backup_path), "
+            "last_apply_status = case when %s in ('apply_connection_url','apply_connection_url_test_force_failure') then %s else last_apply_status end, "
+            "last_apply_at = case when %s in ('apply_connection_url','apply_connection_url_test_force_failure') and %s in ('success','failed') then now() else last_apply_at end, "
+            "applied_config_version = case when %s in ('apply_connection_url') and %s in ('success_verified','service_running_proxy_verified') then %s else applied_config_version end, "
+            "applied_vpn_config_id = case when %s in ('apply_connection_url') and %s in ('success_verified','service_running_proxy_verified') and %s is not null then %s::uuid else applied_vpn_config_id end, "
+            "status = case when %s in ('success_verified','service_running_proxy_verified','healthcheck_success') then 'podkop_running' else status end, "
+            "podkop_status = case when %s in ('success_verified','service_running_proxy_verified','healthcheck_success') then 'podkop_running' else podkop_status end, "
+            "updated_at = now() where id = %s",
+            (
+                direct_ip,
+                proxy_ip,
+                payload.get("sing_box_status"),
+                payload.get("health_status") or status_value,
+                backup_path,
+                command["command_type"],
+                status_value,
+                command["command_type"],
+                command_status,
+                command["command_type"],
+                status_value,
+                config_version_value,
+                command["command_type"],
+                status_value,
+                result_vpn_config_id,
+                result_vpn_config_id,
+                status_value,
+                status_value,
+                router_id,
+            ),
+        )
+    event = payload.get("event")
+    if not event:
+        if command["command_type"] == "run_healthcheck":
+            event = "router_healthcheck_success" if status_value in FINAL_SUCCESS_STATUSES else "router_healthcheck_failed"
+        elif command["command_type"] in {"apply_connection_url", "apply_connection_url_test_force_failure"}:
+            if status_value in APPLY_SUCCESS_STATUSES:
+                event = "router_apply_success"
+            elif status_value == "failed_rolled_back":
+                event = "router_rollback_success"
+            elif status_value == "rollback_failed":
+                event = "router_rollback_failed"
+            elif status_value in FINAL_FAILURE_STATUSES:
+                event = "router_apply_failed"
+            else:
+                event = "router_apply_started"
+        elif command["command_type"] == "podkop_audit":
+            event = "router_podkop_audit_success" if status_value in FINAL_SUCCESS_STATUSES else "router_podkop_audit_failed"
+        else:
+            event = "router_command_result"
+    audit_log(event, "router", str(router_id), {"command_id": str(command_id), "status": status_value, "backup_path": backup_path, "health_status": payload.get("health_status")})
     return {"status": "ok"}
 
 
@@ -1133,6 +1455,7 @@ def sync_stealthsurf_account(request: Request, account_id: str, user: dict[str, 
         raise HTTPException(status_code=502, detail="stealthsurf_sync_failed")
     locations = locations_resp.json().get("data", [])
     configs = configs_resp.json().get("data", [])
+    changed_configs = 0
     with get_conn() as conn:
         with conn.cursor() as cur:
             for location in locations:
@@ -1151,7 +1474,12 @@ def sync_stealthsurf_account(request: Request, account_id: str, user: dict[str, 
                     (account_id, str(config.get("id"))),
                 )
                 existing = cur.fetchone()
+                url_changed = False
                 if existing and existing.get("connection_url_secret_id"):
+                    old_url = get_secret(str(existing["connection_url_secret_id"]))
+                    url_changed = old_url != connection_url
+                    if url_changed:
+                        changed_configs += 1
                     secret_row = update_secret(str(existing["connection_url_secret_id"]), connection_url)
                     secret_id = existing["connection_url_secret_id"]
                 else:
@@ -1165,7 +1493,11 @@ def sync_stealthsurf_account(request: Request, account_id: str, user: dict[str, 
                     "on conflict (stealthsurf_account_id, stealthsurf_config_id) do update set title = excluded.title, protocol = excluded.protocol, "
                     "location_id = excluded.location_id, server_id = excluded.server_id, expires_at = excluded.expires_at, is_online = excluded.is_online, "
                     "auto_renewal = excluded.auto_renewal, connection_url_secret_id = excluded.connection_url_secret_id, "
-                    "connection_url_masked = excluded.connection_url_masked, last_synced_at = now(), updated_at = now()",
+                    "connection_url_masked = excluded.connection_url_masked, "
+                    "config_version = case when %s then vpn_configs.config_version + 1 else vpn_configs.config_version end, "
+                    "synced_external_change = case when %s then true else vpn_configs.synced_external_change end, "
+                    "last_external_change_at = case when %s then now() else vpn_configs.last_external_change_at end, "
+                    "last_synced_at = now(), updated_at = now()",
                     (
                         account_id,
                         str(config.get("id")),
@@ -1179,12 +1511,15 @@ def sync_stealthsurf_account(request: Request, account_id: str, user: dict[str, 
                         config.get("auto_renewal"),
                         secret_id,
                         secret_row["masked_value"],
+                        url_changed,
+                        url_changed,
+                        url_changed,
                     ),
                 )
             cur.execute("update stealthsurf_accounts set api_status = 'ok', last_sync_at = now(), updated_at = now() where id = %s", (account_id,))
         conn.commit()
-    audit_log("stealthsurf_configs_synced", "stealthsurf_account", account_id, {"locations_count": len(locations), "configs_count": len(configs)}, str(user["id"]), request.client.host if request.client else None)
-    return {"status": "ok", "locations_count": len(locations), "configs_count": len(configs)}
+    audit_log("stealthsurf_safe_sync_before_apply", "stealthsurf_account", account_id, {"locations_count": len(locations), "configs_count": len(configs), "changed_configs": changed_configs}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "ok", "locations_count": len(locations), "configs_count": len(configs), "changed_configs": changed_configs, "mode": "safe_get_only"}
 
 
 @app.get("/api/stealthsurf/accounts/{account_id}/configs")
@@ -1267,9 +1602,8 @@ def reveal_vpn_config(request: Request, config_id: str, user: dict[str, Any] = D
     row = query_one("select connection_url_secret_id, connection_url_masked from vpn_configs where id = %s", (config_id,))
     if not row or not row.get("connection_url_secret_id"):
         raise HTTPException(status_code=404, detail="secret_not_found")
-    raw = get_secret(str(row["connection_url_secret_id"]))
-    audit_log("secret_revealed", "vpn_config", config_id, {"masked": row.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
-    return {"connection_url": raw, "masked": row.get("connection_url_masked")}
+    audit_log("secret_reveal_blocked", "vpn_config", config_id, {"masked": row.get("connection_url_masked"), "reason": "phase3d_no_raw_url_output"}, str(user["id"]), request.client.host if request.client else None)
+    raise HTTPException(status_code=403, detail="raw_url_reveal_disabled_phase3d")
 
 
 @app.get("/api/backups")
@@ -1334,6 +1668,7 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         except json.JSONDecodeError:
             restic_error = "restic snapshots json parse failed"
     last_backup = query_one("select * from backups order by created_at desc limit 1")
+    timer_status = read_backup_timer_status()
     prerequisites_ready = rclone_installed and restic_installed and gdrive_configured and bool(settings.restic_password)
     if not prerequisites_ready:
         status_value = "backup_destination_not_configured"
@@ -1362,6 +1697,11 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         "last_snapshot_id": last_snapshot.get("short_id") if last_snapshot else None,
         "last_snapshot_time": last_snapshot.get("time") if last_snapshot else None,
         "last_backup": last_backup,
+        "timer": timer_status,
+        "daily_timer_enabled": timer_status.get("enabled"),
+        "daily_timer_next_run": timer_status.get("next_run"),
+        "daily_timer_last_run": timer_status.get("last_run"),
+        "daily_timer_status": timer_status.get("status"),
         "status": status_value,
     }
 
