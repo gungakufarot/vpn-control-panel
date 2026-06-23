@@ -1655,7 +1655,7 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     if restic_installed and gdrive_configured and settings.restic_password:
         env = {**os.environ, "RESTIC_PASSWORD": settings.restic_password}
         try:
-            proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots", "--json"], capture_output=True, text=True, timeout=30, env=env)
+            proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots", "--json"], capture_output=True, text=True, timeout=120, env=env)
             restic_repository_initialized = proc.returncode == 0
             if proc.returncode == 0:
                 snapshots = json.loads(proc.stdout or "[]")
