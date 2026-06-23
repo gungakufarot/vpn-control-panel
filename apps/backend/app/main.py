@@ -1283,6 +1283,10 @@ async def router_command_result(request: Request) -> dict[str, str]:
     except (TypeError, ValueError):
         config_version_value = None
     result_vpn_config_id = (command.get("payload_json") or {}).get("vpn_config_id")
+    apply_command = command["command_type"] in {"apply_connection_url", "apply_connection_url_test_force_failure"}
+    final_command = command_status in {"success", "failed"}
+    health_success = status_value in {"success_verified", "service_running_proxy_verified", "healthcheck_success"}
+    real_apply_success = command["command_type"] == "apply_connection_url" and status_value in APPLY_SUCCESS_STATUSES
     execute(
         "update commands set status = %s, result_status = %s, result = %s::jsonb, error_message = %s, "
         "backup_path = coalesce(%s, backup_path), finished_at = case when %s in ('success','failed') then now() else finished_at end, updated_at = now() where id = %s",
@@ -1290,15 +1294,15 @@ async def router_command_result(request: Request) -> dict[str, str]:
     )
     if command["command_type"] in {"run_healthcheck", "apply_connection_url", "apply_connection_url_test_force_failure", "podkop_audit", "restart_podkop"}:
         execute(
-            "update routers set last_seen_at = now(), direct_ip = coalesce(%s, direct_ip), proxy_ip = coalesce(%s, proxy_ip), "
+            "update routers set last_seen_at = now(), direct_ip = coalesce(%s::inet, direct_ip), proxy_ip = coalesce(%s::inet, proxy_ip), "
             "sing_box_status = coalesce(%s, sing_box_status), last_healthcheck_status = coalesce(%s, last_healthcheck_status), "
             "last_healthcheck_at = now(), last_backup_path = coalesce(%s, last_backup_path), "
-            "last_apply_status = case when %s in ('apply_connection_url','apply_connection_url_test_force_failure') then %s else last_apply_status end, "
-            "last_apply_at = case when %s in ('apply_connection_url','apply_connection_url_test_force_failure') and %s in ('success','failed') then now() else last_apply_at end, "
-            "applied_config_version = case when %s in ('apply_connection_url') and %s in ('success_verified','service_running_proxy_verified') then %s else applied_config_version end, "
-            "applied_vpn_config_id = case when %s in ('apply_connection_url') and %s in ('success_verified','service_running_proxy_verified') and %s is not null then %s::uuid else applied_vpn_config_id end, "
-            "status = case when %s in ('success_verified','service_running_proxy_verified','healthcheck_success') then 'podkop_running' else status end, "
-            "podkop_status = case when %s in ('success_verified','service_running_proxy_verified','healthcheck_success') then 'podkop_running' else podkop_status end, "
+            "last_apply_status = case when %s then %s else last_apply_status end, "
+            "last_apply_at = case when %s then now() else last_apply_at end, "
+            "applied_config_version = coalesce(%s, applied_config_version), "
+            "applied_vpn_config_id = coalesce(%s::uuid, applied_vpn_config_id), "
+            "status = case when %s then 'podkop_running' else status end, "
+            "podkop_status = case when %s then 'podkop_running' else podkop_status end, "
             "updated_at = now() where id = %s",
             (
                 direct_ip,
@@ -1306,19 +1310,13 @@ async def router_command_result(request: Request) -> dict[str, str]:
                 payload.get("sing_box_status"),
                 payload.get("health_status") or status_value,
                 backup_path,
-                command["command_type"],
+                apply_command,
                 status_value,
-                command["command_type"],
-                command_status,
-                command["command_type"],
-                status_value,
-                config_version_value,
-                command["command_type"],
-                status_value,
-                result_vpn_config_id,
-                result_vpn_config_id,
-                status_value,
-                status_value,
+                apply_command and final_command,
+                config_version_value if real_apply_success else None,
+                result_vpn_config_id if real_apply_success else None,
+                health_success,
+                health_success,
                 router_id,
             ),
         )

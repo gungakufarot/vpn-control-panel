@@ -21,18 +21,25 @@ if command -v systemctl >/dev/null 2>&1; then
   list_timers="$(systemctl list-timers --all --no-pager vpn-control-backup.timer 2>/dev/null || true)"
 fi
 
-python3 - <<PY
+BACKUP_TIMER_ENABLED="${enabled}" \
+BACKUP_TIMER_STATUS="${status}" \
+BACKUP_TIMER_NEXT_RUN="${next_run}" \
+BACKUP_TIMER_LAST_RUN="${last_run}" \
+BACKUP_TIMER_LIST="${list_timers}" \
+BACKUP_TIMER_OUT="${OUT}" \
+python3 - <<'PY'
 import json
+import os
 from pathlib import Path
 
 payload = {
-    "enabled": ${enabled},
-    "status": ${status@Q},
-    "next_run": ${next_run@Q},
-    "last_run": ${last_run@Q},
-    "list_timers": ${list_timers@Q},
+    "enabled": os.environ.get("BACKUP_TIMER_ENABLED") == "true",
+    "status": os.environ.get("BACKUP_TIMER_STATUS", "unknown"),
+    "next_run": os.environ.get("BACKUP_TIMER_NEXT_RUN", ""),
+    "last_run": os.environ.get("BACKUP_TIMER_LAST_RUN", ""),
+    "list_timers": os.environ.get("BACKUP_TIMER_LIST", ""),
 }
-Path(${OUT@Q}).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+Path(os.environ["BACKUP_TIMER_OUT"]).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 PY
 
 printf 'backup_timer_status_written=%s\n' "${OUT}"
