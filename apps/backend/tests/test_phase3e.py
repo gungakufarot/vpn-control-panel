@@ -1,10 +1,11 @@
 import os
+from datetime import UTC, datetime
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main
-from app.main import app, mask_secret, validate_password_strength
+from app.main import app, mask_secret, sanitize_value, validate_password_strength
 from app.cli import build_parser
 
 
@@ -49,6 +50,11 @@ def test_cli_reset_parser():
     args = build_parser().parse_args(["reset-admin-password", "--email", "ulukm132@gmail.com", "--from-env"])
     assert args.email == "ulukm132@gmail.com"
     assert args.from_env is True
+
+
+def test_audit_sanitizer_serializes_datetime():
+    value = sanitize_value({"checked_at": datetime(2026, 6, 23, tzinfo=UTC)})
+    assert value == {"checked_at": "2026-06-23T00:00:00+00:00"}
 
 
 def test_login_with_admin_credentials():

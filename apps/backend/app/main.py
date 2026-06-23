@@ -107,6 +107,8 @@ def sanitize_value(value: Any) -> Any:
         return sanitized
     if isinstance(value, list):
         return [sanitize_value(item) for item in value]
+    if isinstance(value, datetime):
+        return value.isoformat()
     if isinstance(value, str) and any(value.startswith(f"{scheme}://") for scheme in ("vless", "trojan", "ss", "hysteria2")):
         return mask_secret(value)
     return value
