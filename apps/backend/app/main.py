@@ -621,6 +621,8 @@ def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[
         reasons.append("podkop_url_field_not_confirmed")
     if int(context.get("mixed_proxy_port") or 0) != 2080:
         reasons.append("mixed_proxy_port_not_2080")
+    if context.get("last_healthcheck_status") not in APPLY_SUCCESS_STATUSES:
+        reasons.append("last_healthcheck_not_proxy_verified")
     if not context.get("internet_channel_id"):
         reasons.append("router_not_bound_to_internet_channel")
     if not context.get("vpn_config_id"):

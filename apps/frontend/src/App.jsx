@@ -256,6 +256,7 @@ function routerApplyReasons(router, backupStatus) {
   if (router.podkop_status !== 'podkop_running') reasons.push('podkop_status_not_running');
   if (router.podkop_url_field !== 'podkop.main.proxy_string') reasons.push('podkop_url_field_not_confirmed');
   if (Number(router.mixed_proxy_port || 0) !== 2080) reasons.push('mixed_proxy_port_not_2080');
+  if (!['success_verified', 'service_running_proxy_verified'].includes(router.last_healthcheck_status)) reasons.push('last_healthcheck_not_proxy_verified');
   if (!router.internet_channel_id) reasons.push('router_not_bound_to_internet_channel');
   if (!router.assigned_vpn_config_id) reasons.push('internet_channel_has_no_assigned_vpn_config');
   if (!router.assigned_vpn_config_masked) reasons.push('assigned_vpn_config_has_no_encrypted_url');
