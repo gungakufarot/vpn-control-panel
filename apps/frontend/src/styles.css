@@ -31,6 +31,7 @@ button {
   cursor: pointer;
 }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.secondary { color: var(--text); background: rgba(255,255,255,0.08); border: 1px solid var(--line); }
 .small { padding: 8px 10px; border-radius: 10px; font-size: 0.82rem; margin: 2px; }
 .login-screen {
   display: grid;

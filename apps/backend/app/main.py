@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets as py_secrets
+import smtplib
 import subprocess
 import uuid
 from contextlib import asynccontextmanager
@@ -26,9 +27,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    app_name: str = "vpn-control-panel"
-    app_version: str = "0.2.0-phase2"
-    phase: str = "2"
+    app_name: str = "edgelink-manager"
+    app_version: str = "0.3.0-phase3e"
+    phase: str = "3E"
     database_url: str
     redis_url: str
     cors_origins: str = ""
@@ -41,6 +42,14 @@ class Settings(BaseSettings):
     backup_rclone_remote: str = "gdrive:"
     backup_restic_repository: str = "rclone:gdrive:control-panel-backups"
     restic_password: str | None = None
+    smtp_enabled: bool = False
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_tls: bool = True
+    public_panel_url: str = "https://panel.ulukman.top"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -105,6 +114,43 @@ def sanitize_value(value: Any) -> Any:
 
 def is_allowed_vpn_url(raw: str) -> bool:
     return any(raw.startswith(f"{scheme}://") for scheme in ("vless", "trojan", "ss", "hysteria2"))
+
+
+def smtp_configured() -> bool:
+    return bool(settings.smtp_enabled and settings.smtp_host and settings.smtp_from)
+
+
+def validate_password_strength(password: str) -> list[str]:
+    errors: list[str] = []
+    if len(password or "") < 12:
+        errors.append("min_length_12")
+    classes = 0
+    classes += any(ch.islower() for ch in password)
+    classes += any(ch.isupper() for ch in password)
+    classes += any(ch.isdigit() for ch in password)
+    classes += any(not ch.isalnum() for ch in password)
+    if classes < 3:
+        errors.append("need_3_character_classes")
+    return errors
+
+
+def send_email(to_email: str, subject: str, body: str) -> None:
+    if not smtp_configured():
+        raise RuntimeError("smtp_not_configured")
+    message = f"From: {settings.smtp_from}\r\nTo: {to_email}\r\nSubject: {subject}\r\n\r\n{body}"
+    with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=20) as client:
+        if settings.smtp_tls:
+            client.starttls()
+        if settings.smtp_user:
+            client.login(settings.smtp_user, settings.smtp_password)
+        client.sendmail(settings.smtp_from, [to_email], message.encode("utf-8"))
+
+
+def invalidate_user_sessions(user_id: str, keep_token: str | None = None) -> None:
+    if keep_token:
+        execute("delete from user_sessions where user_id = %s and token_hash <> %s", (user_id, hash_token(keep_token)))
+    else:
+        execute("delete from user_sessions where user_id = %s", (user_id,))
 
 
 def read_backup_timer_status() -> dict[str, Any]:
@@ -262,7 +308,7 @@ async def lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="VPN Control Panel", version=settings.app_version, lifespan=lifespan)
+app = FastAPI(title="EdgeLink Manager", version=settings.app_version, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -418,35 +464,16 @@ def get_secret(secret_id: str) -> str:
 
 @app.get("/health")
 def health() -> JSONResponse:
-    database, database_error = check_database()
-    redis_status, redis_error = check_redis()
-    healthy = database == "ok" and redis_status == "ok" and not recovery_mode
-    body: dict[str, Any] = {
-        "status": "ok" if healthy else "error",
-        "service": settings.app_name,
-        "phase": settings.phase,
-        "database": database,
-        "redis": redis_status,
-    }
-    if recovery_mode:
-        body["mode"] = "recovery"
-    if database_error:
-        body["database_error"] = database_error
-    if redis_error:
-        body["redis_error"] = redis_error
-    return JSONResponse(
-        status_code=status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE,
-        content=body,
-    )
+    return JSONResponse(status_code=status.HTTP_200_OK, content={"status": "ok"})
 
 
 @app.get("/version")
 def version() -> dict[str, str]:
-    return {"service": settings.app_name, "version": settings.app_version, "phase": settings.phase}
+    return {"name": settings.app_name, "version": settings.app_version}
 
 
 @app.get("/api/system/status")
-def system_status(request: Request) -> dict[str, Any]:
+def system_status(request: Request, _user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     database, _ = check_database()
     redis_status, _ = check_redis()
     counts = query_one(
@@ -465,6 +492,11 @@ def system_status(request: Request) -> dict[str, Any]:
         "database": database,
         "redis": redis_status,
         "recovery_mode": recovery_mode,
+        "smtp": {
+            "configured": smtp_configured(),
+            "password_reset_email_available": smtp_configured(),
+            "email_change_confirmation_available": smtp_configured(),
+        },
         "counts": counts,
         "client_host": request.client.host if request.client else None,
     }
@@ -513,6 +545,105 @@ def logout(response: Response, request: Request, user: dict[str, Any] = Depends(
 @app.get("/api/auth/me")
 def me(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     return {"user": user}
+
+
+@app.post("/api/account/change-password")
+def change_password(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    audit_log("account_password_change_requested", "user", str(user["id"]), {}, str(user["id"]), request.client.host if request.client else None)
+    current_password = payload.get("current_password") or ""
+    new_password = payload.get("new_password") or ""
+    repeat_password = payload.get("repeat_password") or ""
+    row = query_one("select id, password_hash from users where id = %s", (user["id"],))
+    if not row or not verify_password(current_password, row["password_hash"]):
+        audit_log("account_password_change_failed", "user", str(user["id"]), {"reason": "current_password_invalid"}, str(user["id"]), request.client.host if request.client else None)
+        raise HTTPException(status_code=400, detail="current_password_invalid")
+    if new_password != repeat_password:
+        audit_log("account_password_change_failed", "user", str(user["id"]), {"reason": "password_repeat_mismatch"}, str(user["id"]), request.client.host if request.client else None)
+        raise HTTPException(status_code=400, detail="password_repeat_mismatch")
+    strength_errors = validate_password_strength(new_password)
+    if strength_errors:
+        audit_log("account_password_change_failed", "user", str(user["id"]), {"reason": "password_policy", "errors": strength_errors}, str(user["id"]), request.client.host if request.client else None)
+        raise HTTPException(status_code=400, detail={"password_policy": strength_errors})
+    execute("update users set password_hash = %s, updated_at = now() where id = %s", (hash_password(new_password), user["id"]))
+    current_token = request.cookies.get(settings.session_cookie_name)
+    invalidate_user_sessions(str(user["id"]), keep_token=current_token)
+    audit_log("account_password_changed", "user", str(user["id"]), {"other_sessions_invalidated": True}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "ok", "session_policy": "current_session_kept_other_sessions_invalidated"}
+
+
+@app.post("/api/account/change-email/request")
+def change_email_request(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    current_password = payload.get("current_password") or ""
+    new_email = (payload.get("new_email") or "").strip().lower()
+    row = query_one("select id, email, password_hash from users where id = %s", (user["id"],))
+    if not new_email or "@" not in new_email:
+        raise HTTPException(status_code=400, detail="new_email_invalid")
+    if not row or not verify_password(current_password, row["password_hash"]):
+        audit_log("account_email_change_failed", "user", str(user["id"]), {"reason": "current_password_invalid"}, str(user["id"]), request.client.host if request.client else None)
+        raise HTTPException(status_code=400, detail="current_password_invalid")
+    if not smtp_configured():
+        audit_log("account_email_change_failed", "user", str(user["id"]), {"reason": "smtp_not_configured"}, str(user["id"]), request.client.host if request.client else None)
+        return {"status": "smtp_not_configured", "message": "Подтверждение по email пока не настроено. Используйте серверную CLI-команду."}
+    token = py_secrets.token_urlsafe(32)
+    execute(
+        "insert into email_change_tokens(user_id, new_email, token_hash, expires_at) values (%s, %s, %s, %s)",
+        (user["id"], new_email, hash_token(token), now_utc() + timedelta(minutes=15)),
+    )
+    link = f"{settings.public_panel_url.rstrip('/')}/change-email?token={token}"
+    send_email(new_email, "EdgeLink Manager email confirmation", f"Confirm email change: {link}")
+    audit_log("account_email_change_requested", "user", str(user["id"]), {"new_email": new_email}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "confirmation_sent"}
+
+
+@app.post("/api/account/change-email/confirm")
+def change_email_confirm(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, str]:
+    token = payload.get("token") or ""
+    row = query_one("select * from email_change_tokens where token_hash = %s and used_at is null and expires_at > now()", (hash_token(token),))
+    if not row:
+        raise HTTPException(status_code=400, detail="invalid_or_expired_token")
+    execute("update users set email = %s, updated_at = now() where id = %s", (row["new_email"], row["user_id"]))
+    execute("update email_change_tokens set used_at = now() where id = %s", (row["id"],))
+    invalidate_user_sessions(str(row["user_id"]))
+    audit_log("account_email_changed", "user", str(row["user_id"]), {"new_email": row["new_email"]}, ip_address=request.client.host if request.client else None)
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/password-reset/request")
+def password_reset_request(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    email = (payload.get("email") or "").strip().lower()
+    row = query_one("select id, email from users where lower(email) = lower(%s) and status = 'active'", (email,))
+    if row and smtp_configured():
+        token = py_secrets.token_urlsafe(32)
+        execute(
+            "insert into password_reset_tokens(user_id, token_hash, expires_at, requester_ip) values (%s, %s, %s, %s)",
+            (row["id"], hash_token(token), now_utc() + timedelta(minutes=15), request.client.host if request.client else None),
+        )
+        link = f"{settings.public_panel_url.rstrip('/')}/reset-password?token={token}"
+        send_email(row["email"], "EdgeLink Manager password reset", f"Reset password: {link}")
+        audit_log("password_reset_requested", "user", str(row["id"]), {"delivery": "email"}, ip_address=request.client.host if request.client else None)
+    elif row:
+        audit_log("password_reset_requested", "user", str(row["id"]), {"delivery": "smtp_disabled"}, ip_address=request.client.host if request.client else None)
+    return {"status": "ok", "smtp_configured": smtp_configured()}
+
+
+@app.post("/api/auth/password-reset/confirm")
+def password_reset_confirm(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, str]:
+    token = payload.get("token") or ""
+    new_password = payload.get("new_password") or ""
+    repeat_password = payload.get("repeat_password") or ""
+    if new_password != repeat_password:
+        raise HTTPException(status_code=400, detail="password_repeat_mismatch")
+    strength_errors = validate_password_strength(new_password)
+    if strength_errors:
+        raise HTTPException(status_code=400, detail={"password_policy": strength_errors})
+    row = query_one("select * from password_reset_tokens where token_hash = %s and used_at is null and expires_at > now()", (hash_token(token),))
+    if not row:
+        raise HTTPException(status_code=400, detail="invalid_or_expired_token")
+    execute("update users set password_hash = %s, updated_at = now() where id = %s", (hash_password(new_password), row["user_id"]))
+    execute("update password_reset_tokens set used_at = now() where id = %s", (row["id"],))
+    invalidate_user_sessions(str(row["user_id"]))
+    audit_log("password_reset_confirmed", "user", str(row["user_id"]), {}, ip_address=request.client.host if request.client else None)
+    return {"status": "ok"}
 
 
 CLIENT_FIELDS = {"name", "type", "status", "phone", "telegram", "email", "notes"}
@@ -1065,7 +1196,7 @@ def installer_script(token: str) -> str:
 set -u
 API_BASE="https://api.ulukman.top"
 TOKEN="{token}"
-echo "=== VPN Control Panel OpenWrt enrollment audit ==="
+echo "=== EdgeLink Device Enrollment ==="
 if [ ! -f /etc/openwrt_release ]; then
   echo "This device does not look like OpenWrt. Stop."
   exit 1
@@ -1121,10 +1252,10 @@ else
   echo "$RESP" | sed 's/"agent_token":"[^"]*"/"agent_token":"***"/g'
 fi
 if [ "$HAS_PODKOP" = "0" ]; then
-  echo "Podkop not installed. Router enrolled as podkop_missing. Install Podkop manually and rerun audit/enrollment."
+  echo "Device service is not ready yet. Enrollment was recorded for later configuration."
   exit 0
 fi
-echo "Audit finished. Phase 2 does not apply VPN config."
+echo "Enrollment finished. No access profile was applied by this installer."
 """
 
 
@@ -1141,7 +1272,7 @@ def installer(token: str) -> PlainTextResponse:
 
 @app.get("/install")
 def install_placeholder() -> PlainTextResponse:
-    return PlainTextResponse("Use /i/{token}. Phase 2 installer is audit-only and does not install Podkop.\n")
+    return PlainTextResponse("Use /i/{token}. EdgeLink Device Enrollment does not apply access profiles.\n")
 
 
 async def parse_router_payload(request: Request) -> dict[str, Any]:
@@ -1719,3 +1850,169 @@ def backup_test_restore(_: dict[str, Any] = Depends(require_admin)) -> dict[str,
 @app.get("/api/audit-logs")
 def list_audit_logs(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all("select * from audit_logs order by created_at desc limit 200")
+
+
+@app.get("/api/access-profiles")
+def list_access_profiles(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return list_vpn_configs(user)
+
+
+@app.post("/api/access-profiles/manual")
+def create_manual_access_profile(payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return create_manual_vpn_config(payload, user)
+
+
+@app.post("/api/access-profiles/{config_id}/assign-channel")
+def assign_access_profile(request: Request, config_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return assign_vpn_config(request, config_id, payload, user)
+
+
+@app.get("/api/providers/accounts")
+def list_provider_accounts(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return list_stealthsurf_accounts(user)
+
+
+@app.post("/api/providers/accounts")
+def create_provider_account(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return create_stealthsurf_account(request, payload, user)
+
+
+@app.post("/api/providers/accounts/{account_id}/test")
+def test_provider_account(request: Request, account_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return test_stealthsurf_account(request, account_id, user)
+
+
+@app.post("/api/providers/accounts/{account_id}/sync")
+def sync_provider_account(request: Request, account_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return sync_stealthsurf_account(request, account_id, user)
+
+
+@app.get("/api/providers/locations")
+def list_provider_locations(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return list_stealthsurf_locations(user)
+
+
+@app.get("/api/devices")
+def list_devices(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return list_routers(user)
+
+
+@app.get("/api/devices/{router_id}/apply-readiness")
+def get_device_apply_readiness(router_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return get_apply_readiness(router_id, user)
+
+
+@app.post("/api/devices/{router_id}/commands/run-healthcheck")
+def request_device_healthcheck(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return request_router_healthcheck(request, router_id, user)
+
+
+@app.post("/api/devices/{router_id}/commands/podkop-audit")
+def request_device_audit(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return request_podkop_audit(request, router_id, user)
+
+
+@app.post("/api/devices/{router_id}/commands/rollback-test")
+def request_device_rollback_test(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return request_rollback_test(request, router_id, user)
+
+
+@app.post("/api/devices/{router_id}/commands/apply-current-config")
+def request_device_apply(request: Request, router_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return request_apply_current_config(request, router_id, payload, user)
+
+
+@app.get("/api/channels")
+def list_neutral_channels(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return list_channels(user)
+
+
+@app.post("/api/channels")
+def create_neutral_channel(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return create_channel(request, payload, user)
+
+
+@app.post("/api/channels/{channel_id}/assign-access-profile")
+def assign_channel_access_profile(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    profile_id = payload.get("access_profile_id") or payload.get("vpn_config_id")
+    return assign_channel_config(request, channel_id, {"vpn_config_id": profile_id}, user)
+
+
+@app.get("/api/setup-links")
+def list_setup_links(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return list_enrollment_tokens(user)
+
+
+@app.post("/api/setup-links")
+def create_setup_link(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return create_enrollment_token(request, payload, user)
+
+
+@app.get("/api/tasks")
+def list_tasks(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all("select * from commands order by created_at desc limit 200")
+
+
+@app.get("/api/incidents")
+def list_incidents(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
+    return query_all(
+        "select i.*, r.name router_name, ic.code internet_channel_code from incidents i "
+        "left join routers r on r.id = i.router_id left join internet_channels ic on ic.id = i.internet_channel_id "
+        "order by i.created_at desc limit 200"
+    )
+
+
+@app.post("/api/mock/devices")
+def create_mock_device(request: Request, payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    name = payload.get("name") or f"Тестовое устройство {py_secrets.token_hex(3)}"
+    row = execute_one(
+        "insert into routers(name, model, board, architecture, agent_version, status, podkop_status, is_mock, mock_state, "
+        "podkop_url_field, mixed_proxy_port, last_seen_at, notes) "
+        "values (%s, 'Mock Device', 'mock', 'mock', 'mock-0.1', 'podkop_running', 'podkop_running', true, 'normal', "
+        "'podkop.main.proxy_string', 2080, now(), 'Mock device for UI/backend development') returning *",
+        (name,),
+    )
+    audit_log("mock_device_created", "router", str(row["id"]), {"name": name}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+def update_mock_device(router_id: str, state: str, fields: dict[str, Any], audit_action: str, user: dict[str, Any], request: Request) -> dict[str, Any]:
+    row = query_one("select * from routers where id = %s and is_mock = true", (router_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="mock_device_not_found")
+    fields["mock_state"] = state
+    fields["last_seen_at"] = now_utc()
+    updated = update_row("routers", router_id, fields)
+    audit_log(audit_action, "router", router_id, sanitize_value(fields), str(user["id"]), request.client.host if request.client else None)
+    return updated
+
+
+@app.post("/api/mock/devices/{router_id}/health/success")
+def mock_health_success(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return update_mock_device(router_id, "normal", {"status": "podkop_running", "podkop_status": "podkop_running", "last_healthcheck_status": "success_verified", "sing_box_status": "running", "direct_ip": "203.0.113.10", "proxy_ip": "198.51.100.20", "last_healthcheck_at": now_utc()}, "mock_device_health_success", user, request)
+
+
+@app.post("/api/mock/devices/{router_id}/health/fail")
+def mock_health_fail(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return update_mock_device(router_id, "link_down", {"status": "offline", "last_healthcheck_status": "link_down", "proxy_ip": None, "last_healthcheck_at": now_utc()}, "mock_device_health_fail", user, request)
+
+
+@app.post("/api/mock/devices/{router_id}/apply/success")
+def mock_apply_success(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return update_mock_device(router_id, "applied", {"last_apply_status": "success_verified", "last_apply_at": now_utc(), "applied_config_version": 1, "last_backup_path": "/mock/backups/apply-success"}, "mock_device_apply_success", user, request)
+
+
+@app.post("/api/mock/devices/{router_id}/rollback/success")
+def mock_rollback_success(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return update_mock_device(router_id, "rolled_back", {"last_apply_status": "failed_rolled_back", "last_apply_at": now_utc(), "last_backup_path": "/mock/backups/rollback-success"}, "mock_device_rollback_success", user, request)
+
+
+@app.post("/api/mock/devices/{router_id}/incident/link-down")
+def mock_incident_link_down(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    update_mock_device(router_id, "incident_link_down", {"status": "offline", "last_healthcheck_status": "link_down", "last_healthcheck_at": now_utc()}, "mock_device_incident_link_down", user, request)
+    incident = execute_one(
+        "insert into incidents(router_id, severity, status, title, details) values (%s, 'warning', 'open', 'Связь с устройством потеряна', %s::jsonb) returning *",
+        (router_id, json.dumps({"source": "mock"})),
+    )
+    audit_log("mock_device_incident_created", "incident", str(incident["id"]), {"router_id": router_id}, str(user["id"]), request.client.host if request.client else None)
+    return incident
