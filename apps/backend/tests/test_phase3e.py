@@ -149,3 +149,71 @@ def test_mock_device_lifecycle():
     for suffix in ["health/success", "health/fail", "apply/success", "rollback/success", "incident/link-down"]:
         response = session.post(f"/api/mock/devices/{device_id}/{suffix}", json={})
         assert response.status_code == 200
+
+
+def test_phase5a_health_status_aliases():
+    assert main.normalize_health_status("vpn_proxy_failed") == "profile_path_failed"
+    assert main.normalize_health_status("proxy_listener_missing") == "mixed_listener_missing"
+    assert main.normalize_health_status("success_verified") == "success_verified"
+
+
+def test_phase5a_policy_blocks_actual_automation():
+    current = {**main.WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": "00000000-0000-0000-0000-000000000001"}
+    with pytest.raises(main.HTTPException) as exc:
+        main.policy_update_from_payload(current, {"enabled": True, "auto_refresh_allowed": True})
+    assert exc.value.detail == "phase5a_actual_automation_disabled"
+
+
+def test_phase5a_dry_run_decision_would_refresh_but_does_not_execute(monkeypatch):
+    channel_id = "00000000-0000-0000-0000-000000000101"
+    router_id = "00000000-0000-0000-0000-000000000102"
+    profile_id = "00000000-0000-0000-0000-000000000103"
+    policy = {**main.WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": channel_id, "enabled": True}
+
+    def fake_query_one(sql, _params=()):
+        if "assigned_vpn_config_id" in sql:
+            return {"assigned_vpn_config_id": profile_id}
+        if "count(distinct router_id)" in sql:
+            return {"devices_down": 1}
+        return None
+
+    monkeypatch.setattr(main, "get_channel_policy", lambda _channel_id, create=True: policy)
+    monkeypatch.setattr(main, "query_one", fake_query_one)
+    monkeypatch.setattr(main, "query_all", lambda _sql, _params=(): [])
+    decision = main.evaluate_auto_refresh_decision({"id": "i1", "incident_type": "profile_path_failed", "internet_channel_id": channel_id, "router_id": router_id})
+    assert decision["would_refresh"] is True
+    assert decision["blocked_by_policy"] is True
+    assert decision["reason"] == "dry_run_only"
+    assert decision["actual_refresh_executed"] is False
+    assert decision["actual_push_executed"] is False
+
+
+def test_phase5a_decision_simulates_cooldown_and_attempt_limit(monkeypatch):
+    channel_id = "00000000-0000-0000-0000-000000000201"
+    router_id = "00000000-0000-0000-0000-000000000202"
+    profile_id = "00000000-0000-0000-0000-000000000203"
+    policy = {**main.WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": channel_id, "enabled": True}
+
+    def fake_query_one(sql, _params=()):
+        if "assigned_vpn_config_id" in sql:
+            return {"assigned_vpn_config_id": profile_id}
+        if "count(distinct router_id)" in sql:
+            return {"devices_down": 1}
+        return None
+
+    monkeypatch.setattr(main, "get_channel_policy", lambda _channel_id, create=True: policy)
+    monkeypatch.setattr(main, "query_one", fake_query_one)
+    monkeypatch.setattr(main, "query_all", lambda _sql, _params=(): [{"created_at": main.now_utc()}])
+    cooldown = main.evaluate_auto_refresh_decision({"id": "i2", "incident_type": "profile_path_failed", "internet_channel_id": channel_id, "router_id": router_id})
+    assert cooldown["cooldown_active"] is True
+    assert cooldown["would_refresh"] is False
+    assert cooldown["reason"] == "dry_run_would_be_blocked_by_cooldown"
+
+    monkeypatch.setattr(main, "query_all", lambda _sql, _params=(): [])
+    limited = main.evaluate_auto_refresh_decision(
+        {"id": "i3", "incident_type": "profile_path_failed", "internet_channel_id": channel_id, "router_id": router_id},
+        {"ignore_cooldown": True, "simulate_prior_attempts": 3},
+    )
+    assert limited["attempt_limit_active"] is True
+    assert limited["would_refresh"] is False
+    assert limited["reason"] == "dry_run_would_be_blocked_by_attempt_limit"

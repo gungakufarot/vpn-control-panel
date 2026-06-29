@@ -724,7 +724,42 @@ ALLOWED_COMMAND_TYPES = {
 }
 APPLY_SUCCESS_STATUSES = {"success_verified", "service_running_proxy_verified"}
 FINAL_SUCCESS_STATUSES = APPLY_SUCCESS_STATUSES | {"success", "healthcheck_success", "podkop_audit_success", "restart_success"}
-FINAL_FAILURE_STATUSES = {"failed", "failed_rolled_back", "rollback_failed", "healthcheck_failed", "vpn_proxy_failed", "proxy_listener_missing", "sing_box_down", "podkop_missing", "wan_down", "unknown"}
+FINAL_FAILURE_STATUSES = {
+    "failed",
+    "failed_rolled_back",
+    "rollback_failed",
+    "healthcheck_failed",
+    "vpn_proxy_failed",
+    "proxy_listener_missing",
+    "sing_box_down",
+    "podkop_missing",
+    "wan_down",
+    "backend_unreachable",
+    "mixed_listener_missing",
+    "profile_path_failed",
+    "unknown",
+}
+WATCHDOG_FAILURE_STATUSES = {"wan_down", "backend_unreachable", "sing_box_down", "podkop_missing", "mixed_listener_missing", "profile_path_failed", "unknown"}
+WATCHDOG_POLICY_DEFAULTS: dict[str, Any] = {
+    "enabled": False,
+    "mode": "dry_run",
+    "fail_threshold_seconds": 30,
+    "check_interval_seconds": 10,
+    "cooldown_seconds": 300,
+    "max_attempts_per_window": 3,
+    "attempt_window_seconds": 900,
+    "min_devices_down": 1,
+    "auto_refresh_allowed": False,
+    "auto_push_allowed": False,
+    "dry_run_only": True,
+}
+WATCHDOG_POLICY_FIELDS = set(WATCHDOG_POLICY_DEFAULTS.keys())
+HEALTH_STATUS_ALIASES = {
+    "vpn_proxy_failed": "profile_path_failed",
+    "proxy_listener_missing": "mixed_listener_missing",
+    "service_running_proxy_verified": "success_verified",
+    "healthcheck_success": "success_verified",
+}
 
 
 def router_token_from_request(request: Request, payload: dict[str, Any] | None = None) -> str | None:
@@ -817,6 +852,395 @@ def create_router_command(router_id: str, command_type: str, payload: dict[str, 
     return row
 
 
+def normalize_health_status(value: Any) -> str:
+    status_value = str(value or "unknown")
+    return HEALTH_STATUS_ALIASES.get(status_value, status_value)
+
+
+def bool_from_payload(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def positive_int(value: Any, default: int, minimum: int = 1, maximum: int = 86400) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, parsed))
+
+
+def get_channel_policy(channel_id: str, create: bool = True) -> dict[str, Any]:
+    channel = query_one("select id from internet_channels where id = %s", (channel_id,))
+    if not channel:
+        raise HTTPException(status_code=404, detail="channel_not_found")
+    row = query_one("select * from channel_automation_policies where internet_channel_id = %s", (channel_id,))
+    if row or not create:
+        return row or {"internet_channel_id": channel_id, **WATCHDOG_POLICY_DEFAULTS}
+    row = execute_one(
+        "insert into channel_automation_policies(internet_channel_id, enabled, mode, fail_threshold_seconds, check_interval_seconds, "
+        "cooldown_seconds, max_attempts_per_window, attempt_window_seconds, min_devices_down, auto_refresh_allowed, auto_push_allowed, dry_run_only) "
+        "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *",
+        (
+            channel_id,
+            WATCHDOG_POLICY_DEFAULTS["enabled"],
+            WATCHDOG_POLICY_DEFAULTS["mode"],
+            WATCHDOG_POLICY_DEFAULTS["fail_threshold_seconds"],
+            WATCHDOG_POLICY_DEFAULTS["check_interval_seconds"],
+            WATCHDOG_POLICY_DEFAULTS["cooldown_seconds"],
+            WATCHDOG_POLICY_DEFAULTS["max_attempts_per_window"],
+            WATCHDOG_POLICY_DEFAULTS["attempt_window_seconds"],
+            WATCHDOG_POLICY_DEFAULTS["min_devices_down"],
+            WATCHDOG_POLICY_DEFAULTS["auto_refresh_allowed"],
+            WATCHDOG_POLICY_DEFAULTS["auto_push_allowed"],
+            WATCHDOG_POLICY_DEFAULTS["dry_run_only"],
+        ),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="automation_policy_create_failed")
+    return row
+
+
+def policy_update_from_payload(current: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    data = allowed_fields(payload, WATCHDOG_POLICY_FIELDS)
+    if "mode" in data and data["mode"] not in {"dry_run"}:
+        raise HTTPException(status_code=400, detail="phase5a_active_automation_disabled")
+    for field in ("enabled", "auto_refresh_allowed", "auto_push_allowed", "dry_run_only"):
+        if field in data:
+            data[field] = bool_from_payload(data[field], bool(current.get(field, WATCHDOG_POLICY_DEFAULTS[field])))
+    for field in ("fail_threshold_seconds", "check_interval_seconds", "cooldown_seconds", "max_attempts_per_window", "attempt_window_seconds", "min_devices_down"):
+        if field in data:
+            data[field] = positive_int(data[field], int(current.get(field) or WATCHDOG_POLICY_DEFAULTS[field]))
+    data.setdefault("mode", current.get("mode") or "dry_run")
+    data.setdefault("auto_refresh_allowed", False)
+    data.setdefault("auto_push_allowed", False)
+    data.setdefault("dry_run_only", True)
+    if data.get("auto_refresh_allowed") or data.get("auto_push_allowed") or not data.get("dry_run_only", True):
+        raise HTTPException(status_code=400, detail="phase5a_actual_automation_disabled")
+    if data.get("enabled") and data.get("mode") != "dry_run":
+        raise HTTPException(status_code=400, detail="phase5a_only_dry_run_allowed")
+    return data
+
+
+def update_channel_policy(channel_id: str, payload: dict[str, Any], user: dict[str, Any], request: Request) -> dict[str, Any]:
+    current = get_channel_policy(channel_id)
+    data = policy_update_from_payload(current, payload)
+    row = execute_one(
+        "update channel_automation_policies set enabled = coalesce(%s, enabled), mode = coalesce(%s, mode), "
+        "fail_threshold_seconds = coalesce(%s, fail_threshold_seconds), check_interval_seconds = coalesce(%s, check_interval_seconds), "
+        "cooldown_seconds = coalesce(%s, cooldown_seconds), max_attempts_per_window = coalesce(%s, max_attempts_per_window), "
+        "attempt_window_seconds = coalesce(%s, attempt_window_seconds), min_devices_down = coalesce(%s, min_devices_down), "
+        "auto_refresh_allowed = coalesce(%s, auto_refresh_allowed), auto_push_allowed = coalesce(%s, auto_push_allowed), "
+        "dry_run_only = coalesce(%s, dry_run_only), updated_at = now() where internet_channel_id = %s returning *",
+        (
+            data.get("enabled"),
+            data.get("mode"),
+            data.get("fail_threshold_seconds"),
+            data.get("check_interval_seconds"),
+            data.get("cooldown_seconds"),
+            data.get("max_attempts_per_window"),
+            data.get("attempt_window_seconds"),
+            data.get("min_devices_down"),
+            data.get("auto_refresh_allowed"),
+            data.get("auto_push_allowed"),
+            data.get("dry_run_only"),
+            channel_id,
+        ),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="automation_policy_update_failed")
+    if not current.get("enabled") and row.get("enabled"):
+        audit_log("watchdog_enabled_dry_run", "internet_channel", channel_id, {"policy_id": str(row["id"]), "dry_run_only": True}, str(user["id"]), request.client.host if request.client else None)
+        execute("update routers set watchdog_status = 'dry_run_enabled', updated_at = now() where id in (select router_id from router_channel_bindings where internet_channel_id = %s and status = 'active')", (channel_id,))
+    elif current.get("enabled") and not row.get("enabled"):
+        audit_log("watchdog_disabled", "internet_channel", channel_id, {"policy_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
+        execute("update routers set watchdog_status = 'disabled', watchdog_consecutive_failures = 0, watchdog_failed_seconds = 0, updated_at = now() where id in (select router_id from router_channel_bindings where internet_channel_id = %s and status = 'active')", (channel_id,))
+    return row
+
+
+def primary_channel_for_router(router_id: str) -> dict[str, Any] | None:
+    return query_one(
+        "select ic.id internet_channel_id, ic.assigned_vpn_config_id, vc.config_version assigned_config_version "
+        "from router_channel_bindings rcb join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "where rcb.router_id = %s and rcb.is_primary = true and rcb.status = 'active' order by rcb.priority asc limit 1",
+        (router_id,),
+    )
+
+
+def watchdog_policy_for_router(router_id: str) -> dict[str, Any]:
+    channel = primary_channel_for_router(router_id)
+    if not channel or not channel.get("internet_channel_id"):
+        return {"enabled": False, "reason": "channel_not_bound", **WATCHDOG_POLICY_DEFAULTS}
+    policy = get_channel_policy(str(channel["internet_channel_id"]))
+    effective_enabled = bool(policy.get("enabled") and policy.get("mode") == "dry_run" and policy.get("dry_run_only") and not policy.get("auto_refresh_allowed") and not policy.get("auto_push_allowed"))
+    return {
+        **policy,
+        "enabled": effective_enabled,
+        "policy_enabled": bool(policy.get("enabled")),
+        "router_id": router_id,
+        "internet_channel_id": str(channel["internet_channel_id"]),
+        "assigned_vpn_config_id": str(channel["assigned_vpn_config_id"] or ""),
+        "assigned_config_version": channel.get("assigned_config_version"),
+        "reason": "enabled" if effective_enabled else "policy_disabled_or_not_dry_run",
+    }
+
+
+def watchdog_policy_text(policy: dict[str, Any]) -> str:
+    fields = {
+        "ENABLED": 1 if policy.get("enabled") else 0,
+        "MODE": policy.get("mode") or "dry_run",
+        "DRY_RUN_ONLY": 1 if policy.get("dry_run_only") else 0,
+        "AUTO_REFRESH_ALLOWED": 1 if policy.get("auto_refresh_allowed") else 0,
+        "AUTO_PUSH_ALLOWED": 1 if policy.get("auto_push_allowed") else 0,
+        "FAIL_THRESHOLD_SECONDS": policy.get("fail_threshold_seconds") or 30,
+        "CHECK_INTERVAL_SECONDS": policy.get("check_interval_seconds") or 10,
+        "COOLDOWN_SECONDS": policy.get("cooldown_seconds") or 300,
+        "MAX_ATTEMPTS_PER_WINDOW": policy.get("max_attempts_per_window") or 3,
+        "ATTEMPT_WINDOW_SECONDS": policy.get("attempt_window_seconds") or 900,
+        "MIN_DEVICES_DOWN": policy.get("min_devices_down") or 1,
+        "INTERNET_CHANNEL_ID": policy.get("internet_channel_id") or "",
+        "ASSIGNED_CONFIG_VERSION": policy.get("assigned_config_version") or "",
+        "REASON": policy.get("reason") or "unknown",
+    }
+    return "\n".join(f"{key}={value}" for key, value in fields.items()) + "\n"
+
+
+def active_devices_down_count(channel_id: str, incident_type: str) -> int:
+    row = query_one(
+        "select count(distinct router_id) devices_down from incidents "
+        "where internet_channel_id = %s and incident_type = %s and status in ('open', 'acknowledged')",
+        (channel_id, incident_type),
+    )
+    return int((row or {}).get("devices_down") or 0)
+
+
+def decision_attempt_state(policy: dict[str, Any], channel_id: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    options = options or {}
+    window_seconds = int(policy.get("attempt_window_seconds") or WATCHDOG_POLICY_DEFAULTS["attempt_window_seconds"])
+    cooldown_seconds = int(policy.get("cooldown_seconds") or WATCHDOG_POLICY_DEFAULTS["cooldown_seconds"])
+    max_attempts = int(policy.get("max_attempts_per_window") or WATCHDOG_POLICY_DEFAULTS["max_attempts_per_window"])
+    rows = query_all(
+        "select created_at from automation_decisions where internet_channel_id = %s and would_refresh = true "
+        "and created_at > now() - (%s::text || ' seconds')::interval order by created_at desc",
+        (channel_id, window_seconds),
+    )
+    simulated_prior = positive_int(options.get("simulate_prior_attempts"), 0, minimum=0, maximum=100) if "simulate_prior_attempts" in options else 0
+    attempts_used = len(rows) + simulated_prior
+    latest = rows[0]["created_at"] if rows else None
+    if options.get("simulate_last_attempt_seconds_ago") is not None:
+        latest = now_utc() - timedelta(seconds=positive_int(options.get("simulate_last_attempt_seconds_ago"), 0, minimum=0, maximum=86400))
+    cooldown_active = False
+    if latest and not options.get("ignore_cooldown"):
+        if latest.tzinfo is None:
+            latest = latest.replace(tzinfo=UTC)
+        cooldown_active = latest > now_utc() - timedelta(seconds=cooldown_seconds)
+    attempts_remaining = max(0, max_attempts - attempts_used)
+    return {
+        "attempts_used": attempts_used,
+        "attempts_remaining": attempts_remaining,
+        "cooldown_active": cooldown_active,
+        "attempt_limit_active": attempts_remaining <= 0,
+    }
+
+
+def evaluate_auto_refresh_decision(incident: dict[str, Any], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    options = options or {}
+    incident_type = normalize_health_status(incident.get("incident_type") or incident.get("health_status"))
+    channel_id = str(incident.get("internet_channel_id") or "")
+    router_id = str(incident.get("router_id") or "")
+    policy = get_channel_policy(channel_id) if channel_id else {**WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": None}
+    channel = query_one("select assigned_vpn_config_id from internet_channels where id = %s", (channel_id,)) if channel_id else None
+    selected_profile_id = str((channel or {}).get("assigned_vpn_config_id") or "")
+    if not router_id and channel_id:
+        router = query_one("select router_id from router_channel_bindings where internet_channel_id = %s and is_primary = true and status = 'active' order by priority asc limit 1", (channel_id,))
+        router_id = str((router or {}).get("router_id") or "")
+    down_count = active_devices_down_count(channel_id, incident_type) if channel_id else 0
+    attempt_state = decision_attempt_state(policy, channel_id, options) if channel_id else {"attempts_used": 0, "attempts_remaining": 0, "cooldown_active": False, "attempt_limit_active": False}
+    eligible = incident_type == "profile_path_failed"
+    would_refresh = False
+    reason = "health_status_not_eligible"
+    if eligible:
+        if not policy.get("enabled"):
+            reason = "policy_disabled"
+        elif not selected_profile_id:
+            reason = "access_profile_not_assigned"
+        elif not router_id:
+            reason = "device_not_selected"
+        elif down_count < int(policy.get("min_devices_down") or 1):
+            reason = "min_devices_down_not_reached"
+        elif attempt_state["cooldown_active"]:
+            reason = "dry_run_would_be_blocked_by_cooldown"
+        elif attempt_state["attempt_limit_active"]:
+            reason = "dry_run_would_be_blocked_by_attempt_limit"
+        else:
+            would_refresh = True
+            reason = "dry_run_only" if policy.get("dry_run_only") else "phase5a_execution_disabled"
+    blocked_by_policy = bool(would_refresh and (policy.get("dry_run_only") or not policy.get("auto_refresh_allowed") or not policy.get("auto_push_allowed") or policy.get("mode") != "active"))
+    return {
+        "would_refresh": would_refresh,
+        "reason": reason,
+        "blocked_by_policy": blocked_by_policy,
+        "cooldown_active": attempt_state["cooldown_active"],
+        "attempt_limit_active": attempt_state["attempt_limit_active"],
+        "attempts_remaining": attempt_state["attempts_remaining"],
+        "attempts_used": attempt_state["attempts_used"],
+        "selected_profile_id": selected_profile_id,
+        "selected_device_id": router_id,
+        "selected_channel_id": channel_id,
+        "actual_refresh_executed": False,
+        "actual_push_executed": False,
+        "dry_run_only": bool(policy.get("dry_run_only")),
+        "auto_refresh_allowed": bool(policy.get("auto_refresh_allowed")),
+        "auto_push_allowed": bool(policy.get("auto_push_allowed")),
+    }
+
+
+def record_decision(incident: dict[str, Any], decision: dict[str, Any], source: str) -> dict[str, Any] | None:
+    row = execute_one(
+        "insert into automation_decisions(incident_id, router_id, internet_channel_id, vpn_config_id, decision_json, would_refresh, "
+        "blocked_by_policy, cooldown_active, attempt_limit_active, actual_refresh_executed, actual_push_executed, reason, source) "
+        "values (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, false, false, %s, %s) returning *",
+        (
+            incident.get("id"),
+            incident.get("router_id"),
+            incident.get("internet_channel_id"),
+            decision.get("selected_profile_id") or None,
+            json.dumps(sanitize_value(decision)),
+            bool(decision.get("would_refresh")),
+            bool(decision.get("blocked_by_policy")),
+            bool(decision.get("cooldown_active")),
+            bool(decision.get("attempt_limit_active")),
+            decision.get("reason"),
+            source,
+        ),
+    )
+    audit_log("dry_run_decision_evaluated", "incident", str(incident.get("id")), decision)
+    if decision.get("would_refresh"):
+        audit_log("dry_run_would_refresh", "incident", str(incident.get("id")), decision)
+    if decision.get("blocked_by_policy"):
+        audit_log("dry_run_blocked_by_policy", "incident", str(incident.get("id")), decision)
+    if decision.get("cooldown_active"):
+        audit_log("dry_run_blocked_by_cooldown", "incident", str(incident.get("id")), decision)
+    if decision.get("attempt_limit_active"):
+        audit_log("dry_run_blocked_by_attempt_limit", "incident", str(incident.get("id")), decision)
+    return row
+
+
+def create_incident_task(incident: dict[str, Any], decision: dict[str, Any], source: str) -> dict[str, Any] | None:
+    return execute_one(
+        "insert into commands(router_id, internet_channel_id, command_type, payload_json, status, result_status, result, started_at, finished_at, completed_at, updated_at) "
+        "values (%s, %s, 'dry_run_auto_refresh_decision', %s::jsonb, 'completed', %s, %s::jsonb, now(), now(), now(), now()) returning *",
+        (
+            incident.get("router_id"),
+            incident.get("internet_channel_id"),
+            json.dumps(sanitize_value({"incident_id": str(incident.get("id")), "source": source})),
+            decision.get("reason"),
+            json.dumps(sanitize_value(decision)),
+        ),
+    )
+
+
+def incident_title(incident_type: str) -> str:
+    labels = {
+        "profile_path_failed": "Проверка профиля не прошла",
+        "wan_down": "Основная линия недоступна",
+        "backend_unreachable": "Сервер управления недоступен",
+        "sing_box_down": "Служба связи недоступна",
+        "mixed_listener_missing": "Локальный порт профиля недоступен",
+        "podkop_missing": "Служба профилей не установлена",
+    }
+    return labels.get(incident_type, "Проверка устройства не прошла")
+
+
+def record_watchdog_router_state(router_id: str, payload: dict[str, Any], incident_id: str | None = None, decision: dict[str, Any] | None = None) -> None:
+    status_value = normalize_health_status(payload.get("health_status") or payload.get("incident_type"))
+    direct_ip = payload.get("direct_ip") or None
+    proxy_ip = payload.get("proxy_ip") or None
+    consecutive_failures = positive_int(payload.get("consecutive_failures"), 0, minimum=0, maximum=100000)
+    failed_seconds = positive_int(payload.get("failed_seconds"), 0, minimum=0, maximum=31536000)
+    watchdog_status = "healthy" if status_value == "success_verified" else "failing"
+    execute(
+        "update routers set last_seen_at = now(), direct_ip = coalesce(%s::inet, direct_ip), proxy_ip = coalesce(%s::inet, proxy_ip), "
+        "sing_box_status = coalesce(%s, sing_box_status), last_healthcheck_status = %s, last_healthcheck_at = now(), "
+        "watchdog_status = %s, watchdog_last_check_at = now(), watchdog_consecutive_failures = %s, watchdog_last_health_status = %s, "
+        "watchdog_failed_seconds = %s, watchdog_last_incident_id = coalesce(%s::uuid, watchdog_last_incident_id), "
+        "watchdog_last_decision = coalesce(%s::jsonb, watchdog_last_decision), updated_at = now() where id = %s",
+        (
+            direct_ip,
+            proxy_ip,
+            payload.get("sing_box_status"),
+            status_value,
+            watchdog_status,
+            consecutive_failures,
+            status_value,
+            failed_seconds,
+            incident_id,
+            json.dumps(sanitize_value(decision)) if decision else None,
+            router_id,
+        ),
+    )
+
+
+def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: dict[str, Any], source: str = "watchdog", options: dict[str, Any] | None = None) -> dict[str, Any]:
+    incident_type = normalize_health_status(payload.get("incident_type") or payload.get("health_status"))
+    if incident_type == "success_verified":
+        record_watchdog_router_state(router_id, {**payload, "consecutive_failures": 0, "failed_seconds": 0})
+        audit_log("watchdog_health_success", "router", router_id, {"internet_channel_id": channel_id, "health_status": incident_type, "source": source})
+        return {"status": "ok", "incident": None, "decision": None, "task": None}
+    event = sanitize_value(
+        {
+            "source": source,
+            "health_status": incident_type,
+            "consecutive_failures": positive_int(payload.get("consecutive_failures"), 0, minimum=0, maximum=100000),
+            "failed_seconds": positive_int(payload.get("failed_seconds"), 0, minimum=0, maximum=31536000),
+            "direct_ip": payload.get("direct_ip") or "",
+            "proxy_ip": payload.get("proxy_ip") or "",
+            "backend_health": payload.get("backend_health") or payload.get("backend_ok") or "unknown",
+            "sing_box_status": payload.get("sing_box_status") or "unknown",
+            "listener_2080": bool_from_payload(payload.get("listener_2080"), False),
+            "applied_config_version": int_or_none(payload.get("applied_config_version")),
+        }
+    )
+    existing = query_one(
+        "select * from incidents where router_id = %s and internet_channel_id = %s and incident_type = %s "
+        "and status in ('open', 'acknowledged') order by created_at desc limit 1",
+        (router_id, channel_id, incident_type),
+    )
+    if existing:
+        details = existing.get("details") or {}
+        events = list(details.get("events") or [])[-9:]
+        events.append({**event, "seen_at": now_utc().isoformat()})
+        details.update({"last_event": event, "events": events})
+        incident = execute_one(
+            "update incidents set severity = %s, details = %s::jsonb, occurrence_count = occurrence_count + 1, "
+            "last_seen_at = now(), failed_seconds = %s, last_event_json = %s::jsonb, updated_at = now() where id = %s returning *",
+            ("warning", json.dumps(sanitize_value(details)), event["failed_seconds"], json.dumps(event), existing["id"]),
+        )
+        audit_log("incident_updated", "incident", str(existing["id"]), {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident_type, "source": source})
+    else:
+        details = {"last_event": event, "events": [{**event, "seen_at": now_utc().isoformat()}]}
+        incident = execute_one(
+            "insert into incidents(router_id, internet_channel_id, incident_type, severity, status, title, details, occurrence_count, last_seen_at, failed_seconds, last_event_json, updated_at) "
+            "values (%s, %s, %s, 'warning', 'open', %s, %s::jsonb, 1, now(), %s, %s::jsonb, now()) returning *",
+            (router_id, channel_id, incident_type, incident_title(incident_type), json.dumps(sanitize_value(details)), event["failed_seconds"], json.dumps(event)),
+        )
+        audit_log("incident_created", "incident", str(incident["id"]), {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident_type, "source": source})
+    if not incident:
+        raise HTTPException(status_code=500, detail="incident_write_failed")
+    decision = evaluate_auto_refresh_decision(incident, options)
+    record_decision(incident, decision, source)
+    task = create_incident_task(incident, decision, source)
+    execute("update incidents set dry_run_decision = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(decision)), incident["id"]))
+    record_watchdog_router_state(router_id, payload, str(incident["id"]), decision)
+    return {"status": "ok", "incident": sanitize_value(incident), "decision": decision, "task": sanitize_value(task) if task else None}
+
+
 @app.get("/api/clients")
 def list_clients(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all(
@@ -901,11 +1325,18 @@ def delete_site(site_id: str, _: dict[str, Any] = Depends(require_user)) -> dict
 def list_channels(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all(
         "select ic.*, c.name client_name, s.name site_name, vc.title vpn_config_title, vc.connection_url_masked vpn_config_masked, "
+        "cap.id automation_policy_id, coalesce(cap.enabled, false) automation_enabled, coalesce(cap.mode, 'dry_run') automation_mode, "
+        "coalesce(cap.fail_threshold_seconds, 30) automation_fail_threshold_seconds, coalesce(cap.check_interval_seconds, 10) automation_check_interval_seconds, "
+        "coalesce(cap.cooldown_seconds, 300) automation_cooldown_seconds, coalesce(cap.max_attempts_per_window, 3) automation_max_attempts_per_window, "
+        "coalesce(cap.attempt_window_seconds, 900) automation_attempt_window_seconds, coalesce(cap.min_devices_down, 1) automation_min_devices_down, "
+        "coalesce(cap.auto_refresh_allowed, false) automation_auto_refresh_allowed, coalesce(cap.auto_push_allowed, false) automation_auto_push_allowed, "
+        "coalesce(cap.dry_run_only, true) automation_dry_run_only, "
         "(select count(*) from router_channel_bindings rcb where rcb.internet_channel_id = ic.id) routers_count "
         "from internet_channels ic "
         "left join clients c on c.id = ic.client_id "
         "left join sites s on s.id = ic.site_id "
         "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "left join channel_automation_policies cap on cap.internet_channel_id = ic.id "
         "order by ic.created_at desc"
     )
 
@@ -957,6 +1388,73 @@ def channel_events(channel_id: str, _: dict[str, Any] = Depends(require_user)) -
         "select * from audit_logs where entity_id = %s or metadata_json->>'internet_channel_id' = %s order by created_at desc limit 100",
         (channel_id, channel_id),
     )
+
+
+@app.get("/api/internet-channels/{channel_id}/automation-policy")
+def get_channel_automation_policy(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return get_channel_policy(channel_id)
+
+
+@app.patch("/api/internet-channels/{channel_id}/automation-policy")
+def patch_channel_automation_policy(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return update_channel_policy(channel_id, payload, user, request)
+
+
+@app.post("/api/internet-channels/{channel_id}/simulate-watchdog")
+def simulate_channel_watchdog(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    get_channel_policy(channel_id)
+    router = query_one(
+        "select r.* from router_channel_bindings rcb join routers r on r.id = rcb.router_id "
+        "where rcb.internet_channel_id = %s and rcb.is_primary = true and rcb.status = 'active' order by rcb.priority asc limit 1",
+        (channel_id,),
+    )
+    if not router:
+        raise HTTPException(status_code=400, detail="device_not_bound_to_channel")
+    scenario = payload.get("scenario") or payload.get("simulation") or "simulate_profile_path_failed"
+    if scenario not in {"simulate_profile_path_failed", "simulate_wan_down", "simulate_success_recovered"}:
+        raise HTTPException(status_code=400, detail="simulation_not_allowed")
+    if scenario == "simulate_success_recovered":
+        event_payload = {
+            "health_status": "success_verified",
+            "consecutive_failures": 0,
+            "failed_seconds": 0,
+            "direct_ip": str(router.get("direct_ip") or router.get("current_external_ip") or ""),
+            "proxy_ip": str(router.get("proxy_ip") or ""),
+            "backend_health": "ok",
+            "sing_box_status": router.get("sing_box_status") or "running",
+            "listener_2080": True,
+            "applied_config_version": router.get("applied_config_version"),
+        }
+        record_watchdog_router_state(str(router["id"]), event_payload)
+        incident = execute_one(
+            "update incidents set status = 'resolved', resolved_at = now(), last_seen_at = now(), updated_at = now() "
+            "where router_id = %s and internet_channel_id = %s and status in ('open', 'acknowledged') returning *",
+            (router["id"], channel_id),
+        )
+        task = execute_one(
+            "insert into commands(router_id, internet_channel_id, command_type, payload_json, status, result_status, result, started_at, finished_at, completed_at, updated_at) "
+            "values (%s, %s, 'watchdog_recovery_simulation', %s::jsonb, 'completed', 'success_verified', %s::jsonb, now(), now(), now(), now()) returning *",
+            (router["id"], channel_id, json.dumps({"scenario": scenario}), json.dumps(sanitize_value(event_payload))),
+        )
+        audit_log("watchdog_health_success", "router", str(router["id"]), {"internet_channel_id": channel_id, "source": "simulation"}, str(user["id"]), request.client.host if request.client else None)
+        return {"status": "ok", "incident": sanitize_value(incident) if incident else None, "decision": None, "task": sanitize_value(task) if task else None}
+    incident_type = "profile_path_failed" if scenario == "simulate_profile_path_failed" else "wan_down"
+    event_payload = {
+        "incident_type": incident_type,
+        "health_status": incident_type,
+        "consecutive_failures": positive_int(payload.get("consecutive_failures"), 3, minimum=1, maximum=100000),
+        "failed_seconds": positive_int(payload.get("failed_seconds"), 30, minimum=1, maximum=31536000),
+        "direct_ip": str(router.get("direct_ip") or router.get("current_external_ip") or "") if incident_type != "wan_down" else "",
+        "proxy_ip": "",
+        "backend_health": "ok" if incident_type == "profile_path_failed" else "unknown",
+        "sing_box_status": router.get("sing_box_status") or "running",
+        "listener_2080": incident_type == "profile_path_failed",
+        "applied_config_version": router.get("applied_config_version"),
+    }
+    options = {key: payload[key] for key in ("simulate_prior_attempts", "simulate_last_attempt_seconds_ago", "ignore_cooldown") if key in payload}
+    result = upsert_watchdog_incident(str(router["id"]), channel_id, event_payload, "simulation", options)
+    audit_log("watchdog_health_failure", "router", str(router["id"]), {"internet_channel_id": channel_id, "health_status": incident_type, "source": "simulation"}, str(user["id"]), request.client.host if request.client else None)
+    return result
 
 
 @app.post("/api/internet-channels/{channel_id}/assign-vpn-config")
@@ -1408,6 +1906,37 @@ def router_heartbeat(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         (router_id,),
     )
     return {"status": "ok", "commands": commands}
+
+
+@app.get("/api/router/watchdog-policy")
+def router_watchdog_policy(request: Request) -> PlainTextResponse:
+    router_id = request.query_params.get("router_id")
+    token = router_token_from_request(request)
+    require_router_auth(router_id, token)
+    policy = watchdog_policy_for_router(str(router_id))
+    return PlainTextResponse(watchdog_policy_text(policy), media_type="text/plain")
+
+
+@app.post("/api/router/incidents")
+async def router_incident_report(request: Request) -> dict[str, Any]:
+    payload = await parse_router_payload(request)
+    router_id = payload.get("router_id")
+    token = router_token_from_request(request, payload)
+    router = require_router_auth(router_id, token)
+    channel_id = payload.get("internet_channel_id") or (primary_channel_for_router(str(router_id)) or {}).get("internet_channel_id")
+    policy = get_channel_policy(str(channel_id)) if channel_id else {**WATCHDOG_POLICY_DEFAULTS}
+    status_value = normalize_health_status(payload.get("health_status") or payload.get("incident_type"))
+    failed_seconds = positive_int(payload.get("failed_seconds"), 0, minimum=0, maximum=31536000)
+    if status_value == "success_verified":
+        result = upsert_watchdog_incident(str(router["id"]), str(channel_id) if channel_id else None, {**payload, "health_status": status_value, "failed_seconds": 0, "consecutive_failures": 0}, "watchdog")
+        return result
+    audit_log("watchdog_health_failure", "router", str(router["id"]), {"internet_channel_id": str(channel_id or ""), "health_status": status_value, "failed_seconds": failed_seconds})
+    record_watchdog_router_state(str(router["id"]), {**payload, "health_status": status_value})
+    if not policy.get("enabled") or policy.get("mode") != "dry_run" or not policy.get("dry_run_only"):
+        return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "policy_disabled"}
+    if failed_seconds < int(policy.get("fail_threshold_seconds") or 30):
+        return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "threshold_not_reached"}
+    return upsert_watchdog_incident(str(router["id"]), str(channel_id) if channel_id else None, {**payload, "health_status": status_value, "incident_type": status_value}, "watchdog")
 
 
 @app.post("/api/router/command-result")
@@ -2168,6 +2697,21 @@ def create_neutral_channel(request: Request, payload: dict[str, Any] = Body(...)
 def assign_channel_access_profile(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     profile_id = payload.get("access_profile_id") or payload.get("vpn_config_id")
     return assign_channel_config(request, channel_id, {"vpn_config_id": profile_id}, user)
+
+
+@app.get("/api/channels/{channel_id}/automation-policy")
+def get_neutral_channel_automation_policy(channel_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return get_channel_automation_policy(channel_id, user)
+
+
+@app.patch("/api/channels/{channel_id}/automation-policy")
+def patch_neutral_channel_automation_policy(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return patch_channel_automation_policy(request, channel_id, payload, user)
+
+
+@app.post("/api/channels/{channel_id}/simulate-watchdog")
+def simulate_neutral_channel_watchdog(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return simulate_channel_watchdog(request, channel_id, payload, user)
 
 
 @app.get("/api/setup-links")

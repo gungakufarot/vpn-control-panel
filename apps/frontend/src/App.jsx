@@ -91,6 +91,14 @@ function neutralText(value) {
     .replaceAll('rollback_failed', 'Rollback неуспешен')
     .replaceAll('success_verified', 'успешно проверено')
     .replaceAll('healthcheck_success', 'проверка успешна')
+    .replaceAll('profile_path_failed', 'проверка профиля не прошла')
+    .replaceAll('wan_down', 'линия недоступна')
+    .replaceAll('backend_unreachable', 'сервер управления недоступен')
+    .replaceAll('mixed_listener_missing', 'локальный порт профиля недоступен')
+    .replaceAll('dry_run_only', 'включён dry-run')
+    .replaceAll('policy_disabled', 'мониторинг выключен')
+    .replaceAll('dry_run_would_be_blocked_by_cooldown', 'ограничено cooldown')
+    .replaceAll('dry_run_would_be_blocked_by_attempt_limit', 'исчерпан лимит попыток')
     .replaceAll(deviceReadyState, 'готово')
     .replaceAll(legacyText(legacy.deviceService, '_missing'), 'служба не установлена')
     .replaceAll(legacyText(legacy.deviceService, '_stopped'), 'служба остановлена')
@@ -112,9 +120,16 @@ function Badge({ children, tone = 'neutral' }) {
 
 function statusTone(status) {
   if (['ok', 'ready', 'active', 'success', 'success_verified', 'healthcheck_success', 'failed_rolled_back', 'completed', 'resolved'].includes(status)) return 'ok';
-  if (['error', 'failed', 'rollback_failed', profileFailedState, 'offline', 'open'].includes(status)) return 'danger';
+  if (['error', 'failed', 'rollback_failed', profileFailedState, 'profile_path_failed', 'wan_down', 'backend_unreachable', 'mixed_listener_missing', 'offline', 'open'].includes(status)) return 'danger';
   if (['warning', 'acknowledged', 'ignored', 'queued', 'running'].includes(status)) return 'warn';
   return 'neutral';
+}
+
+function decisionMessage(decision) {
+  if (!decision) return 'нет';
+  if (decision.would_refresh && decision.blocked_by_policy) return 'Система бы обновила профиль, но режим dry-run включён.';
+  if (decision.would_refresh) return 'Система бы обновила профиль.';
+  return `Обновление не требуется: причина ${neutralText(decision.reason || 'нет')}`;
 }
 
 function StatCard({ label, value, detail, tone = 'neutral', onClick }) {
@@ -339,7 +354,7 @@ function SitesPage({ clients, sites, reload }) {
   );
 }
 
-function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile }) {
+function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile, onMessage }) {
   const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
   const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
   const channelTasks = tasks.filter((task) => task.internet_channel_id === channel.id);
@@ -347,10 +362,50 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
   const primaryDevice = channelRouters[0];
   const readiness = primaryDevice ? routerApplyReasons(primaryDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
   const disabledReason = readiness.map(reasonText).join(', ');
+  const policy = {
+    enabled: Boolean(channel.automation_enabled),
+    mode: channel.automation_mode || 'dry_run',
+    fail_threshold_seconds: channel.automation_fail_threshold_seconds || 30,
+    check_interval_seconds: channel.automation_check_interval_seconds || 10,
+    cooldown_seconds: channel.automation_cooldown_seconds || 300,
+    max_attempts_per_window: channel.automation_max_attempts_per_window || 3,
+    attempt_window_seconds: channel.automation_attempt_window_seconds || 900,
+    min_devices_down: channel.automation_min_devices_down || 1,
+    dry_run_only: channel.automation_dry_run_only !== false,
+  };
+  const lastDecision = channelIncidents.find((incident) => incident.dry_run_decision && Object.keys(incident.dry_run_decision).length)?.dry_run_decision;
 
   async function runMock(actionName) {
     if (!primaryDevice?.is_mock) return;
     await api(`/api/mock/devices/${primaryDevice.id}/${actionName}`, { method: 'POST', body: JSON.stringify({}) });
+    reload();
+  }
+
+  async function updateAutomation(enabled) {
+    const data = await api(`/api/channels/${channel.id}/automation-policy`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        enabled,
+        mode: 'dry_run',
+        fail_threshold_seconds: 30,
+        check_interval_seconds: 10,
+        cooldown_seconds: 300,
+        max_attempts_per_window: 3,
+        attempt_window_seconds: 900,
+        min_devices_down: 1,
+        auto_refresh_allowed: false,
+        auto_push_allowed: false,
+        dry_run_only: true,
+      }),
+    });
+    onMessage(enabled ? 'Dry-run мониторинг включён' : 'Мониторинг выключен');
+    reload();
+    return data;
+  }
+
+  async function simulate(scenario) {
+    const data = await api(`/api/channels/${channel.id}/simulate-watchdog`, { method: 'POST', body: JSON.stringify({ scenario }) });
+    onMessage(decisionMessage(data.decision));
     reload();
   }
 
@@ -382,6 +437,24 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         <div><h3>Устройства</h3>{channelRouters.map((router) => <p key={router.id}>{router.name || router.hostname} <Badge tone={statusTone(router.status)}>{router.status}</Badge></p>)}</div>
         <div><h3>Инциденты</h3>{channelIncidents.slice(0, 5).map((incident) => <p key={incident.id}>{incident.title} <Badge tone={statusTone(incident.status)}>{incident.status}</Badge></p>)}{channelIncidents.length === 0 && <p className="muted">Нет инцидентов</p>}</div>
       </div>
+      <section className="automation-card">
+        <div className="detail-header"><div><p className="eyebrow">Автоматизация</p><h3>Dry-run мониторинг</h3></div><Badge tone={policy.enabled ? 'ok' : 'neutral'}>{policy.enabled ? 'dry-run' : 'выключена'}</Badge></div>
+        <div className="detail-grid compact">
+          <div><span>Порог ошибки</span><strong>{policy.fail_threshold_seconds} сек</strong></div>
+          <div><span>Интервал проверки</span><strong>{policy.check_interval_seconds} сек</strong></div>
+          <div><span>Cooldown</span><strong>{policy.cooldown_seconds} сек</strong></div>
+          <div><span>Лимит попыток</span><strong>{policy.max_attempts_per_window} за {Math.round(policy.attempt_window_seconds / 60)} минут</strong></div>
+          <div><span>Минимум устройств с ошибкой</span><strong>{policy.min_devices_down}</strong></div>
+          <div><span>Решение</span><strong>{decisionMessage(lastDecision)}</strong></div>
+        </div>
+        <div className="action-row">
+          <button className="small" disabled={policy.enabled} onClick={() => updateAutomation(true)}>Включить dry-run мониторинг</button>
+          <button className="small secondary" disabled={!policy.enabled} onClick={() => updateAutomation(false)}>Выключить мониторинг</button>
+          <button className="small" disabled title="будет доступно позже">Активная автоматизация позже</button>
+          <button className="small" onClick={() => simulate('simulate_profile_path_failed')}>Симулировать ошибку профиля</button>
+          <button className="small" onClick={() => simulate('simulate_wan_down')}>Симулировать WAN down</button>
+        </div>
+      </section>
     </article>
   );
 }
@@ -447,7 +520,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
           ))}
         </tbody></table>
       </article>
-      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} onRefreshProfile={refreshProfile} />}
+      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} onRefreshProfile={refreshProfile} onMessage={setMessage} />}
       <article className="panel table-panel">
         <h2>Состояние устройств по каналам</h2>
         <table><thead><tr><th>Канал</th><th>Устройство</th><th>Назначенный профиль</th><th>Применённая версия</th><th>Назначенная версия</th><th>Последняя проверка</th><th>Последняя задача</th></tr></thead><tbody>
@@ -507,6 +580,8 @@ function reasonText(reason) {
 function DeviceDetail({ router, tasks, incidents }) {
   const deviceTasks = tasks.filter((task) => task.router_id === router.id);
   const deviceIncidents = incidents.filter((incident) => incident.router_id === router.id);
+  const lastIncident = deviceIncidents[0];
+  const lastDecision = router.watchdog_last_decision && Object.keys(router.watchdog_last_decision).length ? router.watchdog_last_decision : lastIncident?.dry_run_decision;
   return (
     <article className="panel detail-panel">
       <div className="detail-header"><div><p className="eyebrow">Устройство</p><h2>{router.name || router.hostname}</h2></div><Badge tone={statusTone(router.status)}>{router.status}</Badge></div>
@@ -519,6 +594,12 @@ function DeviceDetail({ router, tasks, incidents }) {
         <div><span>Последний backup</span><strong>{router.last_backup_path || 'нет'}</strong></div>
         <div><span>Версия применённого профиля</span><strong>{router.applied_config_version || 'нет'}</strong></div>
         <div><span>Инциденты</span><strong>{deviceIncidents.filter((incident) => incident.status === 'open').length}</strong></div>
+        <div><span>Watchdog status</span><strong>{neutralText(router.watchdog_status || 'disabled')}</strong></div>
+        <div><span>Last watchdog check</span><strong>{router.watchdog_last_check_at || 'нет'}</strong></div>
+        <div><span>Consecutive failures</span><strong>{router.watchdog_consecutive_failures || 0}</strong></div>
+        <div><span>Last health classification</span><strong>{neutralText(router.watchdog_last_health_status || router.last_healthcheck_status || 'нет')}</strong></div>
+        <div><span>Last incident</span><strong>{lastIncident ? `${neutralText(lastIncident.incident_type)} / ${neutralText(lastIncident.status)}` : 'нет'}</strong></div>
+        <div><span>Dry-run decision</span><strong>{decisionMessage(lastDecision)}</strong></div>
       </div>
       <details className="diagnostics"><summary>Диагностика / Расширенно</summary>
         <div className="detail-grid compact">
@@ -772,8 +853,11 @@ function IncidentsPage({ incidents, filter, reload }) {
   return (
     <article className="panel table-panel">
       <h2>Инциденты</h2>
-      <table><thead><tr><th>Тип</th><th>Серьёзность</th><th>Клиент</th><th>Канал</th><th>Устройство</th><th>Статус</th><th>Создано</th><th>Обновлено</th><th>Действия</th></tr></thead><tbody>
-        {visible.map((incident) => <tr key={incident.id}><td>{incident.incident_type || incident.title}</td><td>{incident.severity}</td><td>{incident.client_name || ''}</td><td>{incident.internet_channel_code || ''}</td><td>{incident.router_name || ''}</td><td><Badge tone={statusTone(incident.status)}>{incident.status}</Badge></td><td>{incident.created_at}</td><td>{incident.updated_at || ''}</td><td><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'acknowledge')}>Принять</button><button className="small" disabled={!['open', 'acknowledged'].includes(incident.status)} onClick={() => action(incident.id, 'resolve')}>Закрыть</button><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'ignore')}>Игнорировать</button></td></tr>)}
+      <table><thead><tr><th>Тип</th><th>Статус</th><th>Клиент</th><th>Канал</th><th>Устройство</th><th>Последняя проверка</th><th>Сколько секунд ошибка</th><th>Dry-run decision</th><th>Would refresh</th><th>Reason</th><th>Cooldown state</th><th>Attempts remaining</th><th>Действия</th></tr></thead><tbody>
+        {visible.map((incident) => {
+          const decision = incident.dry_run_decision || {};
+          return <tr key={incident.id}><td>{neutralText(incident.incident_type || incident.title)}</td><td><Badge tone={statusTone(incident.status)}>{incident.status}</Badge></td><td>{incident.client_name || ''}</td><td>{incident.internet_channel_code || ''}</td><td>{incident.router_name || ''}</td><td>{incident.last_seen_at || incident.updated_at || incident.created_at}</td><td>{incident.failed_seconds || 0}</td><td>{decisionMessage(decision)}</td><td>{decision.would_refresh ? 'yes' : 'no'}</td><td>{neutralText(decision.reason || 'нет')}</td><td>{decision.cooldown_active ? 'active' : 'none'}</td><td>{decision.attempts_remaining ?? 'нет'}</td><td><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'acknowledge')}>Принять</button><button className="small" disabled={!['open', 'acknowledged'].includes(incident.status)} onClick={() => action(incident.id, 'resolve')}>Закрыть</button><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'ignore')}>Игнорировать</button></td></tr>;
+        })}
       </tbody></table>
     </article>
   );

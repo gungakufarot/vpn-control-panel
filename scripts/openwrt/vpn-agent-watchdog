@@ -1,0 +1,154 @@
+#!/bin/sh
+set -u
+
+CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
+[ -f "$CONFIG_FILE" ] || exit 0
+. "$CONFIG_FILE"
+
+API_BASE="${API_BASE%/}"
+STATE_FILE="${WATCHDOG_STATE_FILE:-/tmp/vpn-agent-watchdog.state}"
+
+api_get_policy() {
+  out="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 -H "Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/watchdog-policy?router_id=${ROUTER_ID}" > "$out" 2>/dev/null
+    return $?
+  fi
+  wget -qO "$out" -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/watchdog-policy?router_id=${ROUTER_ID}" 2>/dev/null
+}
+
+api_post_incident() {
+  body="$1"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/incidents" >/dev/null 2>&1 || true
+    return
+  fi
+  wget -qO- -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/incidents" >/dev/null 2>&1 || true
+}
+
+parse_value() {
+  key="$1"
+  file="$2"
+  awk -F= -v k="$key" '$1 == k { sub($1 "=", ""); print; exit }' "$file"
+}
+
+value_from_text() {
+  key="$1"
+  text="$2"
+  printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { sub($1 "=", ""); print; exit }'
+}
+
+safe_int() {
+  value="$1"
+  fallback="$2"
+  case "$value" in
+    ''|*[!0-9]*) printf '%s\n' "$fallback" ;;
+    *) printf '%s\n' "$value" ;;
+  esac
+}
+
+load_state() {
+  LAST_STATUS=""
+  CONSECUTIVE_FAILURES=0
+  if [ -f "$STATE_FILE" ]; then
+    . "$STATE_FILE" 2>/dev/null || true
+  fi
+  CONSECUTIVE_FAILURES="$(safe_int "${CONSECUTIVE_FAILURES:-0}" 0)"
+}
+
+save_state() {
+  status_value="$1"
+  failures="$2"
+  umask 077
+  {
+    printf 'LAST_STATUS=%s\n' "$status_value"
+    printf 'CONSECUTIVE_FAILURES=%s\n' "$failures"
+  } > "$STATE_FILE"
+}
+
+run_check() {
+  policy_file="/tmp/vpn-agent-watchdog-policy.$$"
+  rm -f "$policy_file"
+  if ! api_get_policy "$policy_file"; then
+    printf 'watchdog_policy=unreachable\n'
+    rm -f "$policy_file"
+    return 10
+  fi
+
+  enabled="$(parse_value ENABLED "$policy_file")"
+  interval="$(safe_int "$(parse_value CHECK_INTERVAL_SECONDS "$policy_file")" 10)"
+  threshold="$(safe_int "$(parse_value FAIL_THRESHOLD_SECONDS "$policy_file")" 30)"
+  channel_id="$(parse_value INTERNET_CHANNEL_ID "$policy_file")"
+  assigned_version="$(parse_value ASSIGNED_CONFIG_VERSION "$policy_file")"
+  rm -f "$policy_file"
+
+  if [ "$enabled" != "1" ]; then
+    printf 'watchdog_status=disabled\n'
+    return 0
+  fi
+
+  health_out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+  status_value="$(value_from_text STATUS "$health_out")"
+  [ -n "$status_value" ] || status_value="unknown"
+  if [ -n "${WATCHDOG_FORCE_HEALTH_STATUS:-}" ]; then
+    status_value="$WATCHDOG_FORCE_HEALTH_STATUS"
+  fi
+  direct_ip="$(value_from_text DIRECT_IP "$health_out")"
+  proxy_ip="$(value_from_text PROXY_IP "$health_out")"
+  backend_health="$(value_from_text BACKEND_HEALTH "$health_out")"
+  sing_box_status="$(value_from_text SING_BOX_STATUS "$health_out")"
+  listener_2080="$(value_from_text LISTENER_2080 "$health_out")"
+
+  load_state
+  if [ "$status_value" = "success_verified" ]; then
+    consecutive=0
+    failed_seconds=0
+    report_type="health_success"
+  else
+    if [ "${LAST_STATUS:-}" = "$status_value" ]; then
+      consecutive=$((CONSECUTIVE_FAILURES + 1))
+    else
+      consecutive=1
+    fi
+    failed_seconds=$((consecutive * interval))
+    report_type="health_failure"
+    if [ "$failed_seconds" -ge "$threshold" ]; then
+      report_type="incident_candidate"
+    fi
+  fi
+  save_state "$status_value" "$consecutive"
+
+  api_post_incident "router_id=${ROUTER_ID}
+router_token=${ROUTER_TOKEN}
+internet_channel_id=${channel_id}
+report_type=${report_type}
+incident_type=${status_value}
+health_status=${status_value}
+consecutive_failures=${consecutive}
+failed_seconds=${failed_seconds}
+direct_ip=${direct_ip}
+proxy_ip=${proxy_ip}
+backend_health=${backend_health}
+sing_box_status=${sing_box_status}
+listener_2080=${listener_2080}
+applied_config_version=${assigned_version}"
+
+  printf 'watchdog_status=%s\n' "$status_value"
+  printf 'consecutive_failures=%s\n' "$consecutive"
+  printf 'failed_seconds=%s\n' "$failed_seconds"
+  printf 'check_interval_seconds=%s\n' "$interval"
+  return 0
+}
+
+if [ "${1:-}" = "daemon" ]; then
+  while true; do
+    interval="10"
+    out="$(run_check 2>&1 || true)"
+    printf '%s\n' "$out"
+    next_interval="$(printf '%s\n' "$out" | awk -F= '/^check_interval_seconds=/ {print $2; exit}')"
+    interval="$(safe_int "$next_interval" 10)"
+    sleep "$interval"
+  done
+fi
+
+run_check

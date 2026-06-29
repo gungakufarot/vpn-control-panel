@@ -4,3 +4,4 @@ ROUTER_TOKEN=replace-with-router-token
 PODKOP_URL_FIELD=podkop.main.proxy_string
 MIXED_PROXY_PORT=2080
 POLL_INTERVAL=20
+WATCHDOG_STATE_FILE=/tmp/vpn-agent-watchdog.state
