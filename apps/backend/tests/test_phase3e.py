@@ -1,5 +1,6 @@
 import os
 import subprocess
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -57,6 +58,11 @@ def test_cli_reset_parser():
 def test_audit_sanitizer_serializes_datetime():
     value = sanitize_value({"checked_at": datetime(2026, 6, 23, tzinfo=UTC)})
     assert value == {"checked_at": "2026-06-23T00:00:00+00:00"}
+
+
+def test_audit_sanitizer_serializes_uuid():
+    item_id = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    assert sanitize_value({"item_id": item_id}) == {"item_id": str(item_id)}
 
 
 def test_login_with_admin_credentials():
