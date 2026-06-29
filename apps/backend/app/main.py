@@ -708,6 +708,7 @@ VPN_CONFIG_FIELDS = {
     "status",
 }
 ALLOWED_COMMAND_TYPES = {
+    "initial_provision_podkop_profile",
     "apply_connection_url",
     "apply_connection_url_test_force_failure",
     "run_healthcheck",
@@ -1160,7 +1161,9 @@ def router_next_command(request: Request) -> PlainTextResponse:
         lines.append("FORCE_HEALTHCHECK_FAIL=1")
     if payload.get("use_current_url"):
         lines.append("USE_CURRENT_URL=1")
-    if command_type == "apply_connection_url":
+    if payload.get("initial_provision") or command_type == "initial_provision_podkop_profile":
+        lines.append("INITIAL_PROVISION=1")
+    if command_type in {"apply_connection_url", "initial_provision_podkop_profile"}:
         secret_id = payload.get("url_secret_id")
         if not secret_id:
             execute("update commands set status = 'failed', error_message = 'url_secret_missing', updated_at = now() where id = %s", (command["id"],))
@@ -1431,16 +1434,16 @@ async def router_command_result(request: Request) -> dict[str, str]:
     except (TypeError, ValueError):
         config_version_value = None
     result_vpn_config_id = (command.get("payload_json") or {}).get("vpn_config_id")
-    apply_command = command["command_type"] in {"apply_connection_url", "apply_connection_url_test_force_failure"}
+    apply_command = command["command_type"] in {"initial_provision_podkop_profile", "apply_connection_url", "apply_connection_url_test_force_failure"}
     final_command = command_status in {"success", "failed"}
     health_success = status_value in {"success_verified", "service_running_proxy_verified", "healthcheck_success"}
-    real_apply_success = command["command_type"] == "apply_connection_url" and status_value in APPLY_SUCCESS_STATUSES
+    real_apply_success = command["command_type"] in {"initial_provision_podkop_profile", "apply_connection_url"} and status_value in APPLY_SUCCESS_STATUSES
     execute(
         "update commands set status = %s, result_status = %s, result = %s::jsonb, error_message = %s, "
         "backup_path = coalesce(%s, backup_path), finished_at = case when %s in ('success','failed') then now() else finished_at end, updated_at = now() where id = %s",
         (command_status, status_value, json.dumps(sanitized), payload.get("error_message"), backup_path, command_status, command_id),
     )
-    if command["command_type"] in {"run_healthcheck", "apply_connection_url", "apply_connection_url_test_force_failure", "podkop_audit", "restart_podkop"}:
+    if command["command_type"] in {"run_healthcheck", "initial_provision_podkop_profile", "apply_connection_url", "apply_connection_url_test_force_failure", "podkop_audit", "restart_podkop"}:
         execute(
             "update routers set last_seen_at = now(), direct_ip = coalesce(%s::inet, direct_ip), proxy_ip = coalesce(%s::inet, proxy_ip), "
             "sing_box_status = coalesce(%s, sing_box_status), last_healthcheck_status = coalesce(%s, last_healthcheck_status), "
@@ -1472,15 +1475,15 @@ async def router_command_result(request: Request) -> dict[str, str]:
     if not event:
         if command["command_type"] == "run_healthcheck":
             event = "router_healthcheck_success" if status_value in FINAL_SUCCESS_STATUSES else "router_healthcheck_failed"
-        elif command["command_type"] in {"apply_connection_url", "apply_connection_url_test_force_failure"}:
+        elif command["command_type"] in {"initial_provision_podkop_profile", "apply_connection_url", "apply_connection_url_test_force_failure"}:
             if status_value in APPLY_SUCCESS_STATUSES:
-                event = "router_apply_success"
+                event = "router_initial_provision_success" if command["command_type"] == "initial_provision_podkop_profile" else "router_apply_success"
             elif status_value == "failed_rolled_back":
                 event = "router_rollback_success"
             elif status_value == "rollback_failed":
                 event = "router_rollback_failed"
             elif status_value in FINAL_FAILURE_STATUSES:
-                event = "router_apply_failed"
+                event = "router_initial_provision_failed" if command["command_type"] == "initial_provision_podkop_profile" else "router_apply_failed"
             else:
                 event = "router_apply_started"
         elif command["command_type"] == "podkop_audit":

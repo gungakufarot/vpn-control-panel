@@ -86,7 +86,7 @@ run_once() {
       out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
       post_health_result "$command_id" "router_command_result" "$out"
       ;;
-    apply_connection_url|apply_connection_url_test_force_failure)
+    initial_provision_podkop_profile|apply_connection_url|apply_connection_url_test_force_failure)
       /usr/bin/vpn-agent-apply "$tmp"
       ;;
     *)

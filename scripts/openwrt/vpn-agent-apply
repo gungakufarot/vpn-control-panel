@@ -19,6 +19,11 @@ COMMAND_PODKOP_URL_FIELD="${PODKOP_URL_FIELD:-}"
 PODKOP_URL_FIELD="$CONFIG_PODKOP_URL_FIELD"
 MIXED_PROXY_PORT="$CONFIG_MIXED_PROXY_PORT"
 
+if [ "${COMMAND:-}" = "initial_provision_podkop_profile" ]; then
+  INITIAL_PROVISION=1
+  ROLLBACK_ON_FAIL=0
+fi
+
 api_post() {
   body="$1"
   if command -v curl >/dev/null 2>&1; then
@@ -46,6 +51,17 @@ status=${status}
 event=${event}
 config_version=${CONFIG_VERSION:-}
 ${extra}"
+}
+
+ensure_podkop_baseline() {
+  uci -q get podkop.settings >/dev/null 2>&1 || uci set podkop.settings='settings'
+  uci -q get podkop.main >/dev/null 2>&1 || uci set podkop.main='section'
+  uci set podkop.main.connection_type='proxy'
+  uci set podkop.main.proxy_config_type='url'
+  uci set podkop.main.mixed_proxy_enabled='1'
+  uci set podkop.main.mixed_proxy_port="$MIXED_PROXY_PORT"
+  uci set podkop.settings.service_listen_address='127.0.0.1'
+  uci set podkop.settings.cache_path='/tmp/sing-box-cache.db'
 }
 
 allowed_url() {
@@ -81,13 +97,21 @@ if ! allowed_url "$NEW_URL"; then
 fi
 
 STAMP="$(date -u +%Y%m%d-%H%M%S 2>/dev/null || date +%Y%m%d-%H%M%S)"
-BACKUP_DIR="/etc/vpn-agent/backups/apply-${STAMP}"
+if [ "${INITIAL_PROVISION:-0}" = "1" ]; then
+  BACKUP_DIR="/etc/vpn-agent/backups/initial-provision-${STAMP}"
+else
+  BACKUP_DIR="/etc/vpn-agent/backups/apply-${STAMP}"
+fi
 umask 077
 mkdir -p "$BACKUP_DIR"
 if [ ! -f /etc/config/podkop ]; then
-  post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+  if [ "${INITIAL_PROVISION:-0}" = "1" ]; then
+    : > /etc/config/podkop
+  else
+    post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
 error_message=podkop_config_missing"
-  exit 1
+    exit 1
+  fi
 fi
 cp /etc/config/podkop "$BACKUP_DIR/podkop.before" || {
   post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
@@ -99,7 +123,17 @@ uci show podkop 2>/dev/null | mask_urls > "$BACKUP_DIR/uci-podkop.before.masked.
 uci -q get "$PODKOP_URL_FIELD" > "$BACKUP_DIR/old-url.raw" 2>/dev/null || true
 
 post_result "running" "router_podkop_backup_created" "backup_path=${BACKUP_DIR}"
-post_result "running" "router_apply_started" "backup_path=${BACKUP_DIR}"
+if [ "${INITIAL_PROVISION:-0}" = "1" ]; then
+  post_result "running" "router_initial_provision_started" "backup_path=${BACKUP_DIR}"
+else
+  post_result "running" "router_apply_started" "backup_path=${BACKUP_DIR}"
+fi
+
+ensure_podkop_baseline || {
+  post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+error_message=podkop_baseline_failed"
+  exit 1
+}
 
 uci set "${PODKOP_URL_FIELD}=${NEW_URL}" || {
   post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
@@ -127,7 +161,9 @@ fi
 if [ "$HEALTH_STATUS" = "success_verified" ] || [ "$HEALTH_STATUS" = "service_running_proxy_verified" ]; then
   printf '%s\n' "${CONFIG_VERSION:-}" > /etc/vpn-agent/last_good_config_version
   printf '%s\n' "$HEALTH_STATUS" > /etc/vpn-agent/last_apply_status
-  post_result "$HEALTH_STATUS" "router_apply_success" "backup_path=${BACKUP_DIR}
+  SUCCESS_EVENT="router_apply_success"
+  [ "${INITIAL_PROVISION:-0}" = "1" ] && SUCCESS_EVENT="router_initial_provision_success"
+  post_result "$HEALTH_STATUS" "$SUCCESS_EVENT" "backup_path=${BACKUP_DIR}
 health_status=${HEALTH_STATUS}
 direct_ip=${DIRECT_IP}
 proxy_ip=${PROXY_IP}
@@ -136,11 +172,17 @@ sing_box_status=${SING_BOX_STATUS}"
   exit 0
 fi
 
-post_result "failed" "router_apply_failed" "backup_path=${BACKUP_DIR}
+FAIL_EVENT="router_apply_failed"
+[ "${INITIAL_PROVISION:-0}" = "1" ] && FAIL_EVENT="router_initial_provision_failed"
+post_result "failed" "$FAIL_EVENT" "backup_path=${BACKUP_DIR}
 health_status=${HEALTH_STATUS}
 direct_ip=${DIRECT_IP}
 proxy_ip=${PROXY_IP}
 sing_box_status=${SING_BOX_STATUS}"
+if [ "${ROLLBACK_ON_FAIL:-1}" != "1" ]; then
+  printf 'status=failed\nbackup_path=%s\nhealth_status=%s\n' "$BACKUP_DIR" "$HEALTH_STATUS"
+  exit 1
+fi
 post_result "running" "router_rollback_started" "backup_path=${BACKUP_DIR}
 health_status=${HEALTH_STATUS}"
 cp "$BACKUP_DIR/podkop.before" /etc/config/podkop
