@@ -120,6 +120,13 @@ def is_allowed_vpn_url(raw: str) -> bool:
     return any(raw.startswith(f"{scheme}://") for scheme in ("vless", "trojan", "ss", "hysteria2"))
 
 
+def int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value not in {None, ""} else None
+    except (TypeError, ValueError):
+        return None
+
+
 def smtp_configured() -> bool:
     return bool(settings.smtp_enabled and settings.smtp_host and settings.smtp_from)
 
@@ -1491,6 +1498,12 @@ async def router_command_result(request: Request) -> dict[str, str]:
         else:
             event = "router_command_result"
     audit_log(event, "router", str(router_id), {"command_id": str(command_id), "status": status_value, "backup_path": backup_path, "health_status": payload.get("health_status")})
+    manual_refresh_profile_id = (command.get("payload_json") or {}).get("manual_refresh_profile_id")
+    if manual_refresh_profile_id:
+        if status_value in APPLY_SUCCESS_STATUSES:
+            audit_log("manual_profile_refresh_push_success", "router", str(router_id), {"profile_id": manual_refresh_profile_id, "command_id": str(command_id), "config_version": config_version_value, "backup_path": backup_path, "health_status": payload.get("health_status")})
+        elif status_value in {"failed_rolled_back", "rollback_failed"}:
+            audit_log("manual_profile_refresh_push_failed_rollback_done", "router", str(router_id), {"profile_id": manual_refresh_profile_id, "command_id": str(command_id), "config_version": config_version_value, "backup_path": backup_path, "health_status": payload.get("health_status"), "result_status": status_value})
     return {"status": "ok"}
 
 
@@ -1669,6 +1682,203 @@ def sync_stealthsurf_account(request: Request, account_id: str, user: dict[str, 
         conn.commit()
     audit_log("stealthsurf_safe_sync_before_apply", "stealthsurf_account", account_id, {"locations_count": len(locations), "configs_count": len(configs), "changed_configs": changed_configs}, str(user["id"]), request.client.host if request.client else None)
     return {"status": "ok", "locations_count": len(locations), "configs_count": len(configs), "changed_configs": changed_configs, "mode": "safe_get_only"}
+
+
+def extract_provider_config(data: Any, provider_config_id: str) -> dict[str, Any] | None:
+    if isinstance(data, dict):
+        if str(data.get("id") or data.get("config_id") or "") == provider_config_id or data.get("connection_url"):
+            return data
+        for key in ("data", "config", "profile", "result"):
+            nested = extract_provider_config(data.get(key), provider_config_id)
+            if nested:
+                return nested
+        for key in ("items", "configs", "profiles"):
+            nested = extract_provider_config(data.get(key), provider_config_id)
+            if nested:
+                return nested
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict) and str(item.get("id") or item.get("config_id") or "") == provider_config_id:
+                return item
+    return None
+
+
+def safe_provider_metadata(config: dict[str, Any], status_code: int) -> dict[str, Any]:
+    return sanitize_value(
+        {
+            "provider_status_code": status_code,
+            "provider_config_id": str(config.get("id") or config.get("config_id") or ""),
+            "location_id": config.get("location_id"),
+            "server_id": config.get("server_id"),
+            "protocol": config.get("protocol"),
+            "expires_at": config.get("expires_at"),
+            "is_online": config.get("is_online"),
+        }
+    )
+
+
+def provider_refresh_profile(profile: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    provider_config_id = str(profile.get("stealthsurf_config_id") or profile.get("external_config_id") or "")
+    if not provider_config_id:
+        raise HTTPException(status_code=400, detail="provider_profile_id_missing")
+    account = get_stealthsurf_account_raw(str(profile["stealthsurf_account_id"]))
+    base = account["api_base_url"].rstrip("/")
+    payload: dict[str, Any] = {}
+    location_id = int_or_none(profile.get("location_id"))
+    server_id = int_or_none(profile.get("server_id"))
+    if location_id is not None:
+        payload["location_id"] = location_id
+    if server_id is not None:
+        payload["server_id"] = server_id
+    if profile.get("protocol"):
+        payload["protocol"] = profile.get("protocol")
+    if not payload:
+        raise HTTPException(status_code=400, detail="provider_refresh_payload_empty")
+    with httpx.Client(timeout=30) as client:
+        response = client.patch(f"{base}/configs/{provider_config_id}/settings", headers=stealthsurf_headers(account), json=payload)
+        if response.status_code == 429:
+            raise HTTPException(status_code=429, detail="provider_rate_limited")
+        if response.status_code < 200 or response.status_code >= 300:
+            raise HTTPException(status_code=502, detail="provider_refresh_failed")
+        try:
+            data = response.json()
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=502, detail="provider_refresh_invalid_json") from exc
+        refreshed = extract_provider_config(data, provider_config_id)
+        if not refreshed or not refreshed.get("connection_url"):
+            configs_response = client.get(f"{base}/configs", headers=stealthsurf_headers(account))
+            if configs_response.status_code == 429:
+                raise HTTPException(status_code=429, detail="provider_rate_limited")
+            if configs_response.status_code != 200:
+                raise HTTPException(status_code=502, detail="provider_refresh_followup_failed")
+            refreshed = extract_provider_config(configs_response.json().get("data", configs_response.json()), provider_config_id)
+        if not refreshed or not refreshed.get("connection_url"):
+            raise HTTPException(status_code=502, detail="provider_refresh_missing_connection_url")
+        return refreshed, response.status_code
+
+
+def get_access_profile_refresh_context(profile_id: str) -> dict[str, Any]:
+    row = query_one(
+        "select vc.*, ssa.label provider_label, ssa.api_base_url, (ssa.api_key_secret_id is not null) provider_key_present "
+        "from vpn_configs vc left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id where vc.id = %s",
+        (profile_id,),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="access_profile_not_found")
+    return row
+
+
+def assigned_channels_for_profile(profile_id: str) -> list[dict[str, Any]]:
+    return query_all(
+        "select ic.*, c.name client_name, s.name site_name, "
+        "(select count(*) from router_channel_bindings rcb where rcb.internet_channel_id = ic.id and rcb.status = 'active') routers_count "
+        "from internet_channels ic "
+        "left join clients c on c.id = ic.client_id "
+        "left join sites s on s.id = ic.site_id "
+        "where ic.assigned_vpn_config_id = %s or ic.id = (select assigned_internet_channel_id from vpn_configs where id = %s) "
+        "order by ic.created_at desc",
+        (profile_id, profile_id),
+    )
+
+
+def router_bound_to_profile(router_id: str, profile_id: str) -> bool:
+    row = query_one(
+        "select 1 from routers r "
+        "join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
+        "join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "where r.id = %s and ic.assigned_vpn_config_id = %s",
+        (router_id, profile_id),
+    )
+    return bool(row)
+
+
+@app.post("/api/access-profiles/{profile_id}/manual-refresh")
+def manual_refresh_access_profile(request: Request, profile_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    if not payload.get("confirm"):
+        raise HTTPException(status_code=400, detail="confirmation_required")
+    mode = payload.get("mode") or "refresh_only"
+    if mode not in {"refresh_only", "refresh_and_push"}:
+        raise HTTPException(status_code=400, detail="mode_not_allowed")
+    profile = get_access_profile_refresh_context(profile_id)
+    if not profile.get("stealthsurf_account_id"):
+        raise HTTPException(status_code=400, detail="provider_account_missing")
+    if not profile.get("provider_key_present"):
+        raise HTTPException(status_code=400, detail="provider_api_key_missing")
+    channels = assigned_channels_for_profile(profile_id)
+    if not channels:
+        raise HTTPException(status_code=400, detail="access_profile_not_assigned")
+    push_to_device_id = payload.get("push_to_device_id") or None
+    if mode == "refresh_and_push":
+        if not push_to_device_id:
+            raise HTTPException(status_code=400, detail="push_to_device_required")
+        if not router_bound_to_profile(str(push_to_device_id), profile_id):
+            raise HTTPException(status_code=400, detail="device_not_bound_to_profile_channel")
+        readiness = router_apply_readiness(str(push_to_device_id))
+        if not readiness["enabled"]:
+            raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"]})
+        audit_log("manual_profile_refresh_and_push_requested", "vpn_config", profile_id, {"mode": mode, "router_id": str(push_to_device_id), "old_config_version": profile.get("config_version"), "masked_url": profile.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
+    else:
+        audit_log("manual_profile_refresh_requested", "vpn_config", profile_id, {"mode": mode, "old_config_version": profile.get("config_version"), "masked_url": profile.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
+    audit_log("manual_profile_refresh_provider_call_started", "vpn_config", profile_id, {"provider_config_id": profile.get("stealthsurf_config_id") or profile.get("external_config_id")}, str(user["id"]), request.client.host if request.client else None)
+    try:
+        refreshed, provider_status_code = provider_refresh_profile(profile)
+        new_url = refreshed.get("connection_url") or ""
+        if not is_allowed_vpn_url(new_url):
+            raise HTTPException(status_code=502, detail="provider_refresh_url_scheme_not_allowed")
+        secret_row = update_secret(str(profile["connection_url_secret_id"]), new_url) if profile.get("connection_url_secret_id") else create_secret("vpn_connection_url", new_url)
+        old_version = int(profile.get("config_version") or 1)
+        new_version = old_version + 1
+        expires_at = datetime.fromtimestamp(refreshed["expires_at"], UTC) if refreshed.get("expires_at") else profile.get("expires_at")
+        metadata = safe_provider_metadata(refreshed, provider_status_code)
+        updated = execute_one(
+            "update vpn_configs set connection_url_secret_id = %s, connection_url_masked = %s, "
+            "protocol = coalesce(%s, protocol), location_id = coalesce(%s, location_id), server_id = coalesce(%s, server_id), "
+            "expires_at = %s, is_online = coalesce(%s, is_online), config_version = %s, synced_external_change = false, "
+            "last_external_change_at = now(), last_refreshed_at = now(), provider_refresh_status = 'success', "
+            "provider_refresh_metadata = %s::jsonb, last_synced_at = now(), updated_at = now() where id = %s returning *",
+            (
+                secret_row["id"],
+                secret_row["masked_value"],
+                refreshed.get("protocol"),
+                str(refreshed.get("location_id")) if refreshed.get("location_id") is not None else None,
+                str(refreshed.get("server_id")) if refreshed.get("server_id") is not None else None,
+                expires_at,
+                refreshed.get("is_online"),
+                new_version,
+                json.dumps(metadata),
+                profile_id,
+            ),
+        )
+        audit_log("manual_profile_refresh_success", "vpn_config", profile_id, {"old_config_version": old_version, "new_config_version": new_version, "masked_url": secret_row["masked_value"], "provider_status_code": provider_status_code}, str(user["id"]), request.client.host if request.client else None)
+    except HTTPException as exc:
+        execute("update vpn_configs set provider_refresh_status = %s, provider_refresh_metadata = %s::jsonb, updated_at = now() where id = %s", (str(exc.detail), json.dumps({"error": str(exc.detail)}), profile_id))
+        audit_log("manual_profile_refresh_failed", "vpn_config", profile_id, {"reason": str(exc.detail), "old_config_version": profile.get("config_version"), "masked_url": profile.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
+        raise
+    command = None
+    if mode == "refresh_and_push" and push_to_device_id:
+        context = get_router_apply_context(str(push_to_device_id))
+        command_payload = {
+            "podkop_url_field": context.get("podkop_url_field"),
+            "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+            "url_secret_id": str(updated.get("connection_url_secret_id")),
+            "rollback_on_fail": True,
+            "vpn_config_id": str(profile_id),
+            "manual_refresh_profile_id": str(profile_id),
+            "masked_vpn_url": updated.get("connection_url_masked"),
+            "config_version": updated.get("config_version"),
+        }
+        audit_log("manual_profile_refresh_push_started", "router", str(push_to_device_id), {"profile_id": profile_id, "config_version": updated.get("config_version"), "masked_url": updated.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
+        command = create_router_command(str(push_to_device_id), "apply_connection_url", command_payload, context.get("internet_channel_id"), updated.get("config_version"))
+    return {
+        "status": "ok",
+        "mode": mode,
+        "profile_id": profile_id,
+        "old_config_version": int(profile.get("config_version") or 1),
+        "new_config_version": updated.get("config_version"),
+        "connection_url_masked": updated.get("connection_url_masked"),
+        "assigned_channels_count": len(channels),
+        "push_command": sanitize_value(command) if command else None,
+    }
 
 
 @app.get("/api/stealthsurf/accounts/{account_id}/configs")

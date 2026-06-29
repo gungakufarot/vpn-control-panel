@@ -87,6 +87,10 @@ function neutralText(value) {
   if (typeof value !== 'string') return value;
   return value
     .replace(/[a-z0-9+.-]+:\/\/\*\*\* len=(\d+)/gi, 'скрыто len=$1')
+    .replaceAll('failed_rolled_back', 'Rollback успешен')
+    .replaceAll('rollback_failed', 'Rollback неуспешен')
+    .replaceAll('success_verified', 'успешно проверено')
+    .replaceAll('healthcheck_success', 'проверка успешна')
     .replaceAll(deviceReadyState, 'готово')
     .replaceAll(legacyText(legacy.deviceService, '_missing'), 'служба не установлена')
     .replaceAll(legacyText(legacy.deviceService, '_stopped'), 'служба остановлена')
@@ -107,8 +111,8 @@ function Badge({ children, tone = 'neutral' }) {
 }
 
 function statusTone(status) {
-  if (['ok', 'ready', 'active', 'success', 'success_verified', 'completed', 'resolved'].includes(status)) return 'ok';
-  if (['error', 'failed', 'offline', 'open'].includes(status)) return 'danger';
+  if (['ok', 'ready', 'active', 'success', 'success_verified', 'healthcheck_success', 'failed_rolled_back', 'completed', 'resolved'].includes(status)) return 'ok';
+  if (['error', 'failed', 'rollback_failed', profileFailedState, 'offline', 'open'].includes(status)) return 'danger';
   if (['warning', 'acknowledged', 'ignored', 'queued', 'running'].includes(status)) return 'warn';
   return 'neutral';
 }
@@ -335,7 +339,7 @@ function SitesPage({ clients, sites, reload }) {
   );
 }
 
-function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload }) {
+function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile }) {
   const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
   const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
   const channelTasks = tasks.filter((task) => task.internet_channel_id === channel.id);
@@ -369,6 +373,7 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
       <div className="action-row">
         <button className="small" disabled={!primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('health/success')}>Проверить</button>
         <button className="small" disabled={!primaryDevice?.is_mock || readiness.length > 0} title={disabledReason || ''} onClick={() => runMock('apply/success')}>Отправить профиль</button>
+        <button className="small" disabled={!profile || !primaryDevice || readiness.length > 0} title={disabledReason || ''} onClick={() => onRefreshProfile(profile, 'refresh_and_push', primaryDevice)}>Обновить профиль и отправить</button>
         <button className="small" disabled={!primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('apply/success')}>Создать задачу</button>
         <button className="small" disabled title="политика автоматизации пока не включена">Пауза автоматизации</button>
         {readiness.length > 0 && <small className="muted">Недоступно: {disabledReason}</small>}
@@ -384,6 +389,7 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
 function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, incidents, backupStatus, filter, reload }) {
   const [form, setForm] = useState({ client_id: '', site_id: '', code: '', label: '', provider_name: '', wan_label: '', status: 'active' });
   const [selectedChannelId, setSelectedChannelId] = useState('');
+  const [message, setMessage] = useState('');
 
   const visibleChannels = channels.filter((channel) => {
     if (filter?.status === 'ok') return ['active', 'ok'].includes(channel.status);
@@ -404,8 +410,22 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
     reload();
   }
 
+  async function refreshProfile(profile, mode, device) {
+    const channel = channels.find((item) => item.id === profile.assigned_internet_channel_id || item[fields.channelProfileId] === profile.id) || selectedChannel;
+    const devices = routers.filter((router) => router.internet_channel_id === channel?.id);
+    const selectedDevice = device || devices[0];
+    const text = `Это действие обновит выбранный профиль у поставщика через API.\nПосле успешного обновления новая ссылка будет сохранена зашифрованно.\nЗатем профиль можно отправить на устройство через безопасный apply/rollback.\n\nПродолжить?\n\nКлиент: ${channel?.client_name || 'не указан'}\nОбъект: ${channel?.site_name || 'не указан'}\nКанал: ${channel?.code || 'не назначен'}\nПоставщик: ${profile[legacyField(legacy.providerBrand, '_account_label')] || 'не указан'}\nПрофиль: ${profile.title}\nТекущая версия: ${profile.config_version}\nУстройства на канале: ${devices.length}\nПоследняя проверка устройства: ${neutralText(selectedDevice?.last_healthcheck_status || 'нет')}`;
+    if (!window.confirm(text)) return;
+    const body = { confirm: true, mode };
+    if (mode === 'refresh_and_push' && selectedDevice?.id) body.push_to_device_id = selectedDevice.id;
+    const data = await api(`/api/access-profiles/${profile.id}/manual-refresh`, { method: 'POST', body: JSON.stringify(body) });
+    setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана` : `Профиль обновлён до версии ${data.new_config_version}`);
+    reload();
+  }
+
   return (
     <section className="stack">
+      {message && <article className="panel"><strong>{message}</strong></article>}
       <form className="panel form horizontal" onSubmit={create}>
         <h2>Новый канал</h2>
         <SelectField label="Клиент" value={form.client_id} onChange={(client_id) => setForm({ ...form, client_id })} options={clients} />
@@ -427,7 +447,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
           ))}
         </tbody></table>
       </article>
-      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} />}
+      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} onRefreshProfile={refreshProfile} />}
       <article className="panel table-panel">
         <h2>Состояние устройств по каналам</h2>
         <table><thead><tr><th>Канал</th><th>Устройство</th><th>Назначенный профиль</th><th>Применённая версия</th><th>Назначенная версия</th><th>Последняя проверка</th><th>Последняя задача</th></tr></thead><tbody>
@@ -637,8 +657,9 @@ function ProvidersPage({ clients, accounts, reload }) {
   );
 }
 
-function AccessProfilesPage({ profiles, channels, filter, reload }) {
+function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
   const [manual, setManual] = useState({ title: '', protocol: 'profile', connection_url: '' });
+  const [message, setMessage] = useState('');
   const visibleProfiles = profiles.filter((profile) => {
     if (filter?.status === 'attention') return profile.synced_external_change || ['expired', 'error'].includes(profile.status);
     return true;
@@ -649,8 +670,25 @@ function AccessProfilesPage({ profiles, channels, filter, reload }) {
     setManual({ title: '', protocol: 'profile', connection_url: '' });
     reload();
   }
+  async function refreshProfile(profile, mode) {
+    const channel = channels.find((item) => item.id === profile.assigned_internet_channel_id || item[fields.channelProfileId] === profile.id);
+    const devices = routers.filter((router) => router.internet_channel_id === channel?.id);
+    const selectedDevice = devices[0];
+    if (mode === 'refresh_and_push' && !selectedDevice) {
+      setMessage('Нет выбранного тестового устройства для отправки');
+      return;
+    }
+    const text = `Это действие обновит выбранный профиль у поставщика через API.\nПосле успешного обновления новая ссылка будет сохранена зашифрованно.\nЗатем профиль можно отправить на устройство через безопасный apply/rollback.\n\nПродолжить?\n\nКлиент: ${channel?.client_name || 'не указан'}\nОбъект: ${channel?.site_name || 'не указан'}\nКанал: ${channel?.code || 'не назначен'}\nПоставщик: ${profile[legacyField(legacy.providerBrand, '_account_label')] || 'не указан'}\nПрофиль: ${profile.title}\nТекущая версия: ${profile.config_version}\nУстройства на канале: ${devices.length}\nПоследняя проверка устройства: ${neutralText(selectedDevice?.last_healthcheck_status || 'нет')}`;
+    if (!window.confirm(text)) return;
+    const body = { confirm: true, mode };
+    if (mode === 'refresh_and_push') body.push_to_device_id = selectedDevice.id;
+    const data = await api(`/api/access-profiles/${profile.id}/manual-refresh`, { method: 'POST', body: JSON.stringify(body) });
+    setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана` : `Профиль обновлён до версии ${data.new_config_version}`);
+    reload();
+  }
   return (
     <section className="stack">
+      {message && <article className="panel"><strong>{message}</strong></article>}
       <form className="panel form horizontal" onSubmit={createManual}>
         <h2>Ручной профиль доступа</h2>
         <Field label="Название" value={manual.title} onChange={(title) => setManual({ ...manual, title })} />
@@ -660,8 +698,12 @@ function AccessProfilesPage({ profiles, channels, filter, reload }) {
       </form>
       <article className="panel table-panel">
         <h2>Профили доступа</h2>
-        <table><thead><tr><th>Название</th><th>Источник</th><th>ID</th><th>Версия</th><th>Тип</th><th>Локация</th><th>Сервер</th><th>Срок</th><th>Канал</th><th>Статус</th><th>Ссылка</th><th>Внешнее изменение</th><th>Действия</th></tr></thead><tbody>
-          {visibleProfiles.map((config) => <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config[fields.providerProfileId]}</td><td>{config.config_version}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.assigned_channel_code}</td><td><Badge tone={statusTone(config.status)}>{config.status}</Badge></td><td>{config.connection_url_masked}</td><td>{config.synced_external_change ? <Badge tone="warn">обновлён после отключения старой автоматизации</Badge> : <Badge>нет</Badge>}</td><td><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.code}</option>)}</select></td></tr>)}
+        <table><thead><tr><th>Название</th><th>Источник</th><th>ID</th><th>Версия</th><th>Тип</th><th>Локация</th><th>Сервер</th><th>Срок</th><th>Последнее обновление</th><th>Канал</th><th>Статус</th><th>Ссылка</th><th>Внешнее изменение</th><th>Действия</th></tr></thead><tbody>
+          {visibleProfiles.map((config) => {
+            const channel = channels.find((item) => item.id === config.assigned_internet_channel_id || item[fields.channelProfileId] === config.id);
+            const devices = routers.filter((router) => router.internet_channel_id === channel?.id);
+            return <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config[fields.providerProfileId]}</td><td>{config.config_version}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.last_refreshed_at || config.last_synced_at || 'нет'}</td><td>{config.assigned_channel_code}</td><td><Badge tone={statusTone(config.status)}>{config.status}</Badge></td><td>{neutralText(config.connection_url_masked)}</td><td>{config.synced_external_change ? <Badge tone="warn">обновлён после отключения старой автоматизации</Badge> : <Badge>нет</Badge>}</td><td><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => refreshProfile(config, 'refresh_only')}>Обновить профиль</button><button className="small" disabled={!devices[0]} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button><button className="small" disabled title="будет доступно позже">Отправить всем</button></td></tr>;
+          })}
         </tbody></table>
       </article>
     </section>
@@ -878,7 +920,7 @@ function App() {
         {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={loadAll} />}
         {page === 'routers' && <RoutersPage routers={data.routers} channels={data.channels} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={loadAll} />}
         {page === 'providers' && <ProvidersPage clients={data.clients} accounts={data.accounts} reload={loadAll} />}
-        {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} filter={pageFilter} reload={loadAll} />}
+        {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} routers={data.routers} filter={pageFilter} reload={loadAll} />}
         {page === 'tasks' && <TasksPage tasks={data.tasks} />}
         {page === 'incidents' && <IncidentsPage incidents={data.incidents} filter={pageFilter} reload={loadAll} />}
         {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} reload={loadAll} />}
