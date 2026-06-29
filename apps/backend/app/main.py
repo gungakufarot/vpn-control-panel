@@ -166,6 +166,17 @@ def read_backup_timer_status() -> dict[str, Any]:
     return sanitize_value(data)
 
 
+def read_restore_test_status() -> dict[str, Any]:
+    path = Path("/app/runtime/backup-restore-test-status.json")
+    if not path.exists():
+        return {"status": "not_run"}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"status": "unreadable"}
+    return sanitize_value(data)
+
+
 def ensure_master_key() -> tuple[Fernet, str]:
     key_path = Path(settings.app_master_key_path)
     key_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1802,6 +1813,7 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
             restic_error = "restic snapshots json parse failed"
     last_backup = query_one("select * from backups order by created_at desc limit 1")
     timer_status = read_backup_timer_status()
+    restore_test = read_restore_test_status()
     prerequisites_ready = rclone_installed and restic_installed and gdrive_configured and bool(settings.restic_password)
     if not prerequisites_ready:
         status_value = "backup_destination_not_configured"
@@ -1831,6 +1843,9 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
         "last_snapshot_time": last_snapshot.get("time") if last_snapshot else None,
         "last_backup": last_backup,
         "timer": timer_status,
+        "restore_test": restore_test,
+        "restore_test_status": restore_test.get("status"),
+        "restore_test_checked_at": restore_test.get("checked_at"),
         "daily_timer_enabled": timer_status.get("enabled"),
         "daily_timer_next_run": timer_status.get("next_run"),
         "daily_timer_last_run": timer_status.get("last_run"),
@@ -1846,7 +1861,7 @@ def backup_run(_: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
 
 @app.post("/api/backups/test-restore")
 def backup_test_restore(_: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
-    return {"status": "not_started", "reason": "restore_test_not_enabled_in_phase2"}
+    return {"status": "manual_host_script_required", "script": "scripts/backup-restore-test.sh"}
 
 
 @app.get("/api/audit-logs")
@@ -1952,29 +1967,73 @@ def create_setup_link(request: Request, payload: dict[str, Any] = Body(...), use
 
 @app.get("/api/tasks")
 def list_tasks(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
-    return query_all("select * from commands order by created_at desc limit 200")
+    return query_all(
+        "select cmd.*, r.name router_name, ic.code internet_channel_code, c.name client_name "
+        "from commands cmd "
+        "left join routers r on r.id = cmd.router_id "
+        "left join internet_channels ic on ic.id = cmd.internet_channel_id "
+        "left join clients c on c.id = ic.client_id "
+        "order by cmd.created_at desc limit 200"
+    )
 
 
 @app.get("/api/incidents")
 def list_incidents(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all(
-        "select i.*, r.name router_name, ic.code internet_channel_code from incidents i "
-        "left join routers r on r.id = i.router_id left join internet_channels ic on ic.id = i.internet_channel_id "
+        "select i.*, r.name router_name, ic.code internet_channel_code, c.name client_name from incidents i "
+        "left join routers r on r.id = i.router_id "
+        "left join internet_channels ic on ic.id = coalesce(i.internet_channel_id, (select rcb.internet_channel_id from router_channel_bindings rcb where rcb.router_id = i.router_id and rcb.is_primary = true limit 1)) "
+        "left join clients c on c.id = ic.client_id "
         "order by i.created_at desc limit 200"
     )
+
+
+@app.post("/api/incidents/{incident_id}/acknowledge")
+def acknowledge_incident(request: Request, incident_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = execute_one("update incidents set status = 'acknowledged', acknowledged_at = now(), updated_at = now() where id = %s returning *", (incident_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="incident_not_found")
+    audit_log("incident_acknowledged", "incident", incident_id, {}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.post("/api/incidents/{incident_id}/resolve")
+def resolve_incident(request: Request, incident_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = execute_one("update incidents set status = 'resolved', resolved_at = now(), updated_at = now() where id = %s returning *", (incident_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="incident_not_found")
+    audit_log("incident_resolved", "incident", incident_id, {}, str(user["id"]), request.client.host if request.client else None)
+    return row
+
+
+@app.post("/api/incidents/{incident_id}/ignore")
+def ignore_incident(request: Request, incident_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    row = execute_one("update incidents set status = 'ignored', ignored_at = now(), updated_at = now() where id = %s returning *", (incident_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="incident_not_found")
+    audit_log("incident_ignored", "incident", incident_id, {}, str(user["id"]), request.client.host if request.client else None)
+    return row
 
 
 @app.post("/api/mock/devices")
 def create_mock_device(request: Request, payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     name = payload.get("name") or f"Тестовое устройство {py_secrets.token_hex(3)}"
+    channel_id = payload.get("internet_channel_id")
+    channel = query_one("select id, client_id, site_id from internet_channels where id = %s", (channel_id,)) if channel_id else None
     row = execute_one(
-        "insert into routers(name, model, board, architecture, agent_version, status, podkop_status, is_mock, mock_state, "
+        "insert into routers(name, client_id, site_id, model, board, architecture, agent_version, status, podkop_status, is_mock, mock_state, "
         "podkop_url_field, mixed_proxy_port, last_seen_at, notes) "
-        "values (%s, 'Mock Device', 'mock', 'mock', 'mock-0.1', 'podkop_running', 'podkop_running', true, 'normal', "
+        "values (%s, %s, %s, 'Mock Device', 'mock', 'mock', 'mock-0.1', 'podkop_running', 'podkop_running', true, 'normal', "
         "'podkop.main.proxy_string', 2080, now(), 'Mock device for UI/backend development') returning *",
-        (name,),
+        (name, channel.get("client_id") if channel else None, channel.get("site_id") if channel else None),
     )
-    audit_log("mock_device_created", "router", str(row["id"]), {"name": name}, str(user["id"]), request.client.host if request.client else None)
+    if channel:
+        execute(
+            "insert into router_channel_bindings(router_id, internet_channel_id, is_primary, priority, status) "
+            "values (%s, %s, true, 10, 'active') on conflict (router_id, internet_channel_id) do update set is_primary = true, status = 'active', updated_at = now()",
+            (row["id"], channel["id"]),
+        )
+    audit_log("mock_device_created", "router", str(row["id"]), {"name": name, "internet_channel_id": str(channel["id"]) if channel else None}, str(user["id"]), request.client.host if request.client else None)
     return row
 
 
@@ -1989,6 +2048,22 @@ def update_mock_device(router_id: str, state: str, fields: dict[str, Any], audit
     return updated
 
 
+def mock_channel_id(router_id: str) -> str | None:
+    row = query_one("select internet_channel_id from router_channel_bindings where router_id = %s and is_primary = true order by priority asc limit 1", (router_id,))
+    return row["internet_channel_id"] if row else None
+
+
+def create_mock_task(router_id: str, internet_channel_id: str | None, command_type: str, result_status: str, payload: dict[str, Any]) -> dict[str, Any]:
+    row = execute_one(
+        "insert into commands(router_id, internet_channel_id, command_type, payload_json, status, result_status, started_at, completed_at, updated_at) "
+        "values (%s, %s, %s, %s::jsonb, 'completed', %s, now(), now(), now()) returning *",
+        (router_id, internet_channel_id, command_type, json.dumps(sanitize_value(payload)), result_status),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="mock_task_create_failed")
+    return row
+
+
 @app.post("/api/mock/devices/{router_id}/health/success")
 def mock_health_success(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     return update_mock_device(router_id, "normal", {"status": "podkop_running", "podkop_status": "podkop_running", "last_healthcheck_status": "success_verified", "sing_box_status": "running", "direct_ip": "203.0.113.10", "proxy_ip": "198.51.100.20", "last_healthcheck_at": now_utc()}, "mock_device_health_success", user, request)
@@ -2001,20 +2076,44 @@ def mock_health_fail(request: Request, router_id: str, user: dict[str, Any] = De
 
 @app.post("/api/mock/devices/{router_id}/apply/success")
 def mock_apply_success(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-    return update_mock_device(router_id, "applied", {"last_apply_status": "success_verified", "last_apply_at": now_utc(), "applied_config_version": 1, "last_backup_path": "/mock/backups/apply-success"}, "mock_device_apply_success", user, request)
+    context = get_router_apply_context(router_id)
+    channel_id = context.get("internet_channel_id") or mock_channel_id(router_id)
+    task = create_mock_task(router_id, channel_id, "mock_apply_profile", "success_verified", {"mode": "mock"})
+    updated = update_mock_device(
+        router_id,
+        "applied",
+        {
+            "last_apply_status": "success_verified",
+            "last_apply_at": now_utc(),
+            "last_healthcheck_status": "success_verified",
+            "last_healthcheck_at": now_utc(),
+            "applied_config_version": context.get("config_version") or 1,
+            "applied_vpn_config_id": context.get("vpn_config_id"),
+            "last_backup_path": "/mock/backups/apply-success",
+        },
+        "mock_device_apply_success",
+        user,
+        request,
+    )
+    return {"device": updated, "task": task}
 
 
 @app.post("/api/mock/devices/{router_id}/rollback/success")
 def mock_rollback_success(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
-    return update_mock_device(router_id, "rolled_back", {"last_apply_status": "failed_rolled_back", "last_apply_at": now_utc(), "last_backup_path": "/mock/backups/rollback-success"}, "mock_device_rollback_success", user, request)
+    channel_id = mock_channel_id(router_id)
+    task = create_mock_task(router_id, channel_id, "mock_rollback", "failed_rolled_back", {"mode": "mock"})
+    updated = update_mock_device(router_id, "rolled_back", {"last_apply_status": "failed_rolled_back", "last_apply_at": now_utc(), "last_backup_path": "/mock/backups/rollback-success"}, "mock_device_rollback_success", user, request)
+    return {"device": updated, "task": task}
 
 
 @app.post("/api/mock/devices/{router_id}/incident/link-down")
 def mock_incident_link_down(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     update_mock_device(router_id, "incident_link_down", {"status": "offline", "last_healthcheck_status": "link_down", "last_healthcheck_at": now_utc()}, "mock_device_incident_link_down", user, request)
+    channel_id = mock_channel_id(router_id)
     incident = execute_one(
-        "insert into incidents(router_id, severity, status, title, details) values (%s, 'warning', 'open', 'Связь с устройством потеряна', %s::jsonb) returning *",
-        (router_id, json.dumps({"source": "mock"})),
+        "insert into incidents(router_id, internet_channel_id, incident_type, severity, status, title, details, updated_at) "
+        "values (%s, %s, 'link_health', 'warning', 'open', 'Связь с устройством потеряна', %s::jsonb, now()) returning *",
+        (router_id, channel_id, json.dumps({"source": "mock"})),
     )
     audit_log("mock_device_incident_created", "incident", str(incident["id"]), {"router_id": router_id}, str(user["id"]), request.client.host if request.client else None)
     return incident

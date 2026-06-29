@@ -1,19 +1,19 @@
 # Architecture
 
-## Phase 1 Components
+## Components
 
 - Caddy terminates HTTPS for service domains and routes traffic to containers.
-- FastAPI backend exposes health, version, system status, installer placeholder, and router audit mock endpoints.
+- FastAPI backend exposes health, version, authenticated system status, setup-link, and mock-device endpoints.
 - PostgreSQL stores relational control-plane data.
 - Redis is reserved for command queues, locks, and future worker coordination.
-- Static frontend provides a non-production dashboard skeleton.
+- Static frontend provides the EdgeLink Manager interface.
 
 ## Domain Routing
 
 - `health.ulukman.top/health` -> backend `/health`
 - `api.ulukman.top/*` -> backend
-- `install.ulukman.top/*` -> backend `/install`
-- `update.ulukman.top/*` -> backend placeholder routing
+- `install.ulukman.top/*` -> backend setup-link routing
+- `update.ulukman.top/*` -> backend update routing
 - `panel.ulukman.top/*` -> frontend
 - `auto.ulukman.top` -> simple Caddy response
 
@@ -24,10 +24,10 @@ Initial schema tables:
 - `clients`
 - `sites`
 - `internet_channels`
-- `routers`
+- `devices`
 - `router_channel_bindings`
-- `stealthsurf_accounts`
-- `vpn_configs`
+- `provider_accounts`
+- `access_profiles`
 - `commands`
 - `rotation_jobs`
 - `audit_logs`
@@ -35,10 +35,10 @@ Initial schema tables:
 
 Secrets are referenced by secret-ref fields and must not be stored directly in git.
 
-## Phase 2 Direction
+## Current Direction
 
 - Add authentication and authorization.
-- Add router enrollment token issuance.
-- Replace mock router audit with persistent audit storage.
-- Add read-only StealthSurf sync.
-- Add manual Podkop config apply with rollback only after explicit approval.
+- Add setup-link issuance.
+- Keep mock-device flows useful while real device access is unavailable.
+- Keep provider and device internals behind adapter boundaries.
+- Keep public health minimal and detailed status authenticated.

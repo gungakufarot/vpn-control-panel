@@ -5,29 +5,35 @@
 
 health.ulukman.top {
     encode zstd gzip
+    header -Server
     reverse_proxy backend:8000
 }
 
 api.ulukman.top {
     encode zstd gzip
+    header -Server
     reverse_proxy backend:8000
 }
 
 install.ulukman.top {
     encode zstd gzip
+    header -Server
     reverse_proxy backend:8000
 }
 
 update.ulukman.top {
     encode zstd gzip
+    header -Server
     reverse_proxy backend:8000
 }
 
 panel.ulukman.top {
     encode zstd gzip
+    header -Server
     reverse_proxy frontend:80
 }
 
 auto.ulukman.top {
-    respond "vpn-control-panel phase 1\n" 200
+    header -Server
+    respond "edgelink-manager\n" 200
 }

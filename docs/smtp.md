@@ -33,6 +33,17 @@ Gmail note:
 - Gmail requires an App Password, not the normal Google account password.
 - Create it manually in Google account security settings after enabling 2-Step Verification.
 - Do not attempt to generate or store a Google App Password in git.
+- The normal Google account password must never be used as the SMTP password.
+- The SMTP password must never be committed.
+
+Testing after credentials are added:
+
+1. Add SMTP values only on the server `.env`.
+2. Restart the backend container.
+3. Open the login page and request password recovery for the admin account.
+4. Confirm that the request returns a generic success message.
+5. Confirm delivery in the mailbox.
+6. Do not print or paste the SMTP password in reports or logs.
 
 Emergency CLI password reset:
 

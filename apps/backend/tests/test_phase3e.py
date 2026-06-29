@@ -1,5 +1,7 @@
 import os
+import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -77,6 +79,53 @@ def test_password_reset_request_smtp_disabled_generic_ok(monkeypatch):
     response = client.post("/api/auth/password-reset/request", json={"email": "unknown@example.com"})
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def test_authenticated_system_status(monkeypatch):
+    app.dependency_overrides[main.require_user] = lambda: {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "role": "admin"}
+    monkeypatch.setattr(main, "check_database", lambda: ("ok", None))
+    monkeypatch.setattr(main, "check_redis", lambda: ("ok", None))
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"clients": 0, "sites": 0, "internet_channels": 0, "routers": 0, "vpn_configs": 0})
+    try:
+        response = client.get("/api/system/status")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["service"] == "edgelink-manager"
+
+
+def test_password_change_requires_current_password(monkeypatch):
+    app.dependency_overrides[main.require_user] = lambda: {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "role": "admin"}
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"id": "00000000-0000-0000-0000-000000000001", "password_hash": "hash"})
+    monkeypatch.setattr(main, "verify_password", lambda _raw, _hashed: False)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    try:
+        response = client.post("/api/account/change-password", json={"current_password": "", "new_password": "LongEnough123!", "repeat_password": "LongEnough123!"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 400
+    assert response.json()["detail"] == "current_password_invalid"
+
+
+def test_change_email_request_smtp_disabled_deterministic(monkeypatch):
+    app.dependency_overrides[main.require_user] = lambda: {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "role": "admin"}
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "password_hash": "hash"})
+    monkeypatch.setattr(main, "verify_password", lambda _raw, _hashed: True)
+    monkeypatch.setattr(main, "smtp_configured", lambda: False)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    try:
+        response = client.post("/api/account/change-email/request", json={"current_password": "LongEnough123!", "new_email": "new@example.com"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["status"] == "smtp_not_configured"
+
+
+def test_public_export_dry_run():
+    root = Path(__file__).resolve().parents[3]
+    result = subprocess.run([str(root / "scripts/public-export.sh"), "--dry-run"], cwd=root, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "scan_status=passed" in result.stdout
 
 
 def test_neutral_api_aliases():

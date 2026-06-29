@@ -18,6 +18,7 @@ const linkVerifiedState = legacyText('service_running_', legacy.linkRole, '_veri
 const profileFailedState = legacyText(legacy.profile, '_', legacy.linkRole, '_failed');
 const fields = {
   channelProfileTitle: legacyField(legacy.profile, '_config_title'),
+  channelProfileId: legacyField('assigned_', legacy.profile, '_config_id'),
   assignedProfileTitle: legacyField('assigned_', legacy.profile, '_config_title'),
   assignedProfileId: legacyField('assigned_', legacy.profile, '_config_id'),
   assignedProfileMask: legacyField('assigned_', legacy.profile, '_config_masked'),
@@ -40,7 +41,6 @@ const navItems = [
   ['providers', 'Поставщики'],
   ['tasks', 'Задачи'],
   ['incidents', 'Инциденты'],
-  ['enrollment', 'Ссылки подключения'],
   ['backups', 'Резервные копии'],
   ['logs', 'Журнал'],
   ['settings', 'Настройки'],
@@ -104,6 +104,23 @@ function neutralText(value) {
 
 function Badge({ children, tone = 'neutral' }) {
   return <span className={`badge ${tone}`}>{neutralText(children) || 'unknown'}</span>;
+}
+
+function statusTone(status) {
+  if (['ok', 'ready', 'active', 'success', 'success_verified', 'completed', 'resolved'].includes(status)) return 'ok';
+  if (['error', 'failed', 'offline', 'open'].includes(status)) return 'danger';
+  if (['warning', 'acknowledged', 'ignored', 'queued', 'running'].includes(status)) return 'warn';
+  return 'neutral';
+}
+
+function StatCard({ label, value, detail, tone = 'neutral', onClick }) {
+  return (
+    <button type="button" className={`stat-card ${tone}`} onClick={onClick}>
+      <span>{label}</span>
+      <strong>{value}</strong>
+      {detail && <small>{detail}</small>}
+    </button>
+  );
 }
 
 function Login({ onLogin }) {
@@ -186,27 +203,30 @@ function ResetPasswordPage() {
   );
 }
 
-function Dashboard({ backupStatus, channels, routers, profiles, incidents }) {
+function Dashboard({ backupStatus, channels, routers, profiles, incidents, onNavigate }) {
   const channelsOk = channels.filter((channel) => ['active', 'ok'].includes(channel.status)).length;
   const channelsError = channels.filter((channel) => ['error', 'offline', 'disabled'].includes(channel.status)).length;
   const onlineRouters = routers.filter((router) => ['online', 'active', 'waiting_config', deviceReadyState].includes(router.status)).length;
   const offlineRouters = routers.filter((router) => ['offline', 'error'].includes(router.status)).length;
   const attentionProfiles = profiles.filter((profile) => profile.synced_external_change || ['expired', 'error'].includes(profile.status)).length;
   const openIncidents = incidents.filter((incident) => incident.status === 'open').length;
+  const lastBackup = backupStatus?.last_snapshot_id || backupStatus?.last_backup?.status || backupStatus?.status || 'нет';
 
   return (
     <section className="page-grid">
-      <div className="stat-card"><span>Каналы в норме</span><strong>{channelsOk}</strong></div>
-      <div className="stat-card"><span>Каналы с ошибками</span><strong>{channelsError}</strong></div>
-      <div className="stat-card"><span>Устройства онлайн</span><strong>{onlineRouters}</strong></div>
-      <div className="stat-card"><span>Устройства без связи</span><strong>{offlineRouters}</strong></div>
-      <div className="stat-card"><span>Профили требуют внимания</span><strong>{attentionProfiles}</strong></div>
-      <div className="stat-card"><span>Последние инциденты</span><strong>{openIncidents}</strong></div>
+      <StatCard label="Каналы в норме" value={channelsOk} tone="ok" onClick={() => onNavigate('channels', { status: 'ok' })} />
+      <StatCard label="Каналы с ошибками" value={channelsError} tone={channelsError ? 'danger' : 'neutral'} onClick={() => onNavigate('channels', { status: 'error' })} />
+      <StatCard label="Устройства онлайн" value={onlineRouters} tone="ok" onClick={() => onNavigate('routers', { status: 'online' })} />
+      <StatCard label="Устройства без связи" value={offlineRouters} tone={offlineRouters ? 'danger' : 'neutral'} onClick={() => onNavigate('routers', { status: 'offline' })} />
+      <StatCard label="Профили требуют внимания" value={attentionProfiles} tone={attentionProfiles ? 'warn' : 'neutral'} onClick={() => onNavigate('profiles', { status: 'attention' })} />
+      <StatCard label="Последняя резервная копия" value={lastBackup} detail={backupStatus?.last_snapshot_time || ''} tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'} onClick={() => onNavigate('backups')} />
+      <StatCard label="Последние инциденты" value={openIncidents} tone={openIncidents ? 'danger' : 'neutral'} onClick={() => onNavigate('incidents', { status: 'open' })} />
 
       <article className="panel wide">
         <h2>Системный статус</h2>
         <div className="status-row"><span>Последняя резервная копия</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.last_snapshot_id || backupStatus?.status}</Badge></div>
         <div className="status-row"><span>Планировщик резервных копий</span><Badge tone={backupStatus?.daily_timer_enabled ? 'ok' : 'warn'}>{backupStatus?.daily_timer_enabled ? 'активен' : 'выключен'}</Badge></div>
+        <div className="status-row"><span>Проверка восстановления</span><Badge tone={backupStatus?.restore_test_status === 'success' ? 'ok' : 'warn'}>{backupStatus?.restore_test_status || 'not_run'}</Badge></div>
       </article>
 
       <article className="panel wide">
@@ -224,7 +244,7 @@ function Dashboard({ backupStatus, channels, routers, profiles, incidents }) {
   );
 }
 
-function ClientsPage({ clients, reload }) {
+function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
   const [form, setForm] = useState({ name: '', type: 'unknown', status: 'active', phone: '', telegram: '', email: '', notes: '' });
 
   async function create(event) {
@@ -247,9 +267,43 @@ function ClientsPage({ clients, reload }) {
       </form>
       <article className="panel table-panel">
         <h2>Клиенты</h2>
-        <table><thead><tr><th>Name</th><th>Status</th><th>Sites</th><th>Channels</th><th>Routers</th></tr></thead><tbody>
+        <table><thead><tr><th>Имя</th><th>Статус</th><th>Объекты</th><th>Каналы</th><th>Устройства</th></tr></thead><tbody>
           {clients.map((client) => <tr key={client.id}><td>{client.name}</td><td><Badge tone="ok">{client.status}</Badge></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td></tr>)}
         </tbody></table>
+      </article>
+      <article className="panel wide hierarchy-panel">
+        <h2>Карта клиентов</h2>
+        <div className="hierarchy-tree">
+          {clients.map((client) => {
+            const clientSites = sites.filter((site) => site.client_id === client.id);
+            const directChannels = channels.filter((channel) => channel.client_id === client.id && !channel.site_id);
+            return (
+              <section className="tree-node" key={client.id}>
+                <h3>Клиент: {client.name}</h3>
+                {clientSites.length === 0 && directChannels.length === 0 && <p className="muted">Объекты и каналы пока не добавлены.</p>}
+                {clientSites.map((site) => {
+                  const siteChannels = channels.filter((channel) => channel.site_id === site.id);
+                  return (
+                    <div className="tree-branch" key={site.id}>
+                      <strong>Объект: {site.name}</strong>
+                      {siteChannels.map((channel) => {
+                        const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
+                        const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
+                        return (
+                          <div className="tree-leaf" key={channel.id}>
+                            <span>Канал: {channel.code}</span>
+                            <small>Профиль доступа: {profile?.title || channel[fields.channelProfileTitle] || 'не назначен'}</small>
+                            <small>Устройства: {channelRouters.map((router) => router.name || router.hostname).join(', ') || 'нет'}</small>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </section>
+            );
+          })}
+        </div>
       </article>
     </section>
   );
@@ -281,8 +335,62 @@ function SitesPage({ clients, sites, reload }) {
   );
 }
 
-function ChannelsPage({ clients, sites, channels, routers, profiles, reload }) {
+function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload }) {
+  const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
+  const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
+  const channelTasks = tasks.filter((task) => task.internet_channel_id === channel.id);
+  const channelIncidents = incidents.filter((incident) => incident.internet_channel_id === channel.id);
+  const primaryDevice = channelRouters[0];
+  const readiness = primaryDevice ? routerApplyReasons(primaryDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
+  const disabledReason = readiness.map(reasonText).join(', ');
+
+  async function runMock(actionName) {
+    if (!primaryDevice?.is_mock) return;
+    await api(`/api/mock/devices/${primaryDevice.id}/${actionName}`, { method: 'POST', body: JSON.stringify({}) });
+    reload();
+  }
+
+  return (
+    <article className="panel detail-panel">
+      <div className="detail-header"><div><p className="eyebrow">Канал</p><h2>{channel.code}</h2></div><Badge tone={statusTone(channel.status)}>{channel.status}</Badge></div>
+      <div className="detail-grid">
+        <div><span>Клиент</span><strong>{channel.client_name || 'не указан'}</strong></div>
+        <div><span>Объект</span><strong>{channel.site_name || 'не указан'}</strong></div>
+        <div><span>Код канала</span><strong>{channel.code}</strong></div>
+        <div><span>Текущий внешний IP</span><strong>{channel.current_external_ip || 'неизвестно'}</strong></div>
+        <div><span>Поставщик</span><strong>{channel.provider_name || channel.label || 'не указан'}</strong></div>
+        <div><span>Назначенный профиль</span><strong>{profile?.title || channel[fields.channelProfileTitle] || 'не назначен'}</strong></div>
+        <div><span>Версия профиля</span><strong>{profile?.config_version || 'нет'}</strong></div>
+        <div><span>Устройства на канале</span><strong>{channelRouters.length}</strong></div>
+        <div><span>Последняя проверка</span><strong>{neutralText(primaryDevice?.last_healthcheck_status || 'нет')}</strong></div>
+        <div><span>Последняя задача</span><strong>{neutralText(primaryDevice?.last_apply_status || channelTasks[0]?.result_status || 'нет')}</strong></div>
+        <div><span>Ошибки / incidents</span><strong>{channelIncidents.filter((incident) => incident.status === 'open').length}</strong></div>
+      </div>
+      <div className="action-row">
+        <button className="small" disabled={!primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('health/success')}>Проверить</button>
+        <button className="small" disabled={!primaryDevice?.is_mock || readiness.length > 0} title={disabledReason || ''} onClick={() => runMock('apply/success')}>Отправить профиль</button>
+        <button className="small" disabled={!primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('apply/success')}>Создать задачу</button>
+        <button className="small" disabled title="политика автоматизации пока не включена">Пауза автоматизации</button>
+        {readiness.length > 0 && <small className="muted">Недоступно: {disabledReason}</small>}
+      </div>
+      <div className="mini-columns">
+        <div><h3>Устройства</h3>{channelRouters.map((router) => <p key={router.id}>{router.name || router.hostname} <Badge tone={statusTone(router.status)}>{router.status}</Badge></p>)}</div>
+        <div><h3>Инциденты</h3>{channelIncidents.slice(0, 5).map((incident) => <p key={incident.id}>{incident.title} <Badge tone={statusTone(incident.status)}>{incident.status}</Badge></p>)}{channelIncidents.length === 0 && <p className="muted">Нет инцидентов</p>}</div>
+      </div>
+    </article>
+  );
+}
+
+function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, incidents, backupStatus, filter, reload }) {
   const [form, setForm] = useState({ client_id: '', site_id: '', code: '', label: '', provider_name: '', wan_label: '', status: 'active' });
+  const [selectedChannelId, setSelectedChannelId] = useState('');
+
+  const visibleChannels = channels.filter((channel) => {
+    if (filter?.status === 'ok') return ['active', 'ok'].includes(channel.status);
+    if (filter?.status === 'error') return ['error', 'offline', 'disabled'].includes(channel.status);
+    return true;
+  });
+  const selectedChannel = channels.find((channel) => channel.id === selectedChannelId) || visibleChannels[0];
 
   async function create(event) {
     event.preventDefault();
@@ -310,8 +418,8 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, reload }) {
       <article className="panel table-panel">
         <h2>Каналы</h2>
         <table><thead><tr><th>Код</th><th>Клиент</th><th>Объект</th><th>Поставщик</th><th>Внешний IP</th><th>Профиль доступа</th><th>Устройства</th><th>Статус</th><th>Назначить</th></tr></thead><tbody>
-          {channels.map((channel) => (
-            <tr key={channel.id}>
+          {visibleChannels.map((channel) => (
+            <tr key={channel.id} onClick={() => setSelectedChannelId(channel.id)} className={selectedChannel?.id === channel.id ? 'selected-row' : ''}>
               <td>{channel.code}</td><td>{channel.client_name}</td><td>{channel.site_name}</td><td>{channel.provider_name}</td><td>{channel.current_external_ip}</td>
               <td>{channel[fields.channelProfileTitle] || <Badge tone="warn">не назначен</Badge>}</td><td>{channel.routers_count}</td><td><Badge>{channel.status}</Badge></td>
               <td><select defaultValue="" onChange={(event) => event.target.value && assign(channel.id, event.target.value)}><option value="">Назначить</option>{profiles.filter((config) => !config.assigned_internet_channel_id || config.assigned_internet_channel_id === channel.id).map((config) => <option key={config.id} value={config.id}>{config.title}</option>)}</select></td>
@@ -319,6 +427,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, reload }) {
           ))}
         </tbody></table>
       </article>
+      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} />}
       <article className="panel table-panel">
         <h2>Состояние устройств по каналам</h2>
         <table><thead><tr><th>Канал</th><th>Устройство</th><th>Назначенный профиль</th><th>Применённая версия</th><th>Назначенная версия</th><th>Последняя проверка</th><th>Последняя задача</th></tr></thead><tbody>
@@ -375,13 +484,51 @@ function reasonText(reason) {
   return labels[reason] || reason;
 }
 
-function RoutersPage({ routers, backupStatus, reload }) {
+function DeviceDetail({ router, tasks, incidents }) {
+  const deviceTasks = tasks.filter((task) => task.router_id === router.id);
+  const deviceIncidents = incidents.filter((incident) => incident.router_id === router.id);
+  return (
+    <article className="panel detail-panel">
+      <div className="detail-header"><div><p className="eyebrow">Устройство</p><h2>{router.name || router.hostname}</h2></div><Badge tone={statusTone(router.status)}>{router.status}</Badge></div>
+      <div className="detail-grid">
+        <div><span>Статус</span><strong>{neutralText(router.status || router[fields.serviceStatus] || 'unknown')}</strong></div>
+        <div><span>Последняя связь</span><strong>{router.last_seen_at || 'нет'}</strong></div>
+        <div><span>Текущий внешний IP</span><strong>{router.direct_ip || router.current_external_ip || 'неизвестно'}</strong></div>
+        <div><span>Последняя команда</span><strong>{neutralText(deviceTasks[0]?.result_status || deviceTasks[0]?.status || router.last_apply_status || 'нет')}</strong></div>
+        <div><span>Последняя проверка</span><strong>{neutralText(router.last_healthcheck_status || 'нет')}</strong></div>
+        <div><span>Последний backup</span><strong>{router.last_backup_path || 'нет'}</strong></div>
+        <div><span>Версия применённого профиля</span><strong>{router.applied_config_version || 'нет'}</strong></div>
+        <div><span>Инциденты</span><strong>{deviceIncidents.filter((incident) => incident.status === 'open').length}</strong></div>
+      </div>
+      <details className="diagnostics"><summary>Диагностика / Расширенно</summary>
+        <div className="detail-grid compact">
+          <div><span>Служба</span><strong>{neutralText(router[fields.serviceStatus] || 'unknown')}</strong></div>
+          <div><span>Движок</span><strong>{neutralText(router[fields.engineStatus] || 'unknown')}</strong></div>
+          <div><span>Порт профиля</span><strong>{router[fields.linkPort] || 'unknown'}</strong></div>
+          <div><span>Адрес профиля</span><strong>{router[fields.linkAddress] || 'неизвестно'}</strong></div>
+          <div><span>Поле профиля</span><strong>{neutralText(router[fields.serviceField] || 'unknown')}</strong></div>
+          <div><span>Модель</span><strong>{router.model || 'unknown'}</strong></div>
+        </div>
+      </details>
+    </article>
+  );
+}
+
+function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter, reload }) {
   const [message, setMessage] = useState('');
+  const [selectedRouterId, setSelectedRouterId] = useState('');
+
+  const visibleRouters = routers.filter((router) => {
+    if (filter?.status === 'online') return ['online', 'active', 'waiting_config', deviceReadyState].includes(router.status);
+    if (filter?.status === 'offline') return ['offline', 'error'].includes(router.status);
+    return true;
+  });
+  const selectedRouter = routers.find((router) => router.id === selectedRouterId) || visibleRouters[0];
 
   async function action(router, path, body = {}) {
     setMessage('');
     const data = await api(path, { method: 'POST', body: JSON.stringify(body) });
-    setMessage(`Queued ${data.command_type || 'command'}: ${data.id}`);
+    setMessage(`Задача создана: ${neutralText(data.command_type || data.task?.command_type || 'готово')}`);
     reload();
   }
 
@@ -398,7 +545,7 @@ function RoutersPage({ routers, backupStatus, reload }) {
   }
 
   async function createMockDevice() {
-    const data = await api('/api/mock/devices', { method: 'POST', body: JSON.stringify({}) });
+    const data = await api('/api/mock/devices', { method: 'POST', body: JSON.stringify({ internet_channel_id: channels[0]?.id }) });
     setMessage(`Создано тестовое устройство: ${data.name}`);
     reload();
   }
@@ -415,19 +562,17 @@ function RoutersPage({ routers, backupStatus, reload }) {
       <article className="panel"><button onClick={createMockDevice}>Создать тестовое устройство</button></article>
       <article className="panel table-panel">
         <h2>Устройства</h2>
-        <table><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Служба</th><th>Порт</th><th>Внешний IP</th><th>Адрес профиля</th><th>Проверка</th><th>Задача</th><th>Backup</th><th>Профиль</th><th>Действия</th></tr></thead><tbody>
-          {routers.map((router) => {
+        <table><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Последняя связь</th><th>Внешний IP</th><th>Проверка</th><th>Задача</th><th>Backup</th><th>Профиль</th><th>Действия</th></tr></thead><tbody>
+          {visibleRouters.map((router) => {
             const reasons = routerApplyReasons(router, backupStatus);
             const disabled = reasons.length > 0;
             return (
-              <tr key={router.id}>
+              <tr key={router.id} onClick={() => setSelectedRouterId(router.id)} className={selectedRouter?.id === router.id ? 'selected-row' : ''}>
                 <td>{router.name || router.hostname}<br /><small>{router.model}</small></td>
                 <td>{router.internet_channel_code || <Badge tone="warn">не назначен</Badge>}</td>
-                <td><Badge tone={router[fields.serviceStatus] === deviceReadyState ? 'ok' : 'warn'}>{router[fields.serviceStatus]}</Badge></td>
-                <td><Badge tone={router[fields.engineStatus] === 'running' ? 'ok' : 'warn'}>{router[fields.engineStatus] || 'unknown'}</Badge></td>
-                <td>{router[fields.linkPort] || 'unknown'}</td>
+                <td><Badge tone={statusTone(router.status)}>{router.status || router[fields.serviceStatus]}</Badge></td>
+                <td>{router.last_seen_at || 'нет'}</td>
                 <td>{router.direct_ip || router.current_external_ip}</td>
-                <td>{router[fields.linkAddress] || 'неизвестно'}</td>
                 <td>{neutralText(router.last_healthcheck_status || 'нет')}<br /><small>{router.last_healthcheck_at || ''}</small></td>
                 <td>{neutralText(router.last_apply_status || 'нет')}<br /><small>версия {router.applied_config_version || 'нет'}</small></td>
                 <td><small>{router.last_backup_path || 'нет'}</small></td>
@@ -449,6 +594,7 @@ function RoutersPage({ routers, backupStatus, reload }) {
           })}
         </tbody></table>
       </article>
+      {selectedRouter && <DeviceDetail router={selectedRouter} tasks={tasks} incidents={incidents} />}
     </section>
   );
 }
@@ -491,8 +637,12 @@ function ProvidersPage({ clients, accounts, reload }) {
   );
 }
 
-function AccessProfilesPage({ profiles, channels, reload }) {
+function AccessProfilesPage({ profiles, channels, filter, reload }) {
   const [manual, setManual] = useState({ title: '', protocol: 'profile', connection_url: '' });
+  const visibleProfiles = profiles.filter((profile) => {
+    if (filter?.status === 'attention') return profile.synced_external_change || ['expired', 'error'].includes(profile.status);
+    return true;
+  });
   async function createManual(event) {
     event.preventDefault();
     await api('/api/access-profiles/manual', { method: 'POST', body: JSON.stringify(manual) });
@@ -511,7 +661,7 @@ function AccessProfilesPage({ profiles, channels, reload }) {
       <article className="panel table-panel">
         <h2>Профили доступа</h2>
         <table><thead><tr><th>Название</th><th>Источник</th><th>ID</th><th>Версия</th><th>Тип</th><th>Локация</th><th>Сервер</th><th>Срок</th><th>Канал</th><th>Статус</th><th>Ссылка</th><th>Внешнее изменение</th><th>Действия</th></tr></thead><tbody>
-          {profiles.map((config) => <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config[fields.providerProfileId]}</td><td>{config.config_version}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.assigned_channel_code}</td><td><Badge>{config.status}</Badge></td><td>{config.connection_url_masked}</td><td>{config.synced_external_change ? <Badge tone="warn">обновлён после отключения старой автоматизации</Badge> : <Badge>нет</Badge>}</td><td><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.code}</option>)}</select></td></tr>)}
+          {visibleProfiles.map((config) => <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config[fields.providerProfileId]}</td><td>{config.config_version}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.assigned_channel_code}</td><td><Badge tone={statusTone(config.status)}>{config.status}</Badge></td><td>{config.connection_url_masked}</td><td>{config.synced_external_change ? <Badge tone="warn">обновлён после отключения старой автоматизации</Badge> : <Badge>нет</Badge>}</td><td><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((channel) => <option key={channel.id} value={channel.id}>{channel.code}</option>)}</select></td></tr>)}
         </tbody></table>
       </article>
     </section>
@@ -544,45 +694,47 @@ function EnrollmentPage({ clients, sites, channels, tokens, reload }) {
 }
 
 function BackupsPage({ backupStatus }) {
+  const restore = backupStatus?.restore_test || {};
   return (
     <section className="panel readable">
-      <h2>Backups</h2>
-      <div className="status-row"><span>rclone installed</span><Badge tone={backupStatus?.rclone_installed ? 'ok' : 'danger'}>{String(backupStatus?.rclone_installed)}</Badge></div>
-      <div className="status-row"><span>gdrive remote configured</span><Badge tone={backupStatus?.gdrive_remote_configured ? 'ok' : 'warn'}>{String(backupStatus?.gdrive_remote_configured)}</Badge></div>
-      <div className="status-row"><span>restic installed</span><Badge tone={backupStatus?.restic_installed ? 'ok' : 'warn'}>{String(backupStatus?.restic_installed)}</Badge></div>
-      <div className="status-row"><span>RESTIC_PASSWORD present</span><Badge tone={backupStatus?.restic_password_present ? 'ok' : 'warn'}>{String(backupStatus?.restic_password_present)}</Badge></div>
-      <div className="status-row"><span>restic repository initialized</span><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{String(backupStatus?.restic_repository_initialized)}</Badge></div>
-      <div className="status-row"><span>broken repository detected</span><Badge tone={backupStatus?.restic_broken_repository ? 'danger' : 'ok'}>{String(backupStatus?.restic_broken_repository)}</Badge></div>
-      <div className="status-row"><span>Status</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.status}</Badge></div>
-      <div className="status-row"><span>Google Drive total</span><strong>{backupStatus?.quota_total || 'unknown'}</strong></div>
-      <div className="status-row"><span>Google Drive free</span><strong>{backupStatus?.quota_free || 'unknown'}</strong></div>
-      <div className="status-row"><span>Last snapshot</span><strong>{backupStatus?.last_snapshot_id || 'none'}</strong></div>
-      <div className="status-row"><span>Last backup</span><strong>{backupStatus?.last_backup?.status || 'none'}</strong></div>
-      <div className="status-row"><span>daily timer enabled</span><Badge tone={backupStatus?.daily_timer_enabled ? 'ok' : 'warn'}>{backupStatus?.daily_timer_enabled ? 'yes' : 'no'}</Badge></div>
-      <div className="status-row"><span>next run</span><strong>{backupStatus?.daily_timer_next_run || 'unknown'}</strong></div>
-      <div className="status-row"><span>last run</span><strong>{backupStatus?.daily_timer_last_run || 'unknown'}</strong></div>
-      <div className="status-row"><span>timer status</span><strong>{backupStatus?.daily_timer_status || 'unknown'}</strong></div>
+      <h2>Резервные копии</h2>
+      <div className="status-row"><span>Инструмент копирования установлен</span><Badge tone={backupStatus?.rclone_installed ? 'ok' : 'danger'}>{String(backupStatus?.rclone_installed)}</Badge></div>
+      <div className="status-row"><span>Хранилище настроено</span><Badge tone={backupStatus?.gdrive_remote_configured ? 'ok' : 'warn'}>{String(backupStatus?.gdrive_remote_configured)}</Badge></div>
+      <div className="status-row"><span>Архиватор установлен</span><Badge tone={backupStatus?.restic_installed ? 'ok' : 'warn'}>{String(backupStatus?.restic_installed)}</Badge></div>
+      <div className="status-row"><span>Ключ архива доступен</span><Badge tone={backupStatus?.restic_password_present ? 'ok' : 'warn'}>{String(backupStatus?.restic_password_present)}</Badge></div>
+      <div className="status-row"><span>Репозиторий инициализирован</span><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{String(backupStatus?.restic_repository_initialized)}</Badge></div>
+      <div className="status-row"><span>Статус</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.status}</Badge></div>
+      <div className="status-row"><span>Последний снимок</span><strong>{backupStatus?.last_snapshot_id || 'none'}</strong></div>
+      <div className="status-row"><span>Последний запуск</span><strong>{backupStatus?.last_backup?.status || 'none'}</strong></div>
+      <div className="status-row"><span>Ежедневный таймер</span><Badge tone={backupStatus?.daily_timer_enabled ? 'ok' : 'warn'}>{backupStatus?.daily_timer_enabled ? 'активен' : 'нет'}</Badge></div>
+      <div className="status-row"><span>Следующий запуск</span><strong>{backupStatus?.daily_timer_next_run || 'unknown'}</strong></div>
+      <div className="status-row"><span>Проверка восстановления</span><Badge tone={restore.status === 'success' ? 'ok' : 'warn'}>{restore.status || 'not_run'}</Badge></div>
+      <div className="status-row"><span>Проверено</span><strong>{restore.checked_at || 'нет'}</strong></div>
+      <div className="status-row"><span>Причина</span><strong>{restore.reason || 'нет'}</strong></div>
       {backupStatus?.restic_error && <p className="error">restic: {backupStatus.restic_error}</p>}
-      <h3>Google Drive about</h3>
-      <pre>{backupStatus?.remote_about || 'Нет данных'}</pre>
-      <h3>Если OAuth отсутствует</h3>
-      <ol>
-        <li>SSH на сервер: ssh root@185.244.163.242</li>
-        <li>Запустить: rclone config</li>
-        <li>Создать remote gdrive</li>
-        <li>Открыть OAuth URL и вставить код</li>
-        <li>Проверить: rclone lsd gdrive:</li>
-      </ol>
+      <p className="muted">Проверка восстановления запускается серверным скриптом `scripts/backup-restore-test.sh` и не перезаписывает рабочую базу.</p>
     </section>
   );
 }
 
 function TasksPage({ tasks }) {
-  return <TablePanel title="Задачи" headers={['Тип', 'Статус', 'Результат', 'Создана', 'Завершена']} rows={tasks.map((task) => [task.command_type, <Badge key={task.id}>{task.status}</Badge>, task.result_status || '', task.created_at, task.finished_at])} />;
+  return <TablePanel title="Задачи" headers={['Тип', 'Статус', 'Канал', 'Устройство', 'Создано', 'Начато', 'Завершено', 'Ошибка']} rows={tasks.map((task) => [neutralText(task.command_type), <Badge key={task.id} tone={statusTone(task.status)}>{task.status}</Badge>, task.internet_channel_code || '', task.router_name || '', task.created_at, task.started_at || '', task.completed_at || task.finished_at || '', task.error_message || task.result_status || ''])} />;
 }
 
-function IncidentsPage({ incidents }) {
-  return <TablePanel title="Инциденты" headers={['Название', 'Статус', 'Важность', 'Устройство', 'Канал', 'Создан']} rows={incidents.map((incident) => [incident.title, <Badge key={incident.id} tone={incident.status === 'open' ? 'warn' : 'ok'}>{incident.status}</Badge>, incident.severity, incident.router_name, incident.internet_channel_code, incident.created_at])} />;
+function IncidentsPage({ incidents, filter, reload }) {
+  const visible = incidents.filter((incident) => !filter?.status || incident.status === filter.status);
+  async function action(id, name) {
+    await api(`/api/incidents/${id}/${name}`, { method: 'POST', body: JSON.stringify({}) });
+    reload();
+  }
+  return (
+    <article className="panel table-panel">
+      <h2>Инциденты</h2>
+      <table><thead><tr><th>Тип</th><th>Серьёзность</th><th>Клиент</th><th>Канал</th><th>Устройство</th><th>Статус</th><th>Создано</th><th>Обновлено</th><th>Действия</th></tr></thead><tbody>
+        {visible.map((incident) => <tr key={incident.id}><td>{incident.incident_type || incident.title}</td><td>{incident.severity}</td><td>{incident.client_name || ''}</td><td>{incident.internet_channel_code || ''}</td><td>{incident.router_name || ''}</td><td><Badge tone={statusTone(incident.status)}>{incident.status}</Badge></td><td>{incident.created_at}</td><td>{incident.updated_at || ''}</td><td><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'acknowledge')}>Принять</button><button className="small" disabled={!['open', 'acknowledged'].includes(incident.status)} onClick={() => action(incident.id, 'resolve')}>Закрыть</button><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'ignore')}>Игнорировать</button></td></tr>)}
+      </tbody></table>
+    </article>
+  );
 }
 
 function SettingsPage({ status, user, reload }) {
@@ -611,9 +763,10 @@ function SettingsPage({ status, user, reload }) {
       <article className="panel readable">
         <h2>Настройки безопасности</h2>
         <div className="status-row"><span>Текущий администратор</span><strong>{user.email}</strong></div>
-        <div className="status-row"><span>SMTP настроен</span><Badge tone={status?.smtp?.configured ? 'ok' : 'warn'}>{status?.smtp?.configured ? 'да' : 'нет'}</Badge></div>
-        <div className="status-row"><span>Восстановление пароля по email</span><Badge tone={status?.smtp?.password_reset_email_available ? 'ok' : 'warn'}>{status?.smtp?.password_reset_email_available ? 'доступно' : 'недоступно'}</Badge></div>
+        <div className="status-row"><span>SMTP не настроен</span><Badge tone={status?.smtp?.configured ? 'ok' : 'warn'}>{status?.smtp?.configured ? 'нет, настроен' : 'да'}</Badge></div>
+        <div className="status-row"><span>Сброс по email недоступен</span><Badge tone={status?.smtp?.password_reset_email_available ? 'ok' : 'warn'}>{status?.smtp?.password_reset_email_available ? 'нет, доступен' : 'да'}</Badge></div>
         <div className="status-row"><span>Подтверждение смены email</span><Badge tone={status?.smtp?.email_change_confirmation_available ? 'ok' : 'warn'}>{status?.smtp?.email_change_confirmation_available ? 'доступно' : 'недоступно'}</Badge></div>
+        {!status?.smtp?.configured && <p className="muted">Используйте серверный CLI reset: docker compose exec backend python -m app.cli reset-admin-password --email ulukm132@gmail.com</p>}
       </article>
       <form className="panel form readable" onSubmit={changePassword}>
         <h2>Сменить пароль</h2>
@@ -650,6 +803,7 @@ function TablePanel({ title, headers, rows }) {
 function App() {
   const [user, setUser] = useState(null);
   const [page, setPage] = useState('dashboard');
+  const [pageFilter, setPageFilter] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [data, setData] = useState({ clients: [], sites: [], channels: [], routers: [], accounts: [], profiles: [], tokens: [], logs: [], tasks: [], incidents: [], status: null, backupStatus: null });
@@ -689,7 +843,17 @@ function App() {
   }
 
   function switchPage(nextPage) {
-    startTransition(() => setPage(nextPage));
+    startTransition(() => {
+      setPage(nextPage);
+      setPageFilter(null);
+    });
+  }
+
+  function navigateWithFilter(nextPage, filter = null) {
+    startTransition(() => {
+      setPage(nextPage);
+      setPageFilter(filter);
+    });
   }
 
   if (loading) return <div className="loading">Загрузка...</div>;
@@ -708,15 +872,15 @@ function App() {
           <div className="userbox"><span>{user.email}</span><button className="small" onClick={() => loadAll().catch((err) => setError(err.message))}>Обновить</button><button className="small" onClick={logout}>Выйти</button></div>
         </header>
         {error && <p className="error">{error}</p>}
-        {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} />}
-        {page === 'clients' && <ClientsPage clients={data.clients} reload={loadAll} />}
+        {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} onNavigate={navigateWithFilter} />}
+        {page === 'clients' && <ClientsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} reload={loadAll} />}
         {page === 'sites' && <SitesPage clients={data.clients} sites={data.sites} reload={loadAll} />}
-        {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} reload={loadAll} />}
-        {page === 'routers' && <RoutersPage routers={data.routers} backupStatus={data.backupStatus} reload={loadAll} />}
+        {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={loadAll} />}
+        {page === 'routers' && <RoutersPage routers={data.routers} channels={data.channels} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={loadAll} />}
         {page === 'providers' && <ProvidersPage clients={data.clients} accounts={data.accounts} reload={loadAll} />}
-        {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} reload={loadAll} />}
+        {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} filter={pageFilter} reload={loadAll} />}
         {page === 'tasks' && <TasksPage tasks={data.tasks} />}
-        {page === 'incidents' && <IncidentsPage incidents={data.incidents} />}
+        {page === 'incidents' && <IncidentsPage incidents={data.incidents} filter={pageFilter} reload={loadAll} />}
         {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} reload={loadAll} />}
         {page === 'backups' && <BackupsPage backupStatus={data.backupStatus} />}
         {page === 'logs' && <LogsPage logs={data.logs} />}
