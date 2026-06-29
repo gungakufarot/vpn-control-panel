@@ -28,7 +28,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     app_name: str = "edgelink-manager"
-    app_version: str = "0.3.0-phase3e"
+    app_version: str = "0.5.1-observation"
     phase: str = "3E"
     database_url: str
     redis_url: str
