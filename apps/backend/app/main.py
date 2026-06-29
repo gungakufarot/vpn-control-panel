@@ -752,8 +752,52 @@ WATCHDOG_POLICY_DEFAULTS: dict[str, Any] = {
     "auto_refresh_allowed": False,
     "auto_push_allowed": False,
     "dry_run_only": True,
+    "global_automation_enabled": False,
+    "kill_switch_enabled": True,
+    "allowed_client_ids": [],
+    "allowed_site_ids": [],
+    "allowed_router_ids": [],
+    "allowed_channel_ids": [],
+    "allowed_profile_ids": [],
+    "active_enabled_at": None,
+    "last_active_action_id": None,
+    "last_active_state": None,
+    "last_provider_refresh_result": {},
+    "last_push_result": {},
+    "last_rollback_result": {},
 }
 WATCHDOG_POLICY_FIELDS = set(WATCHDOG_POLICY_DEFAULTS.keys())
+AUTOMATION_UUID_LIST_FIELDS = {
+    "allowed_client_ids",
+    "allowed_site_ids",
+    "allowed_router_ids",
+    "allowed_channel_ids",
+    "allowed_profile_ids",
+}
+ACTIVE_AUTOMATION_STATES = {
+    "observed_failure",
+    "eligible_for_refresh",
+    "refresh_started",
+    "refresh_failed",
+    "refresh_succeeded",
+    "push_started",
+    "push_failed",
+    "push_succeeded",
+    "healthcheck_started",
+    "healthcheck_failed",
+    "rollback_started",
+    "rollback_failed",
+    "rollback_succeeded",
+    "success_verified",
+    "blocked_by_policy",
+    "blocked_by_kill_switch",
+    "blocked_by_cooldown",
+    "blocked_by_attempt_limit",
+    "blocked_by_allowlist",
+    "blocked_by_ineligible_health_status",
+}
+ACTIVE_LOCK_TTL_SECONDS = 900
+ACTIVE_AUTOMATION_CONFIRMATION = "i-understand-this-can-change-customer-access"
 HEALTH_STATUS_ALIASES = {
     "vpn_proxy_failed": "profile_path_failed",
     "proxy_listener_missing": "mixed_listener_missing",
@@ -875,6 +919,109 @@ def positive_int(value: Any, default: int, minimum: int = 1, maximum: int = 8640
     return max(minimum, min(maximum, parsed))
 
 
+def uuid_list_from_payload(value: Any) -> list[str]:
+    if value is None or value == "":
+        return []
+    items = value if isinstance(value, list) else [value]
+    parsed: list[str] = []
+    for item in items:
+        try:
+            parsed.append(str(uuid.UUID(str(item))))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="invalid_allowlist_uuid") from exc
+    return parsed
+
+
+def uuid_list_from_row(value: Any) -> list[str]:
+    if not value:
+        return []
+    return [str(item) for item in value]
+
+
+def dangerous_automation_change(current: dict[str, Any], data: dict[str, Any]) -> bool:
+    merged = {**WATCHDOG_POLICY_DEFAULTS, **current, **data}
+    active_switch_changed = any(
+        field in data
+        for field in (
+            "global_automation_enabled",
+            "auto_refresh_allowed",
+            "auto_push_allowed",
+            "dry_run_only",
+            "kill_switch_enabled",
+            "mode",
+        )
+    )
+    if not active_switch_changed:
+        return False
+    if data.get("mode") == "active" or merged.get("mode") == "active":
+        return True
+    if data.get("global_automation_enabled") or data.get("auto_refresh_allowed") or data.get("auto_push_allowed"):
+        return True
+    if "dry_run_only" in data and not merged.get("dry_run_only", True):
+        return True
+    if "kill_switch_enabled" in data and not merged.get("kill_switch_enabled", True):
+        return True
+    return False
+
+
+def dangerous_change_confirmed(payload: dict[str, Any]) -> bool:
+    return payload.get("confirm_dangerous_change") == ACTIVE_AUTOMATION_CONFIRMATION or payload.get("i_understand_this_can_change_customer_access") is True
+
+
+def policy_provider_active_possible(policy: dict[str, Any]) -> bool:
+    return bool(
+        policy.get("enabled")
+        and policy.get("global_automation_enabled")
+        and policy.get("mode") == "active"
+        and policy.get("auto_refresh_allowed")
+        and not policy.get("dry_run_only", True)
+        and not policy.get("kill_switch_enabled", True)
+    )
+
+
+def automation_scope_key(router_id: str | None, channel_id: str | None, profile_id: str | None) -> str:
+    return f"router={router_id or ''}|channel={channel_id or ''}|profile={profile_id or ''}"
+
+
+def automation_context(router_id: str | None, channel_id: str | None, profile_id: str | None = None) -> dict[str, Any]:
+    row = query_one(
+        "select ic.id internet_channel_id, ic.client_id, ic.site_id, ic.assigned_vpn_config_id, "
+        "coalesce(%s::uuid, rcb.router_id) router_id, vc.id vpn_config_id, vc.stealthsurf_account_id, "
+        "ssa.api_key_secret_id provider_key_secret_id "
+        "from internet_channels ic "
+        "left join router_channel_bindings rcb on rcb.internet_channel_id = ic.id and rcb.is_primary = true and rcb.status = 'active' "
+        "left join vpn_configs vc on vc.id = coalesce(%s::uuid, ic.assigned_vpn_config_id) "
+        "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
+        "where ic.id = %s order by rcb.priority asc limit 1",
+        (router_id or None, profile_id or None, channel_id),
+    ) if channel_id else None
+    if not row:
+        return {
+            "router_id": router_id or "",
+            "internet_channel_id": channel_id or "",
+            "vpn_config_id": profile_id or "",
+            "client_id": "",
+            "site_id": "",
+        }
+    return {key: (str(value) if isinstance(value, uuid.UUID) else value) for key, value in row.items()}
+
+
+def automation_allowlist_state(policy: dict[str, Any], context: dict[str, Any]) -> dict[str, Any]:
+    requirements = {
+        "allowed_client_ids": context.get("client_id"),
+        "allowed_site_ids": context.get("site_id"),
+        "allowed_router_ids": context.get("router_id"),
+        "allowed_channel_ids": context.get("internet_channel_id"),
+        "allowed_profile_ids": context.get("vpn_config_id") or context.get("assigned_vpn_config_id"),
+    }
+    mismatches: list[str] = []
+    for field, expected in requirements.items():
+        allowed = uuid_list_from_row(policy.get(field))
+        if not expected or str(expected) not in allowed:
+            mismatches.append(field)
+    return {"matched": not mismatches, "mismatches": mismatches}
+
+
 def get_channel_policy(channel_id: str, create: bool = True) -> dict[str, Any]:
     channel = query_one("select id from internet_channels where id = %s", (channel_id,))
     if not channel:
@@ -908,35 +1055,41 @@ def get_channel_policy(channel_id: str, create: bool = True) -> dict[str, Any]:
 
 def policy_update_from_payload(current: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     data = allowed_fields(payload, WATCHDOG_POLICY_FIELDS)
-    if "mode" in data and data["mode"] not in {"dry_run"}:
-        raise HTTPException(status_code=400, detail="phase5a_active_automation_disabled")
-    for field in ("enabled", "auto_refresh_allowed", "auto_push_allowed", "dry_run_only"):
+    if "mode" in data and data["mode"] not in {"dry_run", "active"}:
+        raise HTTPException(status_code=400, detail="automation_mode_not_allowed")
+    for field in ("enabled", "auto_refresh_allowed", "auto_push_allowed", "dry_run_only", "global_automation_enabled", "kill_switch_enabled"):
         if field in data:
             data[field] = bool_from_payload(data[field], bool(current.get(field, WATCHDOG_POLICY_DEFAULTS[field])))
     for field in ("fail_threshold_seconds", "check_interval_seconds", "cooldown_seconds", "max_attempts_per_window", "attempt_window_seconds", "min_devices_down"):
         if field in data:
             data[field] = positive_int(data[field], int(current.get(field) or WATCHDOG_POLICY_DEFAULTS[field]))
-    data.setdefault("mode", current.get("mode") or "dry_run")
-    data.setdefault("auto_refresh_allowed", False)
-    data.setdefault("auto_push_allowed", False)
-    data.setdefault("dry_run_only", True)
-    if data.get("auto_refresh_allowed") or data.get("auto_push_allowed") or not data.get("dry_run_only", True):
-        raise HTTPException(status_code=400, detail="phase5a_actual_automation_disabled")
-    if data.get("enabled") and data.get("mode") != "dry_run":
-        raise HTTPException(status_code=400, detail="phase5a_only_dry_run_allowed")
+    for field in AUTOMATION_UUID_LIST_FIELDS:
+        if field in data:
+            data[field] = uuid_list_from_payload(data[field])
+    if dangerous_automation_change(current, data) and not dangerous_change_confirmed(payload):
+        raise HTTPException(status_code=400, detail="phase5b_dangerous_automation_confirmation_required")
+    merged = {**WATCHDOG_POLICY_DEFAULTS, **current, **data}
+    if merged.get("mode") == "dry_run" and (merged.get("auto_refresh_allowed") or merged.get("auto_push_allowed") or not merged.get("dry_run_only", True)):
+        raise HTTPException(status_code=400, detail="active_requires_active_mode")
     return data
 
 
 def update_channel_policy(channel_id: str, payload: dict[str, Any], user: dict[str, Any], request: Request) -> dict[str, Any]:
     current = get_channel_policy(channel_id)
     data = policy_update_from_payload(current, payload)
+    merged = {**WATCHDOG_POLICY_DEFAULTS, **current, **data}
+    active_enabled_at = now_utc() if policy_provider_active_possible(merged) and not policy_provider_active_possible(current) else None
     row = execute_one(
         "update channel_automation_policies set enabled = coalesce(%s, enabled), mode = coalesce(%s, mode), "
         "fail_threshold_seconds = coalesce(%s, fail_threshold_seconds), check_interval_seconds = coalesce(%s, check_interval_seconds), "
         "cooldown_seconds = coalesce(%s, cooldown_seconds), max_attempts_per_window = coalesce(%s, max_attempts_per_window), "
         "attempt_window_seconds = coalesce(%s, attempt_window_seconds), min_devices_down = coalesce(%s, min_devices_down), "
         "auto_refresh_allowed = coalesce(%s, auto_refresh_allowed), auto_push_allowed = coalesce(%s, auto_push_allowed), "
-        "dry_run_only = coalesce(%s, dry_run_only), updated_at = now() where internet_channel_id = %s returning *",
+        "dry_run_only = coalesce(%s, dry_run_only), global_automation_enabled = coalesce(%s, global_automation_enabled), "
+        "kill_switch_enabled = coalesce(%s, kill_switch_enabled), allowed_client_ids = coalesce(%s, allowed_client_ids), "
+        "allowed_site_ids = coalesce(%s, allowed_site_ids), allowed_router_ids = coalesce(%s, allowed_router_ids), "
+        "allowed_channel_ids = coalesce(%s, allowed_channel_ids), allowed_profile_ids = coalesce(%s, allowed_profile_ids), "
+        "active_enabled_at = coalesce(%s, active_enabled_at), updated_at = now() where internet_channel_id = %s returning *",
         (
             data.get("enabled"),
             data.get("mode"),
@@ -949,17 +1102,29 @@ def update_channel_policy(channel_id: str, payload: dict[str, Any], user: dict[s
             data.get("auto_refresh_allowed"),
             data.get("auto_push_allowed"),
             data.get("dry_run_only"),
+            data.get("global_automation_enabled"),
+            data.get("kill_switch_enabled"),
+            data.get("allowed_client_ids"),
+            data.get("allowed_site_ids"),
+            data.get("allowed_router_ids"),
+            data.get("allowed_channel_ids"),
+            data.get("allowed_profile_ids"),
+            active_enabled_at,
             channel_id,
         ),
     )
     if not row:
         raise HTTPException(status_code=500, detail="automation_policy_update_failed")
     if not current.get("enabled") and row.get("enabled"):
-        audit_log("watchdog_enabled_dry_run", "internet_channel", channel_id, {"policy_id": str(row["id"]), "dry_run_only": True}, str(user["id"]), request.client.host if request.client else None)
+        audit_log("watchdog_enabled_dry_run", "internet_channel", channel_id, {"policy_id": str(row["id"]), "dry_run_only": bool(row.get("dry_run_only", True)), "mode": row.get("mode")}, str(user["id"]), request.client.host if request.client else None)
         execute("update routers set watchdog_status = 'dry_run_enabled', updated_at = now() where id in (select router_id from router_channel_bindings where internet_channel_id = %s and status = 'active')", (channel_id,))
     elif current.get("enabled") and not row.get("enabled"):
         audit_log("watchdog_disabled", "internet_channel", channel_id, {"policy_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
         execute("update routers set watchdog_status = 'disabled', watchdog_consecutive_failures = 0, watchdog_failed_seconds = 0, updated_at = now() where id in (select router_id from router_channel_bindings where internet_channel_id = %s and status = 'active')", (channel_id,))
+    if policy_provider_active_possible(row) and not policy_provider_active_possible(current):
+        audit_log("active_automation_scope_enabled", "internet_channel", channel_id, {"policy_id": str(row["id"]), "active_enabled_at": row.get("active_enabled_at")}, str(user["id"]), request.client.host if request.client else None)
+    if row.get("kill_switch_enabled") and not current.get("kill_switch_enabled", True):
+        audit_log("active_automation_kill_switch_enabled", "internet_channel", channel_id, {"policy_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
     return row
 
 
@@ -978,7 +1143,7 @@ def watchdog_policy_for_router(router_id: str) -> dict[str, Any]:
     if not channel or not channel.get("internet_channel_id"):
         return {"enabled": False, "reason": "channel_not_bound", **WATCHDOG_POLICY_DEFAULTS}
     policy = get_channel_policy(str(channel["internet_channel_id"]))
-    effective_enabled = bool(policy.get("enabled") and policy.get("mode") == "dry_run" and policy.get("dry_run_only") and not policy.get("auto_refresh_allowed") and not policy.get("auto_push_allowed"))
+    effective_enabled = bool(policy.get("enabled") and policy.get("mode") in {"dry_run", "active"})
     return {
         **policy,
         "enabled": effective_enabled,
@@ -987,7 +1152,7 @@ def watchdog_policy_for_router(router_id: str) -> dict[str, Any]:
         "internet_channel_id": str(channel["internet_channel_id"]),
         "assigned_vpn_config_id": str(channel["assigned_vpn_config_id"] or ""),
         "assigned_config_version": channel.get("assigned_config_version"),
-        "reason": "enabled" if effective_enabled else "policy_disabled_or_not_dry_run",
+        "reason": "enabled" if effective_enabled else "policy_disabled",
     }
 
 
@@ -996,6 +1161,8 @@ def watchdog_policy_text(policy: dict[str, Any]) -> str:
         "ENABLED": 1 if policy.get("enabled") else 0,
         "MODE": policy.get("mode") or "dry_run",
         "DRY_RUN_ONLY": 1 if policy.get("dry_run_only") else 0,
+        "GLOBAL_AUTOMATION_ENABLED": 1 if policy.get("global_automation_enabled") else 0,
+        "KILL_SWITCH_ENABLED": 1 if policy.get("kill_switch_enabled", True) else 0,
         "AUTO_REFRESH_ALLOWED": 1 if policy.get("auto_refresh_allowed") else 0,
         "AUTO_PUSH_ALLOWED": 1 if policy.get("auto_push_allowed") else 0,
         "FAIL_THRESHOLD_SECONDS": policy.get("fail_threshold_seconds") or 30,
@@ -1027,7 +1194,7 @@ def decision_attempt_state(policy: dict[str, Any], channel_id: str, options: dic
     max_attempts = int(policy.get("max_attempts_per_window") or WATCHDOG_POLICY_DEFAULTS["max_attempts_per_window"])
     rows = query_all(
         "select created_at from automation_decisions where internet_channel_id = %s and would_refresh = true "
-        "and created_at > now() - (%s::text || ' seconds')::interval order by created_at desc",
+        "and decision_mode = 'dry_run' and created_at > now() - (%s::text || ' seconds')::interval order by created_at desc",
         (channel_id, window_seconds),
     )
     simulated_prior = positive_int(options.get("simulate_prior_attempts"), 0, minimum=0, maximum=100) if "simulate_prior_attempts" in options else 0
@@ -1049,53 +1216,240 @@ def decision_attempt_state(policy: dict[str, Any], channel_id: str, options: dic
     }
 
 
+def active_attempt_state(policy: dict[str, Any], scope_key: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    options = options or {}
+    window_seconds = int(policy.get("attempt_window_seconds") or WATCHDOG_POLICY_DEFAULTS["attempt_window_seconds"])
+    cooldown_seconds = int(policy.get("cooldown_seconds") or WATCHDOG_POLICY_DEFAULTS["cooldown_seconds"])
+    max_attempts = int(policy.get("max_attempts_per_window") or WATCHDOG_POLICY_DEFAULTS["max_attempts_per_window"])
+    active_enabled_at = policy.get("active_enabled_at") or now_utc()
+    reset_row = query_one("select max(reset_after) reset_after from automation_counter_resets where scope_key = %s", (scope_key,))
+    reset_after = (reset_row or {}).get("reset_after")
+    if reset_after and reset_after > active_enabled_at:
+        active_enabled_at = reset_after
+    rows = query_all(
+        "select created_at from automation_actions where concat('router=', router_id::text, '|channel=', internet_channel_id::text, '|profile=', vpn_config_id::text) = %s "
+        "and actual_refresh_executed = true and is_simulation = false and created_at >= %s "
+        "and created_at > now() - (%s::text || ' seconds')::interval order by created_at desc",
+        (scope_key, active_enabled_at, window_seconds),
+    )
+    attempts_used = len(rows)
+    latest = rows[0]["created_at"] if rows else None
+    if options.get("simulate_active_last_attempt_seconds_ago") is not None:
+        latest = now_utc() - timedelta(seconds=positive_int(options.get("simulate_active_last_attempt_seconds_ago"), 0, minimum=0, maximum=86400))
+    cooldown_active = False
+    if latest and not options.get("ignore_cooldown"):
+        if latest.tzinfo is None:
+            latest = latest.replace(tzinfo=UTC)
+        cooldown_active = latest > now_utc() - timedelta(seconds=cooldown_seconds)
+    attempts_remaining = max(0, max_attempts - attempts_used)
+    return {
+        "attempts_used": attempts_used,
+        "attempts_remaining": attempts_remaining,
+        "cooldown_active": cooldown_active,
+        "attempt_limit_active": attempts_remaining <= 0,
+        "active_enabled_at": active_enabled_at,
+    }
+
+
+def create_automation_action(incident: dict[str, Any], decision: dict[str, Any], state: str = "observed_failure") -> dict[str, Any]:
+    if state not in ACTIVE_AUTOMATION_STATES:
+        raise HTTPException(status_code=500, detail="automation_state_invalid")
+    row = execute_one(
+        "insert into automation_actions(incident_id, router_id, internet_channel_id, vpn_config_id, policy_id, state, state_history, "
+        "eligibility_json, dry_run, is_simulation, created_at, updated_at) "
+        "values (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, now(), now()) returning *",
+        (
+            incident.get("id"),
+            decision.get("selected_device_id") or incident.get("router_id"),
+            decision.get("selected_channel_id") or incident.get("internet_channel_id"),
+            decision.get("selected_profile_id") or None,
+            decision.get("policy_id") or None,
+            state,
+            json.dumps([{"state": state, "at": now_utc().isoformat(), "reason": decision.get("reason")}]),
+            json.dumps(sanitize_value(decision)),
+            bool(decision.get("decision_mode") == "dry_run"),
+            bool(decision.get("is_simulation")),
+        ),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="automation_action_create_failed")
+    execute(
+        "update channel_automation_policies set last_active_action_id = %s, last_active_state = %s, updated_at = now() where id = %s",
+        (row["id"], state, decision.get("policy_id")),
+    )
+    audit_log("automation_action_created", "automation_action", str(row["id"]), {"state": state, "scope_key": decision.get("scope_key")})
+    return row
+
+
+def append_automation_state(action_id: str, state: str, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
+    if state not in ACTIVE_AUTOMATION_STATES:
+        raise HTTPException(status_code=500, detail="automation_state_invalid")
+    event = {"state": state, "at": now_utc().isoformat(), **sanitize_value(metadata or {})}
+    row = execute_one(
+        "update automation_actions set previous_state = state, state = %s, "
+        "state_history = state_history || %s::jsonb, updated_at = now(), "
+        "finished_at = case when %s in ('refresh_failed','success_verified','blocked_by_policy','blocked_by_kill_switch','blocked_by_cooldown','blocked_by_attempt_limit','blocked_by_allowlist','blocked_by_ineligible_health_status','rollback_failed','rollback_succeeded') then now() else finished_at end "
+        "where id = %s returning *",
+        (state, json.dumps([event]), state, action_id),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="automation_action_not_found")
+    execute(
+        "update channel_automation_policies set last_active_action_id = %s, last_active_state = %s, updated_at = now() where id = %s",
+        (action_id, state, row.get("policy_id")),
+    )
+    audit_log("automation_action_state_changed", "automation_action", action_id, {"state": state, **(metadata or {})})
+    return row
+
+
+def acquire_automation_lock(router_id: str, channel_id: str, profile_id: str, action_id: str, owner: str = "watchdog") -> dict[str, Any] | None:
+    scope_key = automation_scope_key(router_id, channel_id, profile_id)
+    execute("delete from automation_locks where scope_key = %s and (released_at is not null or expires_at < now())", (scope_key,))
+    return execute_one(
+        "insert into automation_locks(scope_key, router_id, internet_channel_id, vpn_config_id, action_id, owner, expires_at) "
+        "values (%s, %s, %s, %s, %s, %s, now() + (%s::text || ' seconds')::interval) "
+        "on conflict (scope_key) do nothing returning *",
+        (scope_key, router_id, channel_id, profile_id, action_id, owner, ACTIVE_LOCK_TTL_SECONDS),
+    )
+
+
+def release_automation_lock(scope_key: str) -> None:
+    execute("update automation_locks set released_at = now(), updated_at = now() where scope_key = %s and released_at is null", (scope_key,))
+
+
 def evaluate_auto_refresh_decision(incident: dict[str, Any], options: dict[str, Any] | None = None) -> dict[str, Any]:
     options = options or {}
+    source = options.get("source") or incident.get("source") or "watchdog"
+    is_simulation = bool(options.get("is_simulation") or source == "simulation")
     incident_type = normalize_health_status(incident.get("incident_type") or incident.get("health_status"))
     channel_id = str(incident.get("internet_channel_id") or "")
     router_id = str(incident.get("router_id") or "")
     policy = get_channel_policy(channel_id) if channel_id else {**WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": None}
-    channel = query_one("select assigned_vpn_config_id from internet_channels where id = %s", (channel_id,)) if channel_id else None
-    selected_profile_id = str((channel or {}).get("assigned_vpn_config_id") or "")
-    if not router_id and channel_id:
-        router = query_one("select router_id from router_channel_bindings where internet_channel_id = %s and is_primary = true and status = 'active' order by priority asc limit 1", (channel_id,))
-        router_id = str((router or {}).get("router_id") or "")
+    context = automation_context(router_id or None, channel_id or None)
+    selected_profile_id = str(context.get("vpn_config_id") or context.get("assigned_vpn_config_id") or "")
+    router_id = str(router_id or context.get("router_id") or "")
+    context["router_id"] = router_id
+    context["vpn_config_id"] = selected_profile_id
     down_count = active_devices_down_count(channel_id, incident_type) if channel_id else 0
-    attempt_state = decision_attempt_state(policy, channel_id, options) if channel_id else {"attempts_used": 0, "attempts_remaining": 0, "cooldown_active": False, "attempt_limit_active": False}
+    scope_key = automation_scope_key(router_id, channel_id, selected_profile_id)
+    dry_attempt_state = decision_attempt_state(policy, channel_id, options) if channel_id else {"attempts_used": 0, "attempts_remaining": 0, "cooldown_active": False, "attempt_limit_active": False}
+    active_policy_considered = bool(policy.get("mode") == "active" and not is_simulation)
+    active_counter_state = active_attempt_state(policy, scope_key, options) if active_policy_considered and router_id and channel_id and selected_profile_id else {"attempts_used": 0, "attempts_remaining": int(policy.get("max_attempts_per_window") or 0), "cooldown_active": False, "attempt_limit_active": False, "active_enabled_at": policy.get("active_enabled_at")}
+    allowlist = automation_allowlist_state(policy, context)
     eligible = incident_type == "profile_path_failed"
     would_refresh = False
     reason = "health_status_not_eligible"
+    state = "blocked_by_ineligible_health_status"
+    decision_mode = "active" if active_policy_considered else "dry_run"
+    provider_gate_reasons: list[str] = []
+    push_gate_reasons: list[str] = []
+    active_eligible = False
+    auto_push_eligible = False
     if eligible:
         if not policy.get("enabled"):
             reason = "policy_disabled"
+            state = "blocked_by_policy"
         elif not selected_profile_id:
             reason = "access_profile_not_assigned"
+            state = "blocked_by_policy"
         elif not router_id:
             reason = "device_not_selected"
+            state = "blocked_by_policy"
         elif down_count < int(policy.get("min_devices_down") or 1):
             reason = "min_devices_down_not_reached"
-        elif attempt_state["cooldown_active"]:
+            state = "blocked_by_policy"
+        elif active_policy_considered:
+            would_refresh = True
+            if policy.get("kill_switch_enabled", True):
+                provider_gate_reasons.append("blocked_by_kill_switch")
+            if not policy.get("global_automation_enabled"):
+                provider_gate_reasons.append("global_automation_disabled")
+            if policy.get("mode") != "active":
+                provider_gate_reasons.append("active_mode_disabled")
+            if policy.get("dry_run_only", True):
+                provider_gate_reasons.append("dry_run_only")
+            if not policy.get("auto_refresh_allowed"):
+                provider_gate_reasons.append("auto_refresh_not_allowed")
+            if not allowlist["matched"]:
+                provider_gate_reasons.append("blocked_by_allowlist")
+            if active_counter_state["cooldown_active"]:
+                provider_gate_reasons.append("blocked_by_cooldown")
+            if active_counter_state["attempt_limit_active"]:
+                provider_gate_reasons.append("blocked_by_attempt_limit")
+            if not context.get("stealthsurf_account_id"):
+                provider_gate_reasons.append("provider_account_missing")
+            if not context.get("provider_key_secret_id"):
+                provider_gate_reasons.append("provider_api_key_missing")
+            if provider_gate_reasons:
+                reason = provider_gate_reasons[0]
+                if reason == "blocked_by_kill_switch":
+                    state = "blocked_by_kill_switch"
+                elif reason == "blocked_by_allowlist":
+                    state = "blocked_by_allowlist"
+                elif reason == "blocked_by_cooldown":
+                    state = "blocked_by_cooldown"
+                elif reason == "blocked_by_attempt_limit":
+                    state = "blocked_by_attempt_limit"
+                else:
+                    state = "blocked_by_policy"
+            else:
+                active_eligible = True
+                reason = "eligible_for_refresh"
+                state = "eligible_for_refresh"
+                if policy.get("kill_switch_enabled", True):
+                    push_gate_reasons.append("blocked_by_kill_switch")
+                if not policy.get("auto_push_allowed"):
+                    push_gate_reasons.append("auto_push_not_allowed")
+                if policy.get("dry_run_only", True):
+                    push_gate_reasons.append("dry_run_only")
+                if not allowlist["matched"]:
+                    push_gate_reasons.append("blocked_by_allowlist")
+                auto_push_eligible = not push_gate_reasons
+        elif dry_attempt_state["cooldown_active"]:
             reason = "dry_run_would_be_blocked_by_cooldown"
-        elif attempt_state["attempt_limit_active"]:
+            state = "blocked_by_cooldown"
+        elif dry_attempt_state["attempt_limit_active"]:
             reason = "dry_run_would_be_blocked_by_attempt_limit"
+            state = "blocked_by_attempt_limit"
         else:
             would_refresh = True
             reason = "dry_run_only" if policy.get("dry_run_only") else "phase5a_execution_disabled"
-    blocked_by_policy = bool(would_refresh and (policy.get("dry_run_only") or not policy.get("auto_refresh_allowed") or not policy.get("auto_push_allowed") or policy.get("mode") != "active"))
+            state = "blocked_by_policy"
+    blocked_by_policy = bool(
+        (decision_mode == "dry_run" and would_refresh)
+        or (decision_mode == "active" and would_refresh and not active_eligible)
+    )
     return {
         "would_refresh": would_refresh,
         "reason": reason,
+        "state": state,
+        "decision_mode": decision_mode,
         "blocked_by_policy": blocked_by_policy,
-        "cooldown_active": attempt_state["cooldown_active"],
-        "attempt_limit_active": attempt_state["attempt_limit_active"],
-        "attempts_remaining": attempt_state["attempts_remaining"],
-        "attempts_used": attempt_state["attempts_used"],
+        "cooldown_active": active_counter_state["cooldown_active"] if decision_mode == "active" else dry_attempt_state["cooldown_active"],
+        "attempt_limit_active": active_counter_state["attempt_limit_active"] if decision_mode == "active" else dry_attempt_state["attempt_limit_active"],
+        "attempts_remaining": active_counter_state["attempts_remaining"] if decision_mode == "active" else dry_attempt_state["attempts_remaining"],
+        "attempts_used": active_counter_state["attempts_used"] if decision_mode == "active" else dry_attempt_state["attempts_used"],
+        "dry_run_attempts_used": dry_attempt_state["attempts_used"],
+        "active_attempts_used": active_counter_state["attempts_used"],
+        "active_enabled_at": active_counter_state.get("active_enabled_at"),
         "selected_profile_id": selected_profile_id,
         "selected_device_id": router_id,
         "selected_channel_id": channel_id,
+        "policy_id": str(policy.get("id")) if policy.get("id") else None,
+        "scope_key": scope_key,
+        "is_simulation": is_simulation,
+        "active_eligible": active_eligible,
+        "provider_refresh_allowed": active_eligible,
+        "auto_push_eligible": auto_push_eligible,
+        "provider_gate_reasons": provider_gate_reasons,
+        "auto_push_gate_reasons": push_gate_reasons,
+        "allowlist_matched": allowlist["matched"],
+        "allowlist_mismatches": allowlist["mismatches"],
         "actual_refresh_executed": False,
         "actual_push_executed": False,
         "dry_run_only": bool(policy.get("dry_run_only")),
+        "global_automation_enabled": bool(policy.get("global_automation_enabled")),
+        "kill_switch_enabled": bool(policy.get("kill_switch_enabled", True)),
         "auto_refresh_allowed": bool(policy.get("auto_refresh_allowed")),
         "auto_push_allowed": bool(policy.get("auto_push_allowed")),
     }
@@ -1104,8 +1458,8 @@ def evaluate_auto_refresh_decision(incident: dict[str, Any], options: dict[str, 
 def record_decision(incident: dict[str, Any], decision: dict[str, Any], source: str) -> dict[str, Any] | None:
     row = execute_one(
         "insert into automation_decisions(incident_id, router_id, internet_channel_id, vpn_config_id, decision_json, would_refresh, "
-        "blocked_by_policy, cooldown_active, attempt_limit_active, actual_refresh_executed, actual_push_executed, reason, source) "
-        "values (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, false, false, %s, %s) returning *",
+        "blocked_by_policy, cooldown_active, attempt_limit_active, actual_refresh_executed, actual_push_executed, reason, source, decision_mode, scope_key) "
+        "values (%s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, false, false, %s, %s, %s, %s) returning *",
         (
             incident.get("id"),
             incident.get("router_id"),
@@ -1118,17 +1472,20 @@ def record_decision(incident: dict[str, Any], decision: dict[str, Any], source: 
             bool(decision.get("attempt_limit_active")),
             decision.get("reason"),
             source,
+            decision.get("decision_mode") or "dry_run",
+            decision.get("scope_key"),
         ),
     )
-    audit_log("dry_run_decision_evaluated", "incident", str(incident.get("id")), decision)
+    mode = decision.get("decision_mode") or "dry_run"
+    audit_log(f"{mode}_decision_evaluated", "incident", str(incident.get("id")), decision)
     if decision.get("would_refresh"):
-        audit_log("dry_run_would_refresh", "incident", str(incident.get("id")), decision)
+        audit_log(f"{mode}_would_refresh", "incident", str(incident.get("id")), decision)
     if decision.get("blocked_by_policy"):
-        audit_log("dry_run_blocked_by_policy", "incident", str(incident.get("id")), decision)
+        audit_log(f"{mode}_blocked_by_policy", "incident", str(incident.get("id")), decision)
     if decision.get("cooldown_active"):
-        audit_log("dry_run_blocked_by_cooldown", "incident", str(incident.get("id")), decision)
+        audit_log(f"{mode}_blocked_by_cooldown", "incident", str(incident.get("id")), decision)
     if decision.get("attempt_limit_active"):
-        audit_log("dry_run_blocked_by_attempt_limit", "incident", str(incident.get("id")), decision)
+        audit_log(f"{mode}_blocked_by_attempt_limit", "incident", str(incident.get("id")), decision)
     return row
 
 
@@ -1144,6 +1501,103 @@ def create_incident_task(incident: dict[str, Any], decision: dict[str, Any], sou
             json.dumps(sanitize_value(decision)),
         ),
     )
+
+
+def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, Any], decision_row: dict[str, Any] | None, source: str) -> dict[str, Any] | None:
+    if decision.get("decision_mode") != "active" or not decision.get("would_refresh") or decision.get("is_simulation"):
+        return None
+    action = create_automation_action(incident, decision)
+    if decision_row:
+        execute("update automation_decisions set active_action_id = %s where id = %s", (action["id"], decision_row["id"]))
+    if not decision.get("active_eligible"):
+        append_automation_state(str(action["id"]), decision.get("state") or "blocked_by_policy", {"reason": decision.get("reason")})
+        return action
+    router_id = str(decision.get("selected_device_id"))
+    channel_id = str(decision.get("selected_channel_id"))
+    profile_id = str(decision.get("selected_profile_id"))
+    scope_key = str(decision.get("scope_key") or automation_scope_key(router_id, channel_id, profile_id))
+    append_automation_state(str(action["id"]), "eligible_for_refresh", {"scope_key": scope_key})
+    lock = acquire_automation_lock(router_id, channel_id, profile_id, str(action["id"]), source)
+    if not lock:
+        append_automation_state(str(action["id"]), "blocked_by_policy", {"reason": "active_lock_already_held", "scope_key": scope_key})
+        return action
+    refresh_started = False
+    try:
+        append_automation_state(str(action["id"]), "refresh_started", {"scope_key": scope_key})
+        refresh_started = True
+        execute("update automation_actions set actual_refresh_executed = true, refresh_started_at = now(), updated_at = now() where id = %s", (action["id"],))
+        if decision_row:
+            execute("update automation_decisions set actual_refresh_executed = true where id = %s", (decision_row["id"],))
+        profile = get_access_profile_refresh_context(profile_id)
+        refreshed, provider_status_code = provider_refresh_profile(profile)
+        updated = store_refreshed_access_profile(profile, refreshed, provider_status_code)
+        provider_result = {
+            "status": "success",
+            "provider_status_code": provider_status_code,
+            "old_config_version": int(profile.get("config_version") or 1),
+            "new_config_version": updated.get("config_version"),
+            "masked_url": updated.get("connection_url_masked"),
+        }
+        execute(
+            "update automation_actions set provider_result_json = %s::jsonb, refresh_finished_at = now(), updated_at = now() where id = %s",
+            (json.dumps(sanitize_value(provider_result)), action["id"]),
+        )
+        execute(
+            "update channel_automation_policies set last_provider_refresh_result = %s::jsonb, updated_at = now() where id = %s",
+            (json.dumps(sanitize_value(provider_result)), decision.get("policy_id")),
+        )
+        append_automation_state(str(action["id"]), "refresh_succeeded", provider_result)
+        audit_log("active_profile_refresh_success", "automation_action", str(action["id"]), {"profile_id": profile_id, **provider_result})
+        if not decision.get("auto_push_eligible"):
+            push_result = {"status": "blocked_by_policy", "provider_refresh_only": True, "auto_push_gate_reasons": decision.get("auto_push_gate_reasons")}
+            execute("update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), action["id"]))
+            execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), decision.get("policy_id")))
+            release_automation_lock(scope_key)
+            append_automation_state(str(action["id"]), "blocked_by_policy", push_result)
+            return query_one("select * from automation_actions where id = %s", (action["id"],))
+        readiness = router_apply_readiness(router_id)
+        if not readiness["enabled"]:
+            push_result = {"status": "blocked", "reasons": readiness["reasons"]}
+            execute("update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), action["id"]))
+            execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), decision.get("policy_id")))
+            release_automation_lock(scope_key)
+            append_automation_state(str(action["id"]), "push_failed", push_result)
+            return query_one("select * from automation_actions where id = %s", (action["id"],))
+        context = get_router_apply_context(router_id)
+        command_payload = {
+            "podkop_url_field": context.get("podkop_url_field"),
+            "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+            "url_secret_id": str(updated.get("connection_url_secret_id")),
+            "rollback_on_fail": True,
+            "vpn_config_id": profile_id,
+            "automation_action_id": str(action["id"]),
+            "auto_refresh_profile_id": profile_id,
+            "masked_vpn_url": updated.get("connection_url_masked"),
+            "config_version": updated.get("config_version"),
+        }
+        command = create_router_command(router_id, "apply_connection_url", command_payload, channel_id, updated.get("config_version"))
+        push_result = {"status": "queued", "command_id": str(command["id"]), "config_version": updated.get("config_version")}
+        execute(
+            "update automation_actions set actual_push_executed = true, push_command_id = %s, push_result_json = %s::jsonb, push_started_at = now(), updated_at = now() where id = %s",
+            (command["id"], json.dumps(sanitize_value(push_result)), action["id"]),
+        )
+        if decision_row:
+            execute("update automation_decisions set actual_push_executed = true where id = %s", (decision_row["id"],))
+        execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), decision.get("policy_id")))
+        append_automation_state(str(action["id"]), "push_started", push_result)
+        audit_log("active_profile_push_queued", "automation_action", str(action["id"]), {"profile_id": profile_id, "router_id": router_id, **push_result})
+        return query_one("select * from automation_actions where id = %s", (action["id"],))
+    except HTTPException as exc:
+        error_result = {"status": "failed", "reason": str(exc.detail)}
+        execute(
+            "update automation_actions set provider_result_json = case when %s then %s::jsonb else provider_result_json end, error_message = %s, refresh_finished_at = case when %s then now() else refresh_finished_at end, updated_at = now() where id = %s",
+            (refresh_started, json.dumps(sanitize_value(error_result)), str(exc.detail), refresh_started, action["id"]),
+        )
+        execute("update channel_automation_policies set last_provider_refresh_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(error_result)), decision.get("policy_id")))
+        release_automation_lock(scope_key)
+        append_automation_state(str(action["id"]), "refresh_failed", error_result)
+        audit_log("active_profile_refresh_failed", "automation_action", str(action["id"]), error_result)
+        return query_one("select * from automation_actions where id = %s", (action["id"],))
 
 
 def incident_title(incident_type: str) -> str:
@@ -1233,12 +1687,18 @@ def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: di
         audit_log("incident_created", "incident", str(incident["id"]), {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident_type, "source": source})
     if not incident:
         raise HTTPException(status_code=500, detail="incident_write_failed")
-    decision = evaluate_auto_refresh_decision(incident, options)
-    record_decision(incident, decision, source)
-    task = create_incident_task(incident, decision, source)
+    decision_options = {**(options or {}), "source": source, "is_simulation": source == "simulation"}
+    decision = evaluate_auto_refresh_decision(incident, decision_options)
+    decision_row = record_decision(incident, decision, source)
+    action = execute_active_auto_refresh(incident, decision, decision_row, source)
+    if action:
+        decision["active_action_id"] = str(action["id"])
+        decision["actual_refresh_executed"] = bool(action.get("actual_refresh_executed"))
+        decision["actual_push_executed"] = bool(action.get("actual_push_executed"))
+    task = create_incident_task(incident, decision, source) if decision.get("decision_mode") == "dry_run" else None
     execute("update incidents set dry_run_decision = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(decision)), incident["id"]))
     record_watchdog_router_state(router_id, payload, str(incident["id"]), decision)
-    return {"status": "ok", "incident": sanitize_value(incident), "decision": decision, "task": sanitize_value(task) if task else None}
+    return {"status": "ok", "incident": sanitize_value(incident), "decision": decision, "task": sanitize_value(task) if task else None, "action": sanitize_value(action) if action else None}
 
 
 @app.get("/api/clients")
@@ -1330,7 +1790,12 @@ def list_channels(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, A
         "coalesce(cap.cooldown_seconds, 300) automation_cooldown_seconds, coalesce(cap.max_attempts_per_window, 3) automation_max_attempts_per_window, "
         "coalesce(cap.attempt_window_seconds, 900) automation_attempt_window_seconds, coalesce(cap.min_devices_down, 1) automation_min_devices_down, "
         "coalesce(cap.auto_refresh_allowed, false) automation_auto_refresh_allowed, coalesce(cap.auto_push_allowed, false) automation_auto_push_allowed, "
-        "coalesce(cap.dry_run_only, true) automation_dry_run_only, "
+        "coalesce(cap.dry_run_only, true) automation_dry_run_only, coalesce(cap.global_automation_enabled, false) automation_global_enabled, "
+        "coalesce(cap.kill_switch_enabled, true) automation_kill_switch_enabled, cap.allowed_client_ids automation_allowed_client_ids, "
+        "cap.allowed_site_ids automation_allowed_site_ids, cap.allowed_router_ids automation_allowed_router_ids, cap.allowed_channel_ids automation_allowed_channel_ids, "
+        "cap.allowed_profile_ids automation_allowed_profile_ids, cap.active_enabled_at automation_active_enabled_at, cap.last_active_action_id automation_last_active_action_id, "
+        "cap.last_active_state automation_last_active_state, cap.last_provider_refresh_result automation_last_provider_refresh_result, "
+        "cap.last_push_result automation_last_push_result, cap.last_rollback_result automation_last_rollback_result, "
         "(select count(*) from router_channel_bindings rcb where rcb.internet_channel_id = ic.id) routers_count "
         "from internet_channels ic "
         "left join clients c on c.id = ic.client_id "
@@ -1398,6 +1863,37 @@ def get_channel_automation_policy(channel_id: str, _: dict[str, Any] = Depends(r
 @app.patch("/api/internet-channels/{channel_id}/automation-policy")
 def patch_channel_automation_policy(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     return update_channel_policy(channel_id, payload, user, request)
+
+
+def automation_status_for_channel(channel_id: str) -> dict[str, Any]:
+    policy = get_channel_policy(channel_id)
+    context = automation_context(None, channel_id)
+    router_id = str(context.get("router_id") or "")
+    profile_id = str(context.get("vpn_config_id") or context.get("assigned_vpn_config_id") or "")
+    scope_key = automation_scope_key(router_id, channel_id, profile_id)
+    dry_state = decision_attempt_state(policy, channel_id) if channel_id else {}
+    active_state = active_attempt_state(policy, scope_key) if router_id and profile_id else {}
+    lock = query_one("select * from automation_locks where scope_key = %s and released_at is null and expires_at > now()", (scope_key,))
+    actions = query_all(
+        "select * from automation_actions where internet_channel_id = %s order by created_at desc limit 20",
+        (channel_id,),
+    )
+    return sanitize_value(
+        {
+            "policy": policy,
+            "context": context,
+            "scope_key": scope_key,
+            "dry_run_counters": dry_state,
+            "active_counters": active_state,
+            "active_lock": lock,
+            "recent_actions": actions,
+        }
+    )
+
+
+@app.get("/api/internet-channels/{channel_id}/automation-status")
+def get_channel_automation_status(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return automation_status_for_channel(channel_id)
 
 
 @app.post("/api/internet-channels/{channel_id}/simulate-watchdog")
@@ -1932,11 +2428,63 @@ async def router_incident_report(request: Request) -> dict[str, Any]:
         return result
     audit_log("watchdog_health_failure", "router", str(router["id"]), {"internet_channel_id": str(channel_id or ""), "health_status": status_value, "failed_seconds": failed_seconds})
     record_watchdog_router_state(str(router["id"]), {**payload, "health_status": status_value})
-    if not policy.get("enabled") or policy.get("mode") != "dry_run" or not policy.get("dry_run_only"):
+    if not policy.get("enabled") or policy.get("mode") not in {"dry_run", "active"}:
         return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "policy_disabled"}
     if failed_seconds < int(policy.get("fail_threshold_seconds") or 30):
         return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "threshold_not_reached"}
     return upsert_watchdog_incident(str(router["id"]), str(channel_id) if channel_id else None, {**payload, "health_status": status_value, "incident_type": status_value}, "watchdog")
+
+
+def handle_automation_command_result(command: dict[str, Any], router_id: str, status_value: str, payload: dict[str, Any], command_status: str) -> None:
+    command_payload = command.get("payload_json") or {}
+    action_id = command_payload.get("automation_action_id")
+    if not action_id:
+        return
+    action = query_one("select * from automation_actions where id = %s", (action_id,))
+    if not action:
+        return
+    channel_id = str(action.get("internet_channel_id") or command.get("internet_channel_id") or "")
+    profile_id = str(action.get("vpn_config_id") or command_payload.get("vpn_config_id") or "")
+    scope_key = automation_scope_key(router_id, channel_id, profile_id)
+    result = sanitize_value({key: value for key, value in payload.items() if key not in {"router_token", "agent_token"}})
+    if status_value in APPLY_SUCCESS_STATUSES:
+        execute("update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), action_id))
+        execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(result), action.get("policy_id")))
+        append_automation_state(str(action_id), "push_succeeded", {"command_id": str(command["id"]), "status": status_value})
+        append_automation_state(str(action_id), "healthcheck_started", {"command_id": str(command["id"]), "health_status": payload.get("health_status") or status_value})
+        append_automation_state(str(action_id), "success_verified", {"command_id": str(command["id"]), "health_status": payload.get("health_status") or status_value})
+        release_automation_lock(scope_key)
+    elif status_value == "failed_rolled_back":
+        execute("update automation_actions set push_result_json = %s::jsonb, rollback_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), json.dumps(result), action_id))
+        execute("update channel_automation_policies set last_push_result = %s::jsonb, last_rollback_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(result), json.dumps(result), action.get("policy_id")))
+        append_automation_state(str(action_id), "push_failed", {"command_id": str(command["id"]), "status": status_value})
+        append_automation_state(str(action_id), "rollback_started", {"command_id": str(command["id"]), "status": status_value})
+        append_automation_state(str(action_id), "rollback_succeeded", {"command_id": str(command["id"]), "status": status_value})
+        release_automation_lock(scope_key)
+    elif status_value == "rollback_failed":
+        execute("update automation_actions set push_result_json = %s::jsonb, rollback_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), json.dumps(result), action_id))
+        execute(
+            "update channel_automation_policies set kill_switch_enabled = true, global_automation_enabled = false, auto_refresh_allowed = false, auto_push_allowed = false, "
+            "last_push_result = %s::jsonb, last_rollback_result = %s::jsonb, updated_at = now() where id = %s",
+            (json.dumps(result), json.dumps(result), action.get("policy_id")),
+        )
+        append_automation_state(str(action_id), "push_failed", {"command_id": str(command["id"]), "status": status_value})
+        append_automation_state(str(action_id), "rollback_started", {"command_id": str(command["id"]), "status": status_value})
+        append_automation_state(str(action_id), "rollback_failed", {"command_id": str(command["id"]), "status": status_value})
+        execute(
+            "insert into incidents(router_id, internet_channel_id, incident_type, severity, status, title, details, updated_at) "
+            "values (%s, %s, 'automation_rollback_failed', 'critical', 'open', 'Автоматический rollback не завершён', %s::jsonb, now())",
+            (router_id, channel_id or None, json.dumps(sanitize_value({"automation_action_id": str(action_id), "command_id": str(command["id"]), "profile_id": profile_id}))),
+        )
+        audit_log("active_automation_kill_switch_enabled", "automation_action", str(action_id), {"reason": "rollback_failed", "command_id": str(command["id"])})
+        release_automation_lock(scope_key)
+    elif command_status == "failed":
+        execute("update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), action_id))
+        execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(result), action.get("policy_id")))
+        append_automation_state(str(action_id), "push_failed", {"command_id": str(command["id"]), "status": status_value})
+        if status_value == "healthcheck_failed":
+            append_automation_state(str(action_id), "healthcheck_failed", {"command_id": str(command["id"]), "status": status_value})
+        release_automation_lock(scope_key)
 
 
 @app.post("/api/router/command-result")
@@ -2027,6 +2575,7 @@ async def router_command_result(request: Request) -> dict[str, str]:
         else:
             event = "router_command_result"
     audit_log(event, "router", str(router_id), {"command_id": str(command_id), "status": status_value, "backup_path": backup_path, "health_status": payload.get("health_status")})
+    handle_automation_command_result(command, str(router_id), str(status_value), payload, command_status)
     manual_refresh_profile_id = (command.get("payload_json") or {}).get("manual_refresh_profile_id")
     if manual_refresh_profile_id:
         if status_value in APPLY_SUCCESS_STATUSES:
@@ -2297,6 +2846,39 @@ def get_access_profile_refresh_context(profile_id: str) -> dict[str, Any]:
     return row
 
 
+def store_refreshed_access_profile(profile: dict[str, Any], refreshed: dict[str, Any], provider_status_code: int) -> dict[str, Any]:
+    new_url = refreshed.get("connection_url") or ""
+    if not is_allowed_vpn_url(new_url):
+        raise HTTPException(status_code=502, detail="provider_refresh_url_scheme_not_allowed")
+    secret_row = update_secret(str(profile["connection_url_secret_id"]), new_url) if profile.get("connection_url_secret_id") else create_secret("vpn_connection_url", new_url)
+    old_version = int(profile.get("config_version") or 1)
+    new_version = old_version + 1
+    expires_at = datetime.fromtimestamp(refreshed["expires_at"], UTC) if refreshed.get("expires_at") else profile.get("expires_at")
+    metadata = safe_provider_metadata(refreshed, provider_status_code)
+    updated = execute_one(
+        "update vpn_configs set connection_url_secret_id = %s, connection_url_masked = %s, "
+        "protocol = coalesce(%s, protocol), location_id = coalesce(%s, location_id), server_id = coalesce(%s, server_id), "
+        "expires_at = %s, is_online = coalesce(%s, is_online), config_version = %s, synced_external_change = false, "
+        "last_external_change_at = now(), last_refreshed_at = now(), provider_refresh_status = 'success', "
+        "provider_refresh_metadata = %s::jsonb, last_synced_at = now(), updated_at = now() where id = %s returning *",
+        (
+            secret_row["id"],
+            secret_row["masked_value"],
+            refreshed.get("protocol"),
+            str(refreshed.get("location_id")) if refreshed.get("location_id") is not None else None,
+            str(refreshed.get("server_id")) if refreshed.get("server_id") is not None else None,
+            expires_at,
+            refreshed.get("is_online"),
+            new_version,
+            json.dumps(metadata),
+            profile["id"],
+        ),
+    )
+    if not updated:
+        raise HTTPException(status_code=500, detail="access_profile_update_failed")
+    return updated
+
+
 def assigned_channels_for_profile(profile_id: str) -> list[dict[str, Any]]:
     return query_all(
         "select ic.*, c.name client_name, s.name site_name, "
@@ -2351,34 +2933,9 @@ def manual_refresh_access_profile(request: Request, profile_id: str, payload: di
     audit_log("manual_profile_refresh_provider_call_started", "vpn_config", profile_id, {"provider_config_id": profile.get("stealthsurf_config_id") or profile.get("external_config_id")}, str(user["id"]), request.client.host if request.client else None)
     try:
         refreshed, provider_status_code = provider_refresh_profile(profile)
-        new_url = refreshed.get("connection_url") or ""
-        if not is_allowed_vpn_url(new_url):
-            raise HTTPException(status_code=502, detail="provider_refresh_url_scheme_not_allowed")
-        secret_row = update_secret(str(profile["connection_url_secret_id"]), new_url) if profile.get("connection_url_secret_id") else create_secret("vpn_connection_url", new_url)
         old_version = int(profile.get("config_version") or 1)
-        new_version = old_version + 1
-        expires_at = datetime.fromtimestamp(refreshed["expires_at"], UTC) if refreshed.get("expires_at") else profile.get("expires_at")
-        metadata = safe_provider_metadata(refreshed, provider_status_code)
-        updated = execute_one(
-            "update vpn_configs set connection_url_secret_id = %s, connection_url_masked = %s, "
-            "protocol = coalesce(%s, protocol), location_id = coalesce(%s, location_id), server_id = coalesce(%s, server_id), "
-            "expires_at = %s, is_online = coalesce(%s, is_online), config_version = %s, synced_external_change = false, "
-            "last_external_change_at = now(), last_refreshed_at = now(), provider_refresh_status = 'success', "
-            "provider_refresh_metadata = %s::jsonb, last_synced_at = now(), updated_at = now() where id = %s returning *",
-            (
-                secret_row["id"],
-                secret_row["masked_value"],
-                refreshed.get("protocol"),
-                str(refreshed.get("location_id")) if refreshed.get("location_id") is not None else None,
-                str(refreshed.get("server_id")) if refreshed.get("server_id") is not None else None,
-                expires_at,
-                refreshed.get("is_online"),
-                new_version,
-                json.dumps(metadata),
-                profile_id,
-            ),
-        )
-        audit_log("manual_profile_refresh_success", "vpn_config", profile_id, {"old_config_version": old_version, "new_config_version": new_version, "masked_url": secret_row["masked_value"], "provider_status_code": provider_status_code}, str(user["id"]), request.client.host if request.client else None)
+        updated = store_refreshed_access_profile(profile, refreshed, provider_status_code)
+        audit_log("manual_profile_refresh_success", "vpn_config", profile_id, {"old_config_version": old_version, "new_config_version": updated.get("config_version"), "masked_url": updated.get("connection_url_masked"), "provider_status_code": provider_status_code}, str(user["id"]), request.client.host if request.client else None)
     except HTTPException as exc:
         execute("update vpn_configs set provider_refresh_status = %s, provider_refresh_metadata = %s::jsonb, updated_at = now() where id = %s", (str(exc.detail), json.dumps({"error": str(exc.detail)}), profile_id))
         audit_log("manual_profile_refresh_failed", "vpn_config", profile_id, {"reason": str(exc.detail), "old_config_version": profile.get("config_version"), "masked_url": profile.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
@@ -2707,6 +3264,11 @@ def get_neutral_channel_automation_policy(channel_id: str, user: dict[str, Any] 
 @app.patch("/api/channels/{channel_id}/automation-policy")
 def patch_neutral_channel_automation_policy(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     return patch_channel_automation_policy(request, channel_id, payload, user)
+
+
+@app.get("/api/channels/{channel_id}/automation-status")
+def get_neutral_channel_automation_status(channel_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return get_channel_automation_status(channel_id, user)
 
 
 @app.post("/api/channels/{channel_id}/simulate-watchdog")

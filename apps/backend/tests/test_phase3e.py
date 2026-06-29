@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import app.cli as cli
 import app.main as main
 from app.main import app, mask_secret, sanitize_value, validate_password_strength
 from app.cli import build_parser
@@ -161,7 +162,7 @@ def test_phase5a_policy_blocks_actual_automation():
     current = {**main.WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": "00000000-0000-0000-0000-000000000001"}
     with pytest.raises(main.HTTPException) as exc:
         main.policy_update_from_payload(current, {"enabled": True, "auto_refresh_allowed": True})
-    assert exc.value.detail == "phase5a_actual_automation_disabled"
+    assert exc.value.detail == "phase5b_dangerous_automation_confirmation_required"
 
 
 def test_phase5a_dry_run_decision_would_refresh_but_does_not_execute(monkeypatch):
@@ -217,3 +218,232 @@ def test_phase5a_decision_simulates_cooldown_and_attempt_limit(monkeypatch):
     assert limited["attempt_limit_active"] is True
     assert limited["would_refresh"] is False
     assert limited["reason"] == "dry_run_would_be_blocked_by_attempt_limit"
+
+
+def phase5b_policy(**overrides):
+    client_id = "00000000-0000-0000-0000-000000000301"
+    site_id = "00000000-0000-0000-0000-000000000302"
+    router_id = "00000000-0000-0000-0000-000000000303"
+    channel_id = "00000000-0000-0000-0000-000000000304"
+    profile_id = "00000000-0000-0000-0000-000000000305"
+    policy = {
+        **main.WATCHDOG_POLICY_DEFAULTS,
+        "id": "00000000-0000-0000-0000-000000000306",
+        "internet_channel_id": channel_id,
+        "enabled": True,
+        "mode": "active",
+        "global_automation_enabled": True,
+        "kill_switch_enabled": False,
+        "auto_refresh_allowed": True,
+        "auto_push_allowed": False,
+        "dry_run_only": False,
+        "active_enabled_at": main.now_utc(),
+        "allowed_client_ids": [client_id],
+        "allowed_site_ids": [site_id],
+        "allowed_router_ids": [router_id],
+        "allowed_channel_ids": [channel_id],
+        "allowed_profile_ids": [profile_id],
+    }
+    policy.update(overrides)
+    context = {
+        "client_id": client_id,
+        "site_id": site_id,
+        "router_id": router_id,
+        "internet_channel_id": channel_id,
+        "assigned_vpn_config_id": profile_id,
+        "vpn_config_id": profile_id,
+        "stealthsurf_account_id": "00000000-0000-0000-0000-000000000307",
+        "provider_key_secret_id": "00000000-0000-0000-0000-000000000308",
+    }
+    return policy, context
+
+
+def install_phase5b_eval(monkeypatch, policy, context, active_state=None):
+    monkeypatch.setattr(main, "get_channel_policy", lambda _channel_id, create=True: policy)
+    monkeypatch.setattr(main, "automation_context", lambda _router_id, _channel_id, _profile_id=None: context)
+    monkeypatch.setattr(main, "active_devices_down_count", lambda *_args: 1)
+    monkeypatch.setattr(main, "decision_attempt_state", lambda *_args, **_kwargs: {"attempts_used": 0, "attempts_remaining": 3, "cooldown_active": False, "attempt_limit_active": False})
+    monkeypatch.setattr(
+        main,
+        "active_attempt_state",
+        lambda *_args, **_kwargs: active_state or {"attempts_used": 0, "attempts_remaining": 3, "cooldown_active": False, "attempt_limit_active": False, "active_enabled_at": policy.get("active_enabled_at")},
+    )
+
+
+def test_phase5b_policy_allows_active_only_with_confirmation():
+    current = {**main.WATCHDOG_POLICY_DEFAULTS, "internet_channel_id": "00000000-0000-0000-0000-000000000401"}
+    data = main.policy_update_from_payload(
+        current,
+        {
+            "enabled": True,
+            "mode": "active",
+            "global_automation_enabled": True,
+            "auto_refresh_allowed": True,
+            "dry_run_only": False,
+            "kill_switch_enabled": False,
+            "confirm_dangerous_change": main.ACTIVE_AUTOMATION_CONFIRMATION,
+        },
+    )
+    assert data["mode"] == "active"
+    assert data["auto_refresh_allowed"] is True
+    assert data["dry_run_only"] is False
+
+
+def test_phase5b_kill_switch_blocks_active_refresh(monkeypatch):
+    policy, context = phase5b_policy(kill_switch_enabled=True)
+    install_phase5b_eval(monkeypatch, policy, context)
+    decision = main.evaluate_auto_refresh_decision({"incident_type": "profile_path_failed", "internet_channel_id": context["internet_channel_id"], "router_id": context["router_id"]})
+    assert decision["decision_mode"] == "active"
+    assert decision["would_refresh"] is True
+    assert decision["active_eligible"] is False
+    assert decision["state"] == "blocked_by_kill_switch"
+    assert decision["actual_refresh_executed"] is False
+
+
+def test_phase5b_allowlist_mismatch_blocks_active_refresh(monkeypatch):
+    policy, context = phase5b_policy(allowed_router_ids=["00000000-0000-0000-0000-000000000999"])
+    install_phase5b_eval(monkeypatch, policy, context)
+    decision = main.evaluate_auto_refresh_decision({"incident_type": "profile_path_failed", "internet_channel_id": context["internet_channel_id"], "router_id": context["router_id"]})
+    assert decision["active_eligible"] is False
+    assert decision["state"] == "blocked_by_allowlist"
+    assert "allowed_router_ids" in decision["allowlist_mismatches"]
+
+
+def test_phase5b_provider_refresh_allowed_while_auto_push_blocked(monkeypatch):
+    policy, context = phase5b_policy(auto_push_allowed=False)
+    install_phase5b_eval(monkeypatch, policy, context)
+    decision = main.evaluate_auto_refresh_decision({"incident_type": "profile_path_failed", "internet_channel_id": context["internet_channel_id"], "router_id": context["router_id"]})
+    assert decision["active_eligible"] is True
+    assert decision["provider_refresh_allowed"] is True
+    assert decision["auto_push_eligible"] is False
+    assert decision["auto_push_gate_reasons"] == ["auto_push_not_allowed"]
+
+
+def test_phase5b_refresh_without_push_not_marked_success_verified(monkeypatch):
+    action = {"id": "00000000-0000-0000-0000-000000000601", "actual_refresh_executed": False, "actual_push_executed": False}
+    states = []
+    executes = []
+
+    monkeypatch.setattr(main, "create_automation_action", lambda *_args, **_kwargs: action)
+    monkeypatch.setattr(main, "append_automation_state", lambda _action_id, state, metadata=None: states.append(state) or {**action, "state": state})
+    monkeypatch.setattr(main, "acquire_automation_lock", lambda *_args, **_kwargs: {"id": "lock"})
+    monkeypatch.setattr(main, "release_automation_lock", lambda _scope_key: None)
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executes.append((sql, params)))
+    monkeypatch.setattr(main, "get_access_profile_refresh_context", lambda _profile_id: {"id": "00000000-0000-0000-0000-000000000305", "config_version": 2, "connection_url_secret_id": "00000000-0000-0000-0000-000000000602"})
+    monkeypatch.setattr(main, "provider_refresh_profile", lambda _profile: ({"connection_url": "vless" + "://" + "new-redacted-test", "id": "provider", "protocol": "profile"}, 200))
+    monkeypatch.setattr(main, "store_refreshed_access_profile", lambda _profile, _refreshed, _status: {"config_version": 3, "connection_url_masked": "vless://*** len=25", "connection_url_secret_id": "00000000-0000-0000-0000-000000000602"})
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {**action, "state": states[-1] if states else "observed_failure"})
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "create_router_command", lambda *args, **kwargs: pytest.fail("router command should not be created when auto-push is blocked"))
+
+    decision = {
+        "decision_mode": "active",
+        "would_refresh": True,
+        "is_simulation": False,
+        "active_eligible": True,
+        "auto_push_eligible": False,
+        "auto_push_gate_reasons": ["auto_push_not_allowed"],
+        "selected_device_id": "00000000-0000-0000-0000-000000000303",
+        "selected_channel_id": "00000000-0000-0000-0000-000000000304",
+        "selected_profile_id": "00000000-0000-0000-0000-000000000305",
+        "policy_id": "00000000-0000-0000-0000-000000000306",
+        "scope_key": "router=00000000-0000-0000-0000-000000000303|channel=00000000-0000-0000-0000-000000000304|profile=00000000-0000-0000-0000-000000000305",
+    }
+    result = main.execute_active_auto_refresh({"id": "00000000-0000-0000-0000-000000000603"}, decision, {"id": "00000000-0000-0000-0000-000000000604"}, "watchdog")
+    assert result["state"] == "blocked_by_policy"
+    assert "refresh_succeeded" in states
+    assert "blocked_by_policy" in states
+    assert "success_verified" not in states
+    assert any(params and "blocked_by_policy" in str(params) for _sql, params in executes)
+
+
+def test_phase5b_dry_run_attempts_do_not_count_as_active(monkeypatch):
+    policy, context = phase5b_policy()
+    active_state = {"attempts_used": 0, "attempts_remaining": 3, "cooldown_active": False, "attempt_limit_active": False, "active_enabled_at": policy.get("active_enabled_at")}
+    install_phase5b_eval(monkeypatch, policy, context, active_state)
+    decision = main.evaluate_auto_refresh_decision({"incident_type": "profile_path_failed", "internet_channel_id": context["internet_channel_id"], "router_id": context["router_id"]})
+    assert decision["active_attempts_used"] == 0
+    assert decision["active_eligible"] is True
+
+
+def test_phase5b_ineligible_health_status_blocks_active_refresh(monkeypatch):
+    policy, context = phase5b_policy()
+    install_phase5b_eval(monkeypatch, policy, context)
+    decision = main.evaluate_auto_refresh_decision({"incident_type": "wan_down", "internet_channel_id": context["internet_channel_id"], "router_id": context["router_id"]})
+    assert decision["would_refresh"] is False
+    assert decision["state"] == "blocked_by_ineligible_health_status"
+    assert decision["actual_refresh_executed"] is False
+
+
+def test_phase5b_cli_parser_danger_flag():
+    args = build_parser().parse_args([
+        "automation-configure-active",
+        "--channel-id",
+        "00000000-0000-0000-0000-000000000304",
+        f"--{main.ACTIVE_AUTOMATION_CONFIRMATION}",
+    ])
+    assert args.i_understand_this_can_change_customer_access is True
+
+
+def test_phase5b_cli_dangerous_action_without_confirmation_rejected():
+    args = build_parser().parse_args(["automation-configure-active", "--channel-id", "00000000-0000-0000-0000-000000000304"])
+    with pytest.raises(SystemExit) as exc:
+        cli.automation_configure_active(args)
+    assert exc.value.code == 2
+
+
+def test_phase5b_cli_confirmation_alone_keeps_kill_switch(monkeypatch):
+    captured = {}
+
+    def fake_update_channel_policy(channel_id, payload, user, request):
+        captured.update({"channel_id": channel_id, "payload": payload})
+        return {"id": "policy", **payload}
+
+    monkeypatch.setattr(cli, "update_channel_policy", fake_update_channel_policy)
+    args = build_parser().parse_args([
+        "automation-configure-active",
+        "--channel-id",
+        "00000000-0000-0000-0000-000000000304",
+        f"--{main.ACTIVE_AUTOMATION_CONFIRMATION}",
+    ])
+    cli.automation_configure_active(args)
+    assert captured["payload"]["kill_switch_enabled"] is True
+
+
+def test_phase5b_cli_kill_switch_disable_requires_separate_flag(monkeypatch):
+    monkeypatch.setattr(cli, "get_channel_policy", lambda _channel_id: {"id": "policy"})
+    args = build_parser().parse_args([
+        "automation-kill-switch",
+        "--channel-id",
+        "00000000-0000-0000-0000-000000000304",
+        "--off",
+        f"--{main.ACTIVE_AUTOMATION_CONFIRMATION}",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cli.automation_kill_switch(args)
+    assert exc.value.code == 2
+
+
+def test_phase5b_cli_kill_switch_disable_with_both_flags(monkeypatch):
+    updates = []
+    monkeypatch.setattr(cli, "get_channel_policy", lambda _channel_id: {"id": "policy"})
+    monkeypatch.setattr(cli, "execute", lambda sql, params=(): updates.append((sql, params)))
+    monkeypatch.setattr(cli, "audit_log", lambda *args, **kwargs: None)
+    args = build_parser().parse_args([
+        "automation-kill-switch",
+        "--channel-id",
+        "00000000-0000-0000-0000-000000000304",
+        "--off",
+        "--disable-kill-switch",
+        f"--{main.ACTIVE_AUTOMATION_CONFIRMATION}",
+    ])
+    cli.automation_kill_switch(args)
+    assert updates[0][1][0] is False
+
+
+def test_phase5b_cli_safe_stop_and_read_only_parse():
+    stop = build_parser().parse_args(["automation-kill-switch", "--channel-id", "00000000-0000-0000-0000-000000000304", "--on"])
+    show = build_parser().parse_args(["automation-show", "--channel-id", "00000000-0000-0000-0000-000000000304"])
+    assert stop.off is False
+    assert stop.on is True
+    assert show.command == "automation-show"

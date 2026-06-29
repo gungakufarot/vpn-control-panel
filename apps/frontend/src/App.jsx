@@ -97,6 +97,23 @@ function neutralText(value) {
     .replaceAll('mixed_listener_missing', 'локальный порт профиля недоступен')
     .replaceAll('dry_run_only', 'включён dry-run')
     .replaceAll('policy_disabled', 'мониторинг выключен')
+    .replaceAll('blocked_by_kill_switch', 'включён стоп-кран')
+    .replaceAll('blocked_by_allowlist', 'scope не разрешён')
+    .replaceAll('blocked_by_cooldown', 'ожидание cooldown')
+    .replaceAll('blocked_by_attempt_limit', 'исчерпан лимит попыток')
+    .replaceAll('blocked_by_ineligible_health_status', 'класс ошибки не подходит')
+    .replaceAll('global_automation_disabled', 'активный режим выключен')
+    .replaceAll('auto_refresh_not_allowed', 'обновление поставщика запрещено')
+    .replaceAll('auto_push_not_allowed', 'автоотправка запрещена')
+    .replaceAll('provider_account_missing', 'аккаунт поставщика не назначен')
+    .replaceAll('provider_api_key_missing', 'ключ поставщика отсутствует')
+    .replaceAll('eligible_for_refresh', 'готово к обновлению')
+    .replaceAll('refresh_succeeded', 'обновление выполнено')
+    .replaceAll('refresh_failed', 'обновление не выполнено')
+    .replaceAll('push_started', 'отправка начата')
+    .replaceAll('push_succeeded', 'отправка успешна')
+    .replaceAll('push_failed', 'отправка не выполнена')
+    .replaceAll('success_verified', 'успешно проверено')
     .replaceAll('dry_run_would_be_blocked_by_cooldown', 'ограничено cooldown')
     .replaceAll('dry_run_would_be_blocked_by_attempt_limit', 'исчерпан лимит попыток')
     .replaceAll(deviceReadyState, 'готово')
@@ -127,6 +144,9 @@ function statusTone(status) {
 
 function decisionMessage(decision) {
   if (!decision) return 'нет';
+  if (decision.active_eligible && !decision.auto_push_eligible) return 'Профиль можно обновить; отправка заблокирована отдельным правилом.';
+  if (decision.active_eligible) return 'Активное обновление разрешено для выбранного scope.';
+  if (decision.state && String(decision.state).startsWith('blocked_by_')) return `Заблокировано: ${neutralText(decision.reason || decision.state)}`;
   if (decision.would_refresh && decision.blocked_by_policy) return 'Система бы обновила профиль, но режим dry-run включён.';
   if (decision.would_refresh) return 'Система бы обновила профиль.';
   return `Обновление не требуется: причина ${neutralText(decision.reason || 'нет')}`;
@@ -355,6 +375,7 @@ function SitesPage({ clients, sites, reload }) {
 }
 
 function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile, onMessage }) {
+  const [automationStatus, setAutomationStatus] = useState(null);
   const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
   const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
   const channelTasks = tasks.filter((task) => task.internet_channel_id === channel.id);
@@ -372,8 +393,32 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
     attempt_window_seconds: channel.automation_attempt_window_seconds || 900,
     min_devices_down: channel.automation_min_devices_down || 1,
     dry_run_only: channel.automation_dry_run_only !== false,
+    global_automation_enabled: Boolean(channel.automation_global_enabled),
+    kill_switch_enabled: channel.automation_kill_switch_enabled !== false,
+    auto_refresh_allowed: Boolean(channel.automation_auto_refresh_allowed),
+    auto_push_allowed: Boolean(channel.automation_auto_push_allowed),
+    last_active_state: channel.automation_last_active_state,
+    last_provider_refresh_result: channel.automation_last_provider_refresh_result || {},
+    last_push_result: channel.automation_last_push_result || {},
+    last_rollback_result: channel.automation_last_rollback_result || {},
   };
+  const activeCounters = automationStatus?.active_counters || {};
+  const dryCounters = automationStatus?.dry_run_counters || {};
+  const activeLock = automationStatus?.active_lock;
+  const recentAction = automationStatus?.recent_actions?.[0];
   const lastDecision = channelIncidents.find((incident) => incident.dry_run_decision && Object.keys(incident.dry_run_decision).length)?.dry_run_decision;
+
+  useEffect(() => {
+    let cancelled = false;
+    api(`/api/channels/${channel.id}/automation-status`)
+      .then((data) => {
+        if (!cancelled) startTransition(() => setAutomationStatus(data));
+      })
+      .catch(() => {
+        if (!cancelled) setAutomationStatus(null);
+      });
+    return () => { cancelled = true; };
+  }, [channel.id]);
 
   async function runMock(actionName) {
     if (!primaryDevice?.is_mock) return;
@@ -396,11 +441,29 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         auto_refresh_allowed: false,
         auto_push_allowed: false,
         dry_run_only: true,
+        global_automation_enabled: false,
+        kill_switch_enabled: true,
       }),
     });
     onMessage(enabled ? 'Dry-run мониторинг включён' : 'Мониторинг выключен');
     reload();
     return data;
+  }
+
+  async function engageStopSwitch() {
+    await api(`/api/channels/${channel.id}/automation-policy`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        mode: 'dry_run',
+        global_automation_enabled: false,
+        auto_refresh_allowed: false,
+        auto_push_allowed: false,
+        dry_run_only: true,
+        kill_switch_enabled: true,
+      }),
+    });
+    onMessage('Стоп-кран включён, активные действия заблокированы');
+    reload();
   }
 
   async function simulate(scenario) {
@@ -446,14 +509,35 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
           <div><span>Лимит попыток</span><strong>{policy.max_attempts_per_window} за {Math.round(policy.attempt_window_seconds / 60)} минут</strong></div>
           <div><span>Минимум устройств с ошибкой</span><strong>{policy.min_devices_down}</strong></div>
           <div><span>Решение</span><strong>{decisionMessage(lastDecision)}</strong></div>
+          <div><span>Dry-run попытки</span><strong>{dryCounters.attempts_used ?? lastDecision?.dry_run_attempts_used ?? 0}</strong></div>
+          <div><span>Активные попытки</span><strong>{activeCounters.attempts_used ?? 0}</strong></div>
         </div>
         <div className="action-row">
           <button className="small" disabled={policy.enabled} onClick={() => updateAutomation(true)}>Включить dry-run мониторинг</button>
           <button className="small secondary" disabled={!policy.enabled} onClick={() => updateAutomation(false)}>Выключить мониторинг</button>
-          <button className="small" disabled title="будет доступно позже">Активная автоматизация позже</button>
+          <button className="small secondary" disabled={policy.kill_switch_enabled && !policy.global_automation_enabled} onClick={engageStopSwitch}>Включить стоп-кран</button>
+          <button className="small" disabled title="требуется серверная команда с явным подтверждением">Активный режим через CLI</button>
           <button className="small" onClick={() => simulate('simulate_profile_path_failed')}>Симулировать ошибку профиля</button>
           <button className="small" onClick={() => simulate('simulate_wan_down')}>Симулировать WAN down</button>
         </div>
+      </section>
+      <section className="automation-card warning-card">
+        <div className="detail-header"><div><p className="eyebrow">Phase 5B</p><h3>Защищённый активный путь</h3></div><Badge tone={policy.kill_switch_enabled ? 'danger' : (policy.global_automation_enabled ? 'warn' : 'neutral')}>{policy.kill_switch_enabled ? 'стоп-кран' : (policy.global_automation_enabled ? 'готовится' : 'выключен')}</Badge></div>
+        <div className="detail-grid compact">
+          <div><span>Глобальный режим</span><strong>{policy.global_automation_enabled ? 'разрешён' : 'выключен'}</strong></div>
+          <div><span>Стоп-кран</span><strong>{policy.kill_switch_enabled ? 'включён' : 'выключен'}</strong></div>
+          <div><span>Обновление поставщика</span><strong>{policy.auto_refresh_allowed ? 'разрешено' : 'заблокировано'}</strong></div>
+          <div><span>Автоотправка</span><strong>{policy.auto_push_allowed ? 'разрешена' : 'заблокирована'}</strong></div>
+          <div><span>Dry-run only</span><strong>{policy.dry_run_only ? 'да' : 'нет'}</strong></div>
+          <div><span>Последнее состояние</span><strong>{neutralText(recentAction?.state || policy.last_active_state || 'нет')}</strong></div>
+          <div><span>Блокировка scope</span><strong>{activeLock ? 'занято' : 'нет'}</strong></div>
+          <div><span>Осталось попыток</span><strong>{activeCounters.attempts_remaining ?? 'нет'}</strong></div>
+          <div><span>Последний результат поставщика</span><strong>{neutralText(policy.last_provider_refresh_result?.status || recentAction?.provider_result_json?.status || 'нет')}</strong></div>
+          <div><span>Последняя отправка</span><strong>{neutralText(policy.last_push_result?.status || recentAction?.push_result_json?.status || 'нет')}</strong></div>
+          <div><span>Последний rollback</span><strong>{neutralText(policy.last_rollback_result?.status || recentAction?.rollback_result_json?.status || 'нет')}</strong></div>
+          <div><span>Последняя проверка</span><strong>{neutralText(primaryDevice?.watchdog_last_health_status || primaryDevice?.last_healthcheck_status || 'нет')}</strong></div>
+        </div>
+        <p className="muted">Активный режим не включается из интерфейса. Для включения нужен серверный CLI с явным подтверждением и точный allowlist scope.</p>
       </section>
     </article>
   );
