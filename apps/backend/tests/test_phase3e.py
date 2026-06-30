@@ -447,3 +447,125 @@ def test_phase5b_cli_safe_stop_and_read_only_parse():
     assert stop.off is False
     assert stop.on is True
     assert show.command == "automation-show"
+
+
+CANARY_ARGS = [
+    "--client-id",
+    "00000000-0000-0000-0000-000000000301",
+    "--site-id",
+    "00000000-0000-0000-0000-000000000302",
+    "--router-id",
+    "00000000-0000-0000-0000-000000000303",
+    "--channel-id",
+    "00000000-0000-0000-0000-000000000304",
+    "--profile-id",
+    "00000000-0000-0000-0000-000000000305",
+    "--provider-credential-id",
+    "00000000-0000-0000-0000-000000000306",
+]
+
+
+def canary_context():
+    return {
+        "client_id": "00000000-0000-0000-0000-000000000301",
+        "site_id": "00000000-0000-0000-0000-000000000302",
+        "router_id": "00000000-0000-0000-0000-000000000303",
+        "internet_channel_id": "00000000-0000-0000-0000-000000000304",
+        "vpn_config_id": "00000000-0000-0000-0000-000000000305",
+        "provider_credential_id": "00000000-0000-0000-0000-000000000306",
+        "provider_key_secret_id": "00000000-0000-0000-0000-000000000307",
+        "connection_url_secret_id": "00000000-0000-0000-0000-000000000308",
+        "stealthsurf_config_id": "221961",
+        "location_id": "1",
+        "config_version": 2,
+    }
+
+
+def canary_ready_preflight():
+    context = canary_context()
+    return {
+        "status": "ready",
+        "ready": True,
+        "reasons": [],
+        "scope_key": main.automation_scope_key(context["router_id"], context["internet_channel_id"], context["vpn_config_id"]),
+        "context": context,
+        "policy": {"id": "00000000-0000-0000-0000-000000000309", **main.WATCHDOG_POLICY_DEFAULTS},
+        "backup": {"id": "00000000-0000-0000-0000-000000000310", "status": "success", "file_name": "d9453ace"},
+        "router_readiness": {"enabled": True, "reasons": []},
+        "provider_patch_cap": 1,
+        "router_apply_cap": 1,
+    }
+
+
+def test_phase5c0_canary_parser_safe_default():
+    args = build_parser().parse_args(["automation-canary-run", *CANARY_ARGS])
+    assert args.command == "automation-canary-run"
+    assert args.dry_run is False
+    assert args.execute_active is False
+    assert args.i_understand_this_can_change_customer_access is False
+
+
+def test_phase5c0_canary_execute_requires_confirmation():
+    args = build_parser().parse_args(["automation-canary-run", *CANARY_ARGS, "--execute-active"])
+    with pytest.raises(SystemExit) as exc:
+        cli.automation_canary_run(args)
+    assert exc.value.code == 2
+
+
+def test_phase5c0_canary_preflight_missing_backup_blocks(monkeypatch):
+    monkeypatch.setattr(main, "exact_canary_scope_context", lambda *_args: (canary_context(), []))
+    monkeypatch.setattr(main, "get_channel_policy", lambda *_args, **_kwargs: {"id": "policy", **main.WATCHDOG_POLICY_DEFAULTS})
+    monkeypatch.setattr(main, "latest_successful_backup", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "router_apply_readiness", lambda *_args, **_kwargs: {"enabled": True, "reasons": []})
+    monkeypatch.setattr(main, "active_lock_for_scope", lambda _scope_key: None)
+    monkeypatch.setattr(main, "running_action_for_scope", lambda _scope_key: None)
+
+    result = main.controlled_canary_preflight(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)])
+    assert result["status"] == "blocked"
+    assert "fresh_successful_backup_missing" in result["reasons"]
+
+
+def test_phase5c0_canary_dry_run_does_not_mutate(monkeypatch):
+    monkeypatch.setattr(main, "controlled_canary_preflight", lambda *_args, **_kwargs: canary_ready_preflight())
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "open_canary_guardrails", lambda *_args, **_kwargs: pytest.fail("dry-run must not open active guardrails"))
+    monkeypatch.setattr(main, "execute_active_auto_refresh", lambda *_args, **_kwargs: pytest.fail("dry-run must not execute active refresh"))
+    monkeypatch.setattr(main, "restore_safe_canary_guardrails", lambda *_args, **_kwargs: pytest.fail("dry-run must not alter guardrails"))
+
+    result = main.controlled_canary_run(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)], preflight_only=False, dry_run=True)
+    assert result["status"] == "ready"
+    assert result["destructive_executed"] is False
+
+
+def test_phase5c0_canary_active_path_caps_and_restores(monkeypatch):
+    opened = []
+    restored = []
+    decisions = []
+    monkeypatch.setattr(main, "controlled_canary_preflight", lambda *_args, **_kwargs: canary_ready_preflight())
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "open_canary_guardrails", lambda context: opened.append(context) or {"id": "00000000-0000-0000-0000-000000000309"})
+    monkeypatch.setattr(main, "restore_safe_canary_guardrails", lambda channel_id: restored.append(channel_id))
+    monkeypatch.setattr(main, "execute_active_auto_refresh", lambda _incident, decision, _decision_row, _source: decisions.append(decision) or {"id": "00000000-0000-0000-0000-000000000311", "state": "success_verified"})
+
+    result = main.controlled_canary_run(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)], preflight_only=False, dry_run=False, confirmed=True, wait_seconds=1)
+    assert result["status"] == "success"
+    assert opened
+    assert restored == ["00000000-0000-0000-0000-000000000304"]
+    assert decisions[0]["provider_patch_cap"] == 1
+    assert decisions[0]["router_apply_cap"] == 1
+
+
+def test_phase5c0_canary_exception_restores_and_releases(monkeypatch):
+    restored = []
+    released = []
+    monkeypatch.setattr(main, "controlled_canary_preflight", lambda *_args, **_kwargs: canary_ready_preflight())
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "open_canary_guardrails", lambda _context: {"id": "00000000-0000-0000-0000-000000000309"})
+    monkeypatch.setattr(main, "execute_active_auto_refresh", lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(main, "restore_safe_canary_guardrails", lambda channel_id: restored.append(channel_id))
+    monkeypatch.setattr(main, "release_automation_lock", lambda scope_key: released.append(scope_key))
+
+    with pytest.raises(RuntimeError):
+        main.controlled_canary_run(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)], preflight_only=False, dry_run=False, confirmed=True, wait_seconds=1)
+    assert restored == ["00000000-0000-0000-0000-000000000304"]
+    assert released == ["router=00000000-0000-0000-0000-000000000303|channel=00000000-0000-0000-0000-000000000304|profile=00000000-0000-0000-0000-000000000305"]

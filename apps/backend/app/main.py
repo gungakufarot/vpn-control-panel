@@ -7,6 +7,7 @@ import os
 import secrets as py_secrets
 import smtplib
 import subprocess
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -798,6 +799,22 @@ ACTIVE_AUTOMATION_STATES = {
 }
 ACTIVE_LOCK_TTL_SECONDS = 900
 ACTIVE_AUTOMATION_CONFIRMATION = "i-understand-this-can-change-customer-access"
+CANARY_BACKUP_MAX_AGE_SECONDS = 24 * 60 * 60
+CANARY_RUNNER_SOURCE = "canary_runner"
+CANARY_TERMINAL_STATES = {
+    "refresh_failed",
+    "push_failed",
+    "healthcheck_failed",
+    "rollback_failed",
+    "rollback_succeeded",
+    "success_verified",
+    "blocked_by_policy",
+    "blocked_by_kill_switch",
+    "blocked_by_cooldown",
+    "blocked_by_attempt_limit",
+    "blocked_by_allowlist",
+    "blocked_by_ineligible_health_status",
+}
 HEALTH_STATUS_ALIASES = {
     "vpn_proxy_failed": "profile_path_failed",
     "proxy_listener_missing": "mixed_listener_missing",
@@ -1288,7 +1305,7 @@ def append_automation_state(action_id: str, state: str, metadata: dict[str, Any]
     row = execute_one(
         "update automation_actions set previous_state = state, state = %s, "
         "state_history = state_history || %s::jsonb, updated_at = now(), "
-        "finished_at = case when %s in ('refresh_failed','success_verified','blocked_by_policy','blocked_by_kill_switch','blocked_by_cooldown','blocked_by_attempt_limit','blocked_by_allowlist','blocked_by_ineligible_health_status','rollback_failed','rollback_succeeded') then now() else finished_at end "
+        "finished_at = case when %s in ('refresh_failed','push_failed','healthcheck_failed','success_verified','blocked_by_policy','blocked_by_kill_switch','blocked_by_cooldown','blocked_by_attempt_limit','blocked_by_allowlist','blocked_by_ineligible_health_status','rollback_failed','rollback_succeeded') then now() else finished_at end "
         "where id = %s returning *",
         (state, json.dumps([event]), state, action_id),
     )
@@ -1503,6 +1520,270 @@ def create_incident_task(incident: dict[str, Any], decision: dict[str, Any], sou
     )
 
 
+def require_uuid(value: str, field: str) -> str:
+    try:
+        return str(uuid.UUID(str(value)))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"invalid_{field}") from exc
+
+
+def latest_successful_backup(max_age_seconds: int = CANARY_BACKUP_MAX_AGE_SECONDS) -> dict[str, Any] | None:
+    return query_one(
+        "select * from backups where status = 'success' and coalesce(finished_at, created_at) >= now() - (%s::text || ' seconds')::interval "
+        "and coalesce(file_name, remote_path, '') <> '' order by coalesce(finished_at, created_at) desc limit 1",
+        (max_age_seconds,),
+    )
+
+
+def exact_canary_scope_context(client_id: str, site_id: str, router_id: str, channel_id: str, profile_id: str, provider_credential_id: str) -> tuple[dict[str, Any] | None, list[str]]:
+    ids = {
+        "client_id": require_uuid(client_id, "client_id"),
+        "site_id": require_uuid(site_id, "site_id"),
+        "router_id": require_uuid(router_id, "router_id"),
+        "channel_id": require_uuid(channel_id, "channel_id"),
+        "profile_id": require_uuid(profile_id, "profile_id"),
+        "provider_credential_id": require_uuid(provider_credential_id, "provider_credential_id"),
+    }
+    row = query_one(
+        "select c.id client_id, s.id site_id, r.id router_id, ic.id internet_channel_id, vc.id vpn_config_id, "
+        "vc.stealthsurf_account_id provider_credential_id, vc.connection_url_secret_id, vc.connection_url_masked, vc.config_version, "
+        "vc.stealthsurf_config_id, vc.external_config_id, vc.location_id, vc.server_id, vc.protocol, "
+        "ssa.api_key_secret_id provider_key_secret_id, r.status router_status, r.podkop_status, r.sing_box_status, "
+        "r.last_healthcheck_status, r.watchdog_status, r.watchdog_consecutive_failures, r.applied_config_version, "
+        "ic.assigned_vpn_config_id "
+        "from clients c "
+        "join sites s on s.client_id = c.id and s.id = %s "
+        "join internet_channels ic on (ic.client_id = c.id or ic.client_id is null) and ic.site_id = s.id and ic.id = %s "
+        "join router_channel_bindings rcb on rcb.internet_channel_id = ic.id and rcb.router_id = %s and rcb.is_primary = true and rcb.status = 'active' "
+        "join routers r on r.id = rcb.router_id and (r.client_id = c.id or r.client_id is null) and (r.site_id = s.id or r.site_id is null) "
+        "join vpn_configs vc on vc.id = %s and vc.id = ic.assigned_vpn_config_id "
+        "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
+        "where c.id = %s",
+        (ids["site_id"], ids["channel_id"], ids["router_id"], ids["profile_id"], ids["client_id"]),
+    )
+    if not row:
+        return None, ["exact_scope_not_matched"]
+    context = {key: (str(value) if isinstance(value, uuid.UUID) else value) for key, value in row.items()}
+    reasons: list[str] = []
+    if str(context.get("provider_credential_id") or "") != ids["provider_credential_id"]:
+        reasons.append("provider_credential_mismatch")
+    router_count = query_one(
+        "select count(*) active_router_count from router_channel_bindings where internet_channel_id = %s and status = 'active' and is_primary = true",
+        (ids["channel_id"],),
+    )
+    channel_count = query_one(
+        "select count(*) assigned_channel_count from internet_channels where assigned_vpn_config_id = %s",
+        (ids["profile_id"],),
+    )
+    if int((router_count or {}).get("active_router_count") or 0) != 1:
+        reasons.append("channel_active_router_count_not_one")
+    if int((channel_count or {}).get("assigned_channel_count") or 0) != 1:
+        reasons.append("profile_assigned_channel_count_not_one")
+    if not context.get("provider_key_secret_id"):
+        reasons.append("provider_api_key_missing")
+    if not context.get("connection_url_secret_id"):
+        reasons.append("access_profile_secret_missing")
+    if not (context.get("stealthsurf_config_id") or context.get("external_config_id")):
+        reasons.append("provider_config_id_missing")
+    if not any(context.get(field) for field in ("location_id", "server_id", "protocol")):
+        reasons.append("provider_refresh_payload_empty")
+    return context, reasons
+
+
+def canary_policy_is_safe(policy: dict[str, Any]) -> bool:
+    return bool(
+        (policy.get("mode") or "dry_run") == "dry_run"
+        and policy.get("dry_run_only", True)
+        and policy.get("kill_switch_enabled", True)
+        and not policy.get("global_automation_enabled", False)
+        and not policy.get("auto_refresh_allowed", False)
+        and not policy.get("auto_push_allowed", False)
+    )
+
+
+def active_lock_for_scope(scope_key: str) -> dict[str, Any] | None:
+    return query_one("select * from automation_locks where scope_key = %s and released_at is null and expires_at > now()", (scope_key,))
+
+
+def running_action_for_scope(scope_key: str) -> dict[str, Any] | None:
+    return query_one(
+        "select * from automation_actions where concat('router=', router_id::text, '|channel=', internet_channel_id::text, '|profile=', vpn_config_id::text) = %s "
+        "and state not in ('refresh_failed','push_failed','healthcheck_failed','rollback_failed','rollback_succeeded','success_verified','blocked_by_policy','blocked_by_kill_switch','blocked_by_cooldown','blocked_by_attempt_limit','blocked_by_allowlist','blocked_by_ineligible_health_status') "
+        "and finished_at is null order by created_at desc limit 1",
+        (scope_key,),
+    )
+
+
+def controlled_canary_preflight(
+    client_id: str,
+    site_id: str,
+    router_id: str,
+    channel_id: str,
+    profile_id: str,
+    provider_credential_id: str,
+    max_backup_age_seconds: int = CANARY_BACKUP_MAX_AGE_SECONDS,
+) -> dict[str, Any]:
+    context, reasons = exact_canary_scope_context(client_id, site_id, router_id, channel_id, profile_id, provider_credential_id)
+    if context:
+        router_id = str(context["router_id"])
+        channel_id = str(context["internet_channel_id"])
+        profile_id = str(context["vpn_config_id"])
+    scope_key = automation_scope_key(router_id, channel_id, profile_id)
+    policy = get_channel_policy(channel_id, create=True)
+    if not canary_policy_is_safe(policy):
+        reasons.append("policy_not_safe_before_canary")
+    backup = latest_successful_backup(max_backup_age_seconds)
+    if not backup:
+        reasons.append("fresh_successful_backup_missing")
+    readiness: dict[str, Any] = {"enabled": False, "reasons": ["scope_not_valid"], "backup_status": None}
+    if context:
+        readiness = router_apply_readiness(router_id, include_backup=False)
+        if not readiness.get("enabled"):
+            reasons.extend(f"router_not_ready:{reason}" for reason in readiness.get("reasons") or [])
+    lock = active_lock_for_scope(scope_key)
+    if lock:
+        reasons.append("active_lock_already_held")
+    running_action = running_action_for_scope(scope_key)
+    if running_action:
+        reasons.append("active_action_already_running")
+    return sanitize_value(
+        {
+            "status": "ready" if not reasons else "blocked",
+            "ready": not reasons,
+            "reasons": reasons,
+            "scope_key": scope_key,
+            "context": context,
+            "policy": policy,
+            "policy_safe_before_canary": canary_policy_is_safe(policy),
+            "backup": backup,
+            "backup_max_age_seconds": max_backup_age_seconds,
+            "router_readiness": readiness,
+            "active_lock": lock,
+            "running_action": running_action,
+            "provider_patch_cap": 1,
+            "router_apply_cap": 1,
+        }
+    )
+
+
+def restore_safe_canary_guardrails(channel_id: str) -> None:
+    execute(
+        "update channel_automation_policies set enabled = true, mode = 'dry_run', dry_run_only = true, global_automation_enabled = false, "
+        "auto_refresh_allowed = false, auto_push_allowed = false, kill_switch_enabled = true, allowed_client_ids = '{}'::uuid[], "
+        "allowed_site_ids = '{}'::uuid[], allowed_router_ids = '{}'::uuid[], allowed_channel_ids = '{}'::uuid[], "
+        "allowed_profile_ids = '{}'::uuid[], active_enabled_at = null, updated_at = now() where internet_channel_id = %s",
+        (channel_id,),
+    )
+    audit_log("controlled_canary_guardrails_restored", "internet_channel", channel_id, {"mode": "dry_run", "kill_switch_enabled": True})
+
+
+def open_canary_guardrails(context: dict[str, Any]) -> dict[str, Any]:
+    row = execute_one(
+        "update channel_automation_policies set enabled = true, mode = 'active', dry_run_only = false, global_automation_enabled = true, "
+        "auto_refresh_allowed = true, auto_push_allowed = true, kill_switch_enabled = false, allowed_client_ids = %s, "
+        "allowed_site_ids = %s, allowed_router_ids = %s, allowed_channel_ids = %s, allowed_profile_ids = %s, active_enabled_at = now(), updated_at = now() "
+        "where internet_channel_id = %s returning *",
+        (
+            [context["client_id"]],
+            [context["site_id"]],
+            [context["router_id"]],
+            [context["internet_channel_id"]],
+            [context["vpn_config_id"]],
+            context["internet_channel_id"],
+        ),
+    )
+    if not row:
+        raise HTTPException(status_code=500, detail="canary_policy_open_failed")
+    audit_log("controlled_canary_guardrails_opened", "internet_channel", str(context["internet_channel_id"]), {"scope_key": automation_scope_key(str(context["router_id"]), str(context["internet_channel_id"]), str(context["vpn_config_id"])), "provider_patch_cap": 1, "router_apply_cap": 1})
+    return row
+
+
+def wait_for_canary_action(action_id: str, wait_seconds: int) -> dict[str, Any]:
+    deadline = time.monotonic() + max(1, wait_seconds)
+    latest = query_one("select * from automation_actions where id = %s", (action_id,))
+    while time.monotonic() < deadline:
+        latest = query_one("select * from automation_actions where id = %s", (action_id,))
+        if latest and latest.get("state") in CANARY_TERMINAL_STATES:
+            return latest
+        time.sleep(2)
+    if not latest:
+        raise HTTPException(status_code=404, detail="canary_action_not_found")
+    command_id = latest.get("push_command_id")
+    if command_id:
+        execute(
+            "update commands set status = 'failed', result_status = 'controlled_canary_timeout', error_message = 'controlled_canary_timeout', finished_at = now(), updated_at = now() "
+            "where id = %s and status = 'queued'",
+            (command_id,),
+        )
+    append_automation_state(str(action_id), "push_failed", {"reason": "controlled_canary_timeout", "wait_seconds": wait_seconds, "command_id": str(command_id) if command_id else None})
+    latest = query_one("select * from automation_actions where id = %s", (action_id,)) or latest
+    release_automation_lock(automation_scope_key(str(latest.get("router_id") or ""), str(latest.get("internet_channel_id") or ""), str(latest.get("vpn_config_id") or "")))
+    return latest
+
+
+def controlled_canary_run(
+    client_id: str,
+    site_id: str,
+    router_id: str,
+    channel_id: str,
+    profile_id: str,
+    provider_credential_id: str,
+    *,
+    preflight_only: bool = True,
+    dry_run: bool = True,
+    confirmed: bool = False,
+    wait_seconds: int = ACTIVE_LOCK_TTL_SECONDS,
+    max_backup_age_seconds: int = CANARY_BACKUP_MAX_AGE_SECONDS,
+) -> dict[str, Any]:
+    preflight = controlled_canary_preflight(client_id, site_id, router_id, channel_id, profile_id, provider_credential_id, max_backup_age_seconds)
+    audit_log("controlled_canary_preflight", "internet_channel", channel_id, {"status": preflight.get("status"), "scope_key": preflight.get("scope_key"), "reasons": preflight.get("reasons")})
+    if preflight_only or dry_run:
+        return {"status": "ready" if preflight.get("ready") else "blocked", "mode": "preflight" if preflight_only else "dry_run", "preflight": preflight, "destructive_executed": False}
+    if not confirmed:
+        raise HTTPException(status_code=400, detail="controlled_canary_confirmation_required")
+    if not preflight.get("ready"):
+        raise HTTPException(status_code=400, detail={"reasons": preflight.get("reasons") or []})
+    context = preflight.get("context") or {}
+    scope_key = str(preflight.get("scope_key") or automation_scope_key(str(context.get("router_id")), str(context.get("internet_channel_id")), str(context.get("vpn_config_id"))))
+    action: dict[str, Any] | None = None
+    try:
+        policy = open_canary_guardrails(context)
+        incident = {
+            "id": None,
+            "incident_type": "profile_path_failed",
+            "internet_channel_id": str(context["internet_channel_id"]),
+            "router_id": str(context["router_id"]),
+            "source": CANARY_RUNNER_SOURCE,
+        }
+        decision = {
+            "decision_mode": "active",
+            "would_refresh": True,
+            "is_simulation": False,
+            "active_eligible": True,
+            "auto_push_eligible": True,
+            "auto_push_gate_reasons": [],
+            "selected_device_id": str(context["router_id"]),
+            "selected_channel_id": str(context["internet_channel_id"]),
+            "selected_profile_id": str(context["vpn_config_id"]),
+            "policy_id": str(policy["id"]),
+            "scope_key": scope_key,
+            "reason": "controlled_canary_one_shot",
+            "state": "eligible_for_refresh",
+            "provider_patch_cap": 1,
+            "router_apply_cap": 1,
+        }
+        action = execute_active_auto_refresh(incident, decision, None, CANARY_RUNNER_SOURCE)
+        if action and action.get("push_command_id") and wait_seconds > 0:
+            action = wait_for_canary_action(str(action["id"]), wait_seconds)
+        result_status = "success" if action and action.get("state") == "success_verified" else "failed"
+        return sanitize_value({"status": result_status, "mode": "active", "preflight": preflight, "action": action, "destructive_executed": True})
+    except Exception:
+        release_automation_lock(scope_key)
+        raise
+    finally:
+        restore_safe_canary_guardrails(str(context["internet_channel_id"]))
+
+
 def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, Any], decision_row: dict[str, Any] | None, source: str) -> dict[str, Any] | None:
     if decision.get("decision_mode") != "active" or not decision.get("would_refresh") or decision.get("is_simulation"):
         return None
@@ -1592,6 +1873,17 @@ def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, An
         execute(
             "update automation_actions set provider_result_json = case when %s then %s::jsonb else provider_result_json end, error_message = %s, refresh_finished_at = case when %s then now() else refresh_finished_at end, updated_at = now() where id = %s",
             (refresh_started, json.dumps(sanitize_value(error_result)), str(exc.detail), refresh_started, action["id"]),
+        )
+        execute("update channel_automation_policies set last_provider_refresh_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(error_result)), decision.get("policy_id")))
+        release_automation_lock(scope_key)
+        append_automation_state(str(action["id"]), "refresh_failed", error_result)
+        audit_log("active_profile_refresh_failed", "automation_action", str(action["id"]), error_result)
+        return query_one("select * from automation_actions where id = %s", (action["id"],))
+    except Exception as exc:
+        error_result = {"status": "failed", "reason": exc.__class__.__name__}
+        execute(
+            "update automation_actions set provider_result_json = case when %s then %s::jsonb else provider_result_json end, error_message = %s, refresh_finished_at = case when %s then now() else refresh_finished_at end, updated_at = now() where id = %s",
+            (refresh_started, json.dumps(sanitize_value(error_result)), error_result["reason"], refresh_started, action["id"]),
         )
         execute("update channel_automation_policies set last_provider_refresh_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(error_result)), decision.get("policy_id")))
         release_automation_lock(scope_key)

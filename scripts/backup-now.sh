@@ -3,7 +3,6 @@ set -euo pipefail
 
 PROJECT_DIR="${PROJECT_DIR:-/opt/vpn-control-panel}"
 BACKUP_WORKDIR="${BACKUP_WORKDIR:-/var/backups/vpn-control-panel/work}"
-RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-rclone:gdrive:control-panel-backups}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BACKUP_ID=""
 WORKDIR="${BACKUP_WORKDIR}/${STAMP}"
@@ -14,6 +13,19 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
   source "${PROJECT_DIR}/.env"
   set +a
 fi
+
+RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-rclone:gdrive:control-panel-backups}}"
+RESTIC_RETRY_LOCK="${RESTIC_RETRY_LOCK:-2m}"
+BACKUP_RESTIC_RETRIES="${BACKUP_RESTIC_RETRIES:-5}"
+BACKUP_RESTIC_RETRY_DELAY_SECONDS="${BACKUP_RESTIC_RETRY_DELAY_SECONDS:-20}"
+BACKUP_RESTIC_COMMAND_TIMEOUT_SECONDS="${BACKUP_RESTIC_COMMAND_TIMEOUT_SECONDS:-300}"
+
+# rclone honors these environment variables for remotes used by restic.
+export RCLONE_TIMEOUT="${RCLONE_TIMEOUT:-2m}"
+export RCLONE_CONTIMEOUT="${RCLONE_CONTIMEOUT:-30s}"
+export RCLONE_RETRIES="${RCLONE_RETRIES:-6}"
+export RCLONE_RETRIES_SLEEP="${RCLONE_RETRIES_SLEEP:-20s}"
+export RCLONE_LOW_LEVEL_RETRIES="${RCLONE_LOW_LEVEL_RETRIES:-20}"
 
 if ! command -v restic >/dev/null 2>&1; then
   printf 'restic is not installed.\n' >&2
@@ -28,6 +40,80 @@ fi
 psql_exec() {
   docker compose --project-directory "${PROJECT_DIR}" -f "${PROJECT_DIR}/deploy/docker-compose.yml" exec -T postgres \
     psql -q -U "${POSTGRES_USER:-vpn_control_panel}" -d "${POSTGRES_DB:-vpn_control_panel}" "$@"
+}
+
+restic_cmd() {
+  timeout "${BACKUP_RESTIC_COMMAND_TIMEOUT_SECONDS}" restic -r "${RESTIC_REPOSITORY}" --retry-lock "${RESTIC_RETRY_LOCK}" "$@"
+}
+
+retry_command() {
+  local label="$1"
+  shift
+  local attempt=1
+  local output=""
+  local code=0
+  while (( attempt <= BACKUP_RESTIC_RETRIES )); do
+    if output="$($@ 2>&1)"; then
+      printf '%s' "${output}"
+      return 0
+    fi
+    code=$?
+    printf '%s failed attempt=%s/%s rc=%s\n' "${label}" "${attempt}" "${BACKUP_RESTIC_RETRIES}" "${code}" >&2
+    printf '%s\n' "${output}" >&2
+    if (( attempt == BACKUP_RESTIC_RETRIES )); then
+      return "${code}"
+    fi
+    sleep $(( BACKUP_RESTIC_RETRY_DELAY_SECONDS * attempt ))
+    attempt=$(( attempt + 1 ))
+  done
+}
+
+restic_retry() {
+  local label="$1"
+  shift
+  retry_command "${label}" restic_cmd "$@"
+}
+
+confirm_snapshot() {
+  local snapshot_id="$1"
+  [[ -n "${snapshot_id}" ]] || return 1
+  restic_retry "restic snapshot confirmation" snapshots "${snapshot_id}" >/dev/null
+}
+
+restic_backup_once() {
+  local output=""
+  local code=0
+  set +e
+  output="$(restic_cmd backup "${WORKDIR}" 2>&1)"
+  code=$?
+  set -e
+  printf '%s' "${output}"
+  snapshot_id="$(printf '%s\n' "${output}" | awk '/snapshot .* saved/ {print $2}' | tail -n 1)"
+  if [[ -n "${snapshot_id}" ]] && confirm_snapshot "${snapshot_id}"; then
+    if [[ ${code} -ne 0 ]]; then
+      printf 'restic backup returned rc=%s after saving confirmed snapshot %s; accepting confirmed snapshot.\n' "${code}" "${snapshot_id}" >&2
+    fi
+    return 0
+  fi
+  return "${code}"
+}
+
+restic_backup_with_retries() {
+  local attempt=1
+  local code=0
+  snapshot_id=""
+  while (( attempt <= BACKUP_RESTIC_RETRIES )); do
+    if restic_backup_once; then
+      return 0
+    fi
+    code=$?
+    printf 'restic backup failed attempt=%s/%s rc=%s\n' "${attempt}" "${BACKUP_RESTIC_RETRIES}" "${code}" >&2
+    if (( attempt == BACKUP_RESTIC_RETRIES )); then
+      return "${code}"
+    fi
+    sleep $(( BACKUP_RESTIC_RETRY_DELAY_SECONDS * attempt ))
+    attempt=$(( attempt + 1 ))
+  done
 }
 
 mark_backup_failed() {
@@ -52,7 +138,7 @@ if [[ -z "${RESTIC_PASSWORD:-}" ]]; then
   exit 1
 fi
 
-if ! rclone listremotes | grep -qx 'gdrive:'; then
+if ! timeout 60 rclone listremotes | grep -qx 'gdrive:'; then
   printf 'rclone remote gdrive: is not configured.\n' >&2
   exit 1
 fi
@@ -86,10 +172,16 @@ fi
 } > "${WORKDIR}/metadata.txt"
 sha256sum "${WORKDIR}/postgres.sql" > "${WORKDIR}/checksums.txt"
 
-restic -r "${RESTIC_REPOSITORY}" snapshots >/dev/null 2>&1 || restic -r "${RESTIC_REPOSITORY}" init
-restic_output="$(restic -r "${RESTIC_REPOSITORY}" backup "${WORKDIR}")"
-snapshot_id="$(printf '%s\n' "${restic_output}" | awk '/snapshot .* saved/ {print $2}' | tail -n 1)"
-restic -r "${RESTIC_REPOSITORY}" snapshots >/dev/null
+restic_retry "restic stale-lock cleanup" unlock >/dev/null
+if ! restic_retry "restic repository probe" snapshots >/dev/null; then
+  restic_retry "restic repository init" init >/dev/null
+fi
+snapshot_id=""
+restic_output="$(restic_backup_with_retries)"
+if [[ -z "${snapshot_id}" ]]; then
+  snapshot_id="$(printf '%s\n' "${restic_output}" | awk '/snapshot .* saved/ {print $2}' | tail -n 1)"
+fi
+confirm_snapshot "${snapshot_id}"
 
 size_bytes="$(du -sb "${WORKDIR}" | awk '{print $1}')"
 checksum="$(sha256sum "${WORKDIR}/postgres.sql" | awk '{print $1}')"

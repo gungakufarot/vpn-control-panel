@@ -6,11 +6,15 @@ import json
 import os
 import sys
 
+from fastapi import HTTPException
+
 from app.main import (
     ACTIVE_AUTOMATION_CONFIRMATION,
+    CANARY_BACKUP_MAX_AGE_SECONDS,
     audit_log,
     automation_scope_key,
     automation_status_for_channel,
+    controlled_canary_run,
     create_router_command,
     evaluate_auto_refresh_decision,
     execute,
@@ -246,6 +250,31 @@ def automation_manual_refresh(args: argparse.Namespace) -> None:
     print_json({"status": "ok", "provider_status_code": status_code, "profile": updated, "push_command": command})
 
 
+def automation_canary_run(args: argparse.Namespace) -> None:
+    if args.execute_active:
+        require_danger_flag(args)
+    try:
+        result = controlled_canary_run(
+            args.client_id,
+            args.site_id,
+            args.router_id,
+            args.channel_id,
+            args.profile_id,
+            args.provider_credential_id,
+            preflight_only=not args.execute_active and not args.dry_run,
+            dry_run=not args.execute_active,
+            confirmed=bool(args.i_understand_this_can_change_customer_access),
+            wait_seconds=args.wait_seconds,
+            max_backup_age_seconds=args.backup_max_age_seconds,
+        )
+    except HTTPException as exc:
+        print_json({"status": "error", "detail": exc.detail})
+        raise SystemExit(1 if exc.status_code >= 500 else 2) from exc
+    print_json(result)
+    if result.get("status") not in {"ready", "success"}:
+        raise SystemExit(1)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -335,6 +364,21 @@ def build_parser() -> argparse.ArgumentParser:
     manual.add_argument("--push-to-router-id")
     manual.add_argument(f"--{ACTIVE_AUTOMATION_CONFIRMATION}", dest="i_understand_this_can_change_customer_access", action="store_true")
     manual.set_defaults(func=automation_manual_refresh)
+
+    canary = subparsers.add_parser("automation-canary-run", description="Explicit one-shot controlled canary runner. Safe default is preflight-only; active execution requires scoped confirmation.")
+    canary.add_argument("--client-id", required=True)
+    canary.add_argument("--site-id", required=True)
+    canary.add_argument("--router-id", required=True)
+    canary.add_argument("--channel-id", required=True)
+    canary.add_argument("--profile-id", required=True)
+    canary.add_argument("--provider-credential-id", required=True)
+    canary_mode = canary.add_mutually_exclusive_group()
+    canary_mode.add_argument("--dry-run", action="store_true", help="Run all preflight checks and print the planned caps without provider or router mutation.")
+    canary_mode.add_argument("--execute-active", action="store_true", help="Dangerous: perform exactly one provider refresh and queue at most one router apply command.")
+    canary.add_argument("--wait-seconds", type=int, default=900)
+    canary.add_argument("--backup-max-age-seconds", type=int, default=CANARY_BACKUP_MAX_AGE_SECONDS)
+    canary.add_argument(f"--{ACTIVE_AUTOMATION_CONFIRMATION}", dest="i_understand_this_can_change_customer_access", action="store_true")
+    canary.set_defaults(func=automation_canary_run)
     return parser
 
 
