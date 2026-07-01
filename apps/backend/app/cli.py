@@ -24,6 +24,7 @@ from app.main import (
     hash_password,
     invalidate_user_sessions,
     provider_refresh_profile,
+    queue_pending_recovery_apply,
     query_one,
     router_apply_readiness,
     sanitize_value,
@@ -250,6 +251,24 @@ def automation_manual_refresh(args: argparse.Namespace) -> None:
     print_json({"status": "ok", "provider_status_code": status_code, "profile": updated, "push_command": command})
 
 
+def automation_apply_pending_recovery(args: argparse.Namespace) -> None:
+    require_danger_flag(args)
+    try:
+        result = queue_pending_recovery_apply(
+            args.client_id,
+            args.site_id,
+            args.router_id,
+            args.channel_id,
+            args.profile_id,
+            args.provider_credential_id,
+            args.config_version,
+        )
+    except HTTPException as exc:
+        print_json({"status": "blocked", "detail": exc.detail})
+        raise SystemExit(1 if exc.status_code >= 500 else 2) from exc
+    print_json(result)
+
+
 def automation_canary_run(args: argparse.Namespace) -> None:
     if args.execute_active:
         require_danger_flag(args)
@@ -364,6 +383,17 @@ def build_parser() -> argparse.ArgumentParser:
     manual.add_argument("--push-to-router-id")
     manual.add_argument(f"--{ACTIVE_AUTOMATION_CONFIRMATION}", dest="i_understand_this_can_change_customer_access", action="store_true")
     manual.set_defaults(func=automation_manual_refresh)
+
+    pending_apply = subparsers.add_parser("automation-apply-pending-recovery", description="Dangerous confirmed exact-scope apply of an already-created pending profile version. Does not call provider refresh.")
+    pending_apply.add_argument("--client-id", required=True)
+    pending_apply.add_argument("--site-id", required=True)
+    pending_apply.add_argument("--router-id", required=True)
+    pending_apply.add_argument("--channel-id", required=True)
+    pending_apply.add_argument("--profile-id", required=True)
+    pending_apply.add_argument("--provider-credential-id", required=True)
+    pending_apply.add_argument("--config-version", required=True, type=int)
+    pending_apply.add_argument(f"--{ACTIVE_AUTOMATION_CONFIRMATION}", dest="i_understand_this_can_change_customer_access", action="store_true")
+    pending_apply.set_defaults(func=automation_apply_pending_recovery)
 
     canary = subparsers.add_parser("automation-canary-run", description="Explicit one-shot controlled canary runner. Safe default is preflight-only; active execution requires scoped confirmation.")
     canary.add_argument("--client-id", required=True)

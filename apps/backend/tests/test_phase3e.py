@@ -404,6 +404,125 @@ def test_watchdog_success_resolves_open_health_incidents_without_commands(monkey
     assert not any("insert into commands" in sql or "automation_actions" in sql for sql, _params in executed)
 
 
+def recovery_apply_context(**overrides):
+    profile_id = "00000000-0000-0000-0000-000000000305"
+    context = {
+        "id": "00000000-0000-0000-0000-000000000303",
+        "name": "test-router",
+        "status": "podkop_running",
+        "podkop_status": "podkop_running",
+        "podkop_url_field": "podkop.main.proxy_string",
+        "mixed_proxy_port": 2080,
+        "last_healthcheck_status": "profile_path_failed",
+        "sing_box_status": "running",
+        "direct_ip": "198.51.100.10",
+        "agent_token_hash": "hash",
+        "last_seen_at": main.now_utc(),
+        "internet_channel_id": "00000000-0000-0000-0000-000000000304",
+        "internet_channel_code": "test-channel",
+        "assigned_vpn_config_id": profile_id,
+        "vpn_config_id": profile_id,
+        "connection_url_secret_id": "00000000-0000-0000-0000-000000000602",
+        "connection_url_masked": "vless://*** len=25",
+        "config_version": 4,
+        "applied_config_version": 3,
+    }
+    context.update(overrides)
+    return context
+
+
+def install_recovery_readiness(monkeypatch, context=None, event=None, queued=0, critical=0, stuck_locks=0):
+    context = context or recovery_apply_context()
+    event = event or {"backend_health": "ok", "listener_2080": True, "sing_box_status": "running", "direct_ip": "198.51.100.10"}
+    monkeypatch.setattr(main, "get_router_apply_context", lambda _router_id: context)
+    monkeypatch.setattr(main, "latest_profile_path_failure_event", lambda *_args: event)
+    monkeypatch.setattr(main, "count_router_commands_in_progress", lambda _router_id: queued)
+    monkeypatch.setattr(main, "count_open_critical_incidents", lambda *_args: critical)
+    monkeypatch.setattr(main, "count_stuck_automation_locks", lambda: stuck_locks)
+    monkeypatch.setattr(main, "backup_status", lambda _user: {"status": "ready", "last_snapshot_id": "snapshot"})
+    return context
+
+
+def test_recovery_apply_allows_profile_path_failure_with_healthy_substrate(monkeypatch):
+    install_recovery_readiness(monkeypatch)
+    result = main.router_recovery_apply_readiness(
+        "00000000-0000-0000-0000-000000000303",
+        "00000000-0000-0000-0000-000000000305",
+        4,
+    )
+    assert result["enabled"] is True
+    assert result["mode"] == "recovery_apply"
+    assert result["reasons"] == []
+
+
+@pytest.mark.parametrize(
+    "context_overrides,event_overrides,extra_kwargs,expected_reason",
+    [
+        ({"sing_box_status": "down"}, {"sing_box_status": "down"}, {}, "sing_box_down"),
+        ({}, {"listener_2080": False}, {}, "mixed_listener_missing"),
+        ({}, {"backend_health": "down"}, {}, "backend_unreachable"),
+        ({}, {"direct_ip": ""}, {}, "wan_down"),
+        ({"last_seen_at": datetime(2026, 1, 1, tzinfo=UTC)}, {}, {}, "vpn_agent_down"),
+        ({}, {}, {"queued": 1}, "command_queue_dirty"),
+        ({}, {}, {"critical": 1}, "critical_incident_open"),
+        ({"applied_config_version": 4}, {}, {}, "pending_version_missing"),
+        ({"vpn_config_id": "00000000-0000-0000-0000-000000000999"}, {}, {}, "pending_version_scope_mismatch"),
+    ],
+)
+def test_recovery_apply_blocks_unsafe_profile_path_failure_states(monkeypatch, context_overrides, event_overrides, extra_kwargs, expected_reason):
+    event = {"backend_health": "ok", "listener_2080": True, "sing_box_status": "running", "direct_ip": "198.51.100.10"}
+    event.update(event_overrides)
+    install_recovery_readiness(monkeypatch, recovery_apply_context(**context_overrides), event, **extra_kwargs)
+    result = main.router_recovery_apply_readiness(
+        "00000000-0000-0000-0000-000000000303",
+        "00000000-0000-0000-0000-000000000305",
+        4,
+    )
+    assert result["enabled"] is False
+    assert expected_reason in result["reasons"]
+
+
+def test_normal_apply_readiness_still_requires_success_verified(monkeypatch):
+    install_recovery_readiness(monkeypatch)
+    result = main.router_apply_readiness("00000000-0000-0000-0000-000000000303")
+    assert result["enabled"] is False
+    assert "last_healthcheck_not_proxy_verified" in result["reasons"]
+
+
+def test_pending_recovery_apply_queues_one_command_without_provider_or_new_version(monkeypatch):
+    policy, context = phase5b_policy()
+    full_context = {**context, **recovery_apply_context()}
+    commands = []
+
+    monkeypatch.setattr(main, "exact_canary_scope_context", lambda *_args: (full_context, []))
+    monkeypatch.setattr(main, "canary_secret_storage_readiness", lambda _context: {"ready": True})
+    monkeypatch.setattr(main, "router_recovery_apply_readiness", lambda *_args, **_kwargs: {"enabled": True, "reasons": [], "mode": "recovery_apply"})
+    monkeypatch.setattr(main, "get_router_apply_context", lambda _router_id: full_context)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "provider_refresh_profile", lambda *_args, **_kwargs: pytest.fail("provider refresh must not run"))
+    monkeypatch.setattr(main, "store_refreshed_access_profile", lambda *_args, **_kwargs: pytest.fail("new profile version must not be created"))
+
+    def fake_create_router_command(router_id, command_type, payload, channel_id=None, config_version=None):
+        commands.append((router_id, command_type, payload, channel_id, config_version))
+        return {"id": "00000000-0000-0000-0000-000000000701", "command_type": command_type, "status": "queued", "config_version": config_version}
+
+    monkeypatch.setattr(main, "create_router_command", fake_create_router_command)
+    result = main.queue_pending_recovery_apply(
+        context["client_id"],
+        context["site_id"],
+        context["router_id"],
+        context["internet_channel_id"],
+        context["vpn_config_id"],
+        context["stealthsurf_account_id"],
+        4,
+    )
+    assert result["status"] == "queued"
+    assert len(commands) == 1
+    assert commands[0][1] == "apply_connection_url"
+    assert commands[0][2]["config_version"] == 4
+    assert commands[0][2]["recovery_remediation_profile_id"] == context["vpn_config_id"]
+
+
 def test_phase5b_cli_parser_danger_flag():
     args = build_parser().parse_args([
         "automation-configure-active",

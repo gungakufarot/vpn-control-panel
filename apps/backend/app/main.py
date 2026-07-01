@@ -889,8 +889,7 @@ def get_router_apply_context(router_id: str) -> dict[str, Any]:
     return row
 
 
-def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[str, Any]:
-    context = get_router_apply_context(router_id)
+def router_apply_base_reasons(context: dict[str, Any]) -> list[str]:
     reasons: list[str] = []
     if context.get("status") != "podkop_running":
         reasons.append("router_status_not_podkop_running")
@@ -900,21 +899,19 @@ def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[
         reasons.append("podkop_url_field_not_confirmed")
     if int(context.get("mixed_proxy_port") or 0) != 2080:
         reasons.append("mixed_proxy_port_not_2080")
-    if context.get("last_healthcheck_status") not in APPLY_SUCCESS_STATUSES:
-        reasons.append("last_healthcheck_not_proxy_verified")
     if not context.get("internet_channel_id"):
         reasons.append("router_not_bound_to_internet_channel")
     if not context.get("vpn_config_id"):
         reasons.append("internet_channel_has_no_assigned_vpn_config")
     if not context.get("connection_url_secret_id"):
         reasons.append("assigned_vpn_config_has_no_encrypted_url")
-    backup_state = None
-    if include_backup:
-        backup_state = backup_status({})
-        if backup_state.get("status") != "ready":
-            reasons.append("backup_status_not_ready")
+    return reasons
+
+
+def apply_readiness_response(context: dict[str, Any], reasons: list[str], backup_state: dict[str, Any] | None = None, mode: str = "normal") -> dict[str, Any]:
     return {
         "enabled": not reasons,
+        "mode": mode,
         "reasons": reasons,
         "router": sanitize_value(context),
         "backup_status": {"status": backup_state.get("status"), "last_snapshot_id": backup_state.get("last_snapshot_id")} if backup_state else None,
@@ -927,6 +924,157 @@ def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[
             "mixed_proxy_port": context.get("mixed_proxy_port"),
         },
     }
+
+
+def backup_readiness_reasons(include_backup: bool) -> tuple[list[str], dict[str, Any] | None]:
+    if not include_backup:
+        return [], None
+    backup_state = None
+    reasons: list[str] = []
+    backup_state = backup_status({})
+    if backup_state.get("status") != "ready":
+        reasons.append("backup_status_not_ready")
+    return reasons, backup_state
+
+
+def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    reasons = router_apply_base_reasons(context)
+    if context.get("last_healthcheck_status") not in APPLY_SUCCESS_STATUSES:
+        reasons.append("last_healthcheck_not_proxy_verified")
+    backup_reasons, backup_state = backup_readiness_reasons(include_backup)
+    reasons.extend(backup_reasons)
+    return apply_readiness_response(context, reasons, backup_state, "normal")
+
+
+def latest_profile_path_failure_event(router_id: str, channel_id: str) -> dict[str, Any]:
+    row = query_one(
+        "select last_event_json from incidents where router_id = %s and internet_channel_id = %s "
+        "and incident_type = 'profile_path_failed' and status in ('open', 'acknowledged') "
+        "order by last_seen_at desc nulls last, created_at desc limit 1",
+        (router_id, channel_id),
+    )
+    return (row or {}).get("last_event_json") or {}
+
+
+def count_router_commands_in_progress(router_id: str) -> int:
+    row = query_one("select count(*) command_count from commands where router_id = %s and status in ('queued', 'running')", (router_id,))
+    return int((row or {}).get("command_count") or 0)
+
+
+def count_open_critical_incidents(router_id: str | None = None, channel_id: str | None = None) -> int:
+    if router_id and channel_id:
+        row = query_one(
+            "select count(*) incident_count from incidents where router_id = %s and internet_channel_id = %s "
+            "and status in ('open', 'acknowledged') and severity = 'critical'",
+            (router_id, channel_id),
+        )
+    else:
+        row = query_one("select count(*) incident_count from incidents where status in ('open', 'acknowledged') and severity = 'critical'")
+    return int((row or {}).get("incident_count") or 0)
+
+
+def count_stuck_automation_locks() -> int:
+    row = query_one("select count(*) lock_count from automation_locks where released_at is null and expires_at <= now()")
+    return int((row or {}).get("lock_count") or 0)
+
+
+def router_agent_recent(context: dict[str, Any], max_age_seconds: int = 180) -> bool:
+    last_seen = context.get("last_seen_at")
+    if not isinstance(last_seen, datetime):
+        return False
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=UTC)
+    return last_seen >= now_utc() - timedelta(seconds=max_age_seconds)
+
+
+def router_recovery_apply_readiness(router_id: str, profile_id: str, config_version: int, include_backup: bool = True) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    reasons = router_apply_base_reasons(context)
+    channel_id = str(context.get("internet_channel_id") or "")
+    expected_profile_id = str(profile_id)
+    try:
+        expected_version = int(config_version)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="invalid_config_version") from exc
+
+    if str(context.get("vpn_config_id") or "") != expected_profile_id or str(context.get("assigned_vpn_config_id") or "") != expected_profile_id:
+        reasons.append("pending_version_scope_mismatch")
+    if int(context.get("config_version") or 0) != expected_version:
+        reasons.append("pending_version_mismatch")
+    if int(context.get("applied_config_version") or 0) >= expected_version:
+        reasons.append("pending_version_missing")
+
+    health_status = normalize_health_status(context.get("last_healthcheck_status"))
+    if health_status != "profile_path_failed":
+        reasons.append("recovery_health_not_profile_path_failed")
+    event = latest_profile_path_failure_event(router_id, channel_id) if channel_id else {}
+    if not event:
+        reasons.append("profile_path_failure_event_missing")
+    else:
+        if str(event.get("backend_health") or "").lower() != "ok":
+            reasons.append("backend_unreachable")
+        if not bool_from_payload(event.get("listener_2080"), False):
+            reasons.append("mixed_listener_missing")
+        if str(event.get("sing_box_status") or "") != "running":
+            reasons.append("sing_box_down")
+        if not event.get("direct_ip"):
+            reasons.append("wan_down")
+    if context.get("sing_box_status") != "running":
+        reasons.append("sing_box_down")
+    if not context.get("agent_token_hash") or not router_agent_recent(context):
+        reasons.append("vpn_agent_down")
+    if count_router_commands_in_progress(router_id) > 0:
+        reasons.append("command_queue_dirty")
+    if count_open_critical_incidents(router_id, channel_id) > 0:
+        reasons.append("critical_incident_open")
+    if count_stuck_automation_locks() > 0:
+        reasons.append("active_lock_stuck")
+    backup_reasons, backup_state = backup_readiness_reasons(include_backup)
+    reasons.extend(backup_reasons)
+    return apply_readiness_response(context, reasons, backup_state, "recovery_apply")
+
+
+def queue_pending_recovery_apply(
+    client_id: str,
+    site_id: str,
+    router_id: str,
+    channel_id: str,
+    profile_id: str,
+    provider_credential_id: str,
+    config_version: int,
+) -> dict[str, Any]:
+    context, reasons = exact_canary_scope_context(client_id, site_id, router_id, channel_id, profile_id, provider_credential_id)
+    if not context:
+        raise HTTPException(status_code=400, detail={"reasons": reasons})
+    secret_readiness = canary_secret_storage_readiness(context)
+    if not secret_readiness.get("ready"):
+        reasons.append(str(secret_readiness.get("reason") or "secret_storage_unavailable"))
+    readiness = router_recovery_apply_readiness(router_id, profile_id, config_version)
+    if not readiness.get("enabled"):
+        reasons.extend(f"router_not_ready:{reason}" for reason in readiness.get("reasons") or [])
+    if reasons:
+        raise HTTPException(status_code=400, detail={"reasons": reasons, "readiness": readiness, "secret_storage": secret_readiness})
+    apply_context = get_router_apply_context(router_id)
+    command_payload = {
+        "podkop_url_field": apply_context.get("podkop_url_field"),
+        "mixed_proxy_port": int(apply_context.get("mixed_proxy_port") or 2080),
+        "url_secret_id": str(apply_context.get("connection_url_secret_id")),
+        "rollback_on_fail": True,
+        "vpn_config_id": profile_id,
+        "recovery_remediation_profile_id": profile_id,
+        "phase": "5C.3.1",
+        "masked_vpn_url": apply_context.get("connection_url_masked"),
+        "config_version": config_version,
+    }
+    command = create_router_command(router_id, "apply_connection_url", command_payload, channel_id, config_version)
+    audit_log(
+        "pending_recovery_apply_queued",
+        "router",
+        router_id,
+        {"command_id": str(command["id"]), "profile_id": profile_id, "config_version": config_version, "scope_key": automation_scope_key(router_id, channel_id, profile_id)},
+    )
+    return sanitize_value({"status": "queued", "command": command, "readiness": readiness, "secret_storage": secret_readiness})
 
 
 def create_router_command(router_id: str, command_type: str, payload: dict[str, Any], internet_channel_id: str | None = None, config_version: int | None = None) -> dict[str, Any]:
