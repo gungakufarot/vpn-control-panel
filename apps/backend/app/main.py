@@ -1994,6 +1994,35 @@ def incident_title(incident_type: str) -> str:
     return labels.get(incident_type, "Проверка устройства не прошла")
 
 
+HEALTH_INCIDENT_TYPES = (
+    "profile_path_failed",
+    "wan_down",
+    "backend_unreachable",
+    "sing_box_down",
+    "mixed_listener_missing",
+    "podkop_missing",
+)
+
+
+def resolve_health_incidents_after_success(router_id: str, channel_id: str | None, source: str) -> list[dict[str, Any]]:
+    if not channel_id:
+        return []
+    resolved = query_all(
+        "update incidents set status = 'resolved', resolved_at = now(), last_seen_at = now(), updated_at = now() "
+        "where router_id = %s and internet_channel_id = %s and status in ('open', 'acknowledged') "
+        "and incident_type = any(%s) returning id, incident_type, severity, status, resolved_at",
+        (router_id, channel_id, list(HEALTH_INCIDENT_TYPES)),
+    )
+    for incident in resolved:
+        audit_log(
+            "incident_resolved_by_watchdog_success",
+            "incident",
+            str(incident["id"]),
+            {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident.get("incident_type"), "source": source},
+        )
+    return resolved
+
+
 def record_watchdog_router_state(router_id: str, payload: dict[str, Any], incident_id: str | None = None, decision: dict[str, Any] | None = None) -> None:
     status_value = normalize_health_status(payload.get("health_status") or payload.get("incident_type"))
     direct_ip = payload.get("direct_ip") or None
@@ -2027,8 +2056,9 @@ def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: di
     incident_type = normalize_health_status(payload.get("incident_type") or payload.get("health_status"))
     if incident_type == "success_verified":
         record_watchdog_router_state(router_id, {**payload, "consecutive_failures": 0, "failed_seconds": 0})
-        audit_log("watchdog_health_success", "router", router_id, {"internet_channel_id": channel_id, "health_status": incident_type, "source": source})
-        return {"status": "ok", "incident": None, "decision": None, "task": None}
+        resolved_incidents = resolve_health_incidents_after_success(router_id, channel_id, source)
+        audit_log("watchdog_health_success", "router", router_id, {"internet_channel_id": channel_id, "health_status": incident_type, "source": source, "resolved_incident_count": len(resolved_incidents)})
+        return {"status": "ok", "incident": None, "decision": None, "task": None, "resolved_incident_count": len(resolved_incidents)}
     event = sanitize_value(
         {
             "source": source,

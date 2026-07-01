@@ -375,6 +375,35 @@ def test_phase5b_ineligible_health_status_blocks_active_refresh(monkeypatch):
     assert decision["actual_refresh_executed"] is False
 
 
+def test_watchdog_success_resolves_open_health_incidents_without_commands(monkeypatch):
+    router_id = "00000000-0000-0000-0000-000000000303"
+    channel_id = "00000000-0000-0000-0000-000000000304"
+    incident_id = "00000000-0000-0000-0000-000000000321"
+    executed = []
+    audits = []
+
+    def fake_query_all(sql, params=()):
+        assert "automation_actions" not in sql
+        assert "commands" not in sql
+        assert params[0] == router_id
+        assert params[1] == channel_id
+        assert "profile_path_failed" in params[2]
+        assert "automation_rollback_failed" not in params[2]
+        return [{"id": incident_id, "incident_type": "profile_path_failed", "severity": "warning", "status": "resolved"}]
+
+    monkeypatch.setattr(main, "query_all", fake_query_all)
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, params)))
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+
+    result = main.upsert_watchdog_incident(router_id, channel_id, {"health_status": "success_verified", "sing_box_status": "running"}, "watchdog")
+
+    assert result["resolved_incident_count"] == 1
+    assert any(args[0] == "incident_resolved_by_watchdog_success" and args[2] == incident_id for args, _kwargs in audits)
+    assert any(args[0] == "watchdog_health_success" and args[3]["resolved_incident_count"] == 1 for args, _kwargs in audits)
+    assert any("update routers" in sql for sql, _params in executed)
+    assert not any("insert into commands" in sql or "automation_actions" in sql for sql, _params in executed)
+
+
 def test_phase5b_cli_parser_danger_flag():
     args = build_parser().parse_args([
         "automation-configure-active",
