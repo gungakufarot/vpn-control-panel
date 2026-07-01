@@ -70,10 +70,21 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
   set +a
 fi
 
-RESTIC_REPOSITORY_VALUE="${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-rclone:gdrive:control-panel-backups}}"
+RESTIC_REPOSITORY_VALUE="${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-}}"
+BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE:-}"
+BACKUP_RESTIC_PATH="${BACKUP_RESTIC_PATH:-control-panel-backups}"
+if [[ -z "${RESTIC_REPOSITORY_VALUE}" && -n "${BACKUP_RCLONE_REMOTE}" ]]; then
+  BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE%:}:"
+  RESTIC_REPOSITORY_VALUE="rclone:${BACKUP_RCLONE_REMOTE}${BACKUP_RESTIC_PATH}"
+fi
 
 if [[ -z "${RESTIC_PASSWORD:-}" ]]; then
   printf 'error=restic_password_missing\n' >&2
+  exit 1
+fi
+
+if [[ -z "${RESTIC_REPOSITORY_VALUE}" ]]; then
+  printf 'error=restic_repository_missing\n' >&2
   exit 1
 fi
 

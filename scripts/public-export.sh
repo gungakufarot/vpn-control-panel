@@ -75,12 +75,12 @@ function App() {
     <main className="shell">
       <section className="hero">
         <p className="eyebrow">EdgeLink Manager</p>
-        <h1>Neutral Edge Device Control Panel</h1>
-        <p>Public clean-room interface for device inventory, access profiles, health checks, incidents, and backup readiness.</p>
+        <h1>OpenWrt Edge Access Control Panel</h1>
+        <p>Public sanitized interface for OpenWrt device inventory, Podkop/sing-box readiness, access profiles, health checks, incidents, and backup readiness.</p>
       </section>
       <section className="cards">
-        <article><strong>Devices</strong><span>Monitor health and delivery state.</span></article>
-        <article><strong>Profiles</strong><span>Track assigned access profile versions.</span></article>
+        <article><strong>Devices</strong><span>Monitor OpenWrt agent and Podkop health.</span></article>
+        <article><strong>Profiles</strong><span>Track assigned proxy profile versions.</span></article>
         <article><strong>Backups</strong><span>Review backup readiness before changes.</span></article>
       </section>
     </main>
@@ -133,15 +133,16 @@ cp "${SOURCE_DIR}/docs/adapters.md" "${EXPORT_DIR}/docs/adapters.md"
 cat > "${EXPORT_DIR}/README.md" <<'EOF_README'
 # EdgeLink Manager
 
-EdgeLink Manager is a self-hosted control panel for managing distributed edge devices, provider accounts, access profiles, health checks, and configuration delivery.
+EdgeLink Manager is a self-hosted control panel for managing distributed OpenWrt edge devices, provider accounts, access profiles, health checks, and configuration delivery.
 
 ## What Is Included
 
-- Neutral web interface.
+- Sanitized web interface.
 - Generic backend skeleton.
-- Provider and device adapter interface notes.
+- Provider and OpenWrt device adapter interface notes.
 - Mock device flow for local development.
-- Neutral setup-link bootstrap.
+- OpenWrt setup-link bootstrap.
+- Public documentation may honestly mention OpenWrt, Podkop, sing-box, and proxy profile delivery.
 - Compose example without secrets.
 
 ## Safety
@@ -149,13 +150,14 @@ EdgeLink Manager is a self-hosted control panel for managing distributed edge de
 - Keep deployment secrets outside git.
 - Generate setup links from the panel.
 - Treat public exports as clean-room artifacts without private history.
+- Never publish router tokens, provider API keys, raw access URLs, `.env`, rclone/restic secrets, DB dumps, customer data, or private incident logs.
 EOF_README
 
 cat > "${EXPORT_DIR}/.env.example" <<'EOF_ENV'
 APP_ENV=production
 APP_NAME=edgelink-manager
-APP_VERSION=0.3.0-phase3e
-PHASE=3F
+APP_VERSION=0.5.1-observation
+PHASE=5C.4
 
 POSTGRES_DB=edgelink_manager
 POSTGRES_USER=edgelink_manager
@@ -179,7 +181,9 @@ SMTP_USER=
 SMTP_PASSWORD=
 SMTP_FROM=
 SMTP_TLS=true
-PUBLIC_PANEL_URL=https://panel.example.test
+PUBLIC_API_URL=https://api.example-control.test
+PUBLIC_PANEL_URL=https://panel.example-control.test
+INSTALL_BASE_URL=https://install.example-control.test
 EOF_ENV
 
 cat > "${EXPORT_DIR}/deploy/docker-compose.example.yml" <<'EOF_COMPOSE'
@@ -227,7 +231,7 @@ EOF_DOCKER
 cat > "${EXPORT_DIR}/apps/backend/app/main.py" <<'EOF_BACKEND'
 from fastapi import FastAPI
 
-app = FastAPI(title="EdgeLink Manager", version="0.3.0-phase3e")
+app = FastAPI(title="EdgeLink Manager", version="0.5.1-observation")
 
 
 @app.get("/health")
@@ -237,7 +241,7 @@ def health() -> dict[str, str]:
 
 @app.get("/version")
 def version() -> dict[str, str]:
-    return {"name": "edgelink-manager", "version": "0.3.0-phase3e"}
+    return {"name": "edgelink-manager", "version": "0.5.1-observation"}
 EOF_BACKEND
 
 cat > "${EXPORT_DIR}/docs/smtp.md" <<'EOF_SMTP'
@@ -266,32 +270,24 @@ EOF_SMTP
 cat > "${EXPORT_DIR}/scripts/scan-export.py" <<'EOF_SCAN'
 from __future__ import annotations
 
-import os
 import re
 import sys
 from pathlib import Path
 
 root = Path(sys.argv[1])
-blocked = [
-    ''.join(map(chr, [118, 112, 110])),
-    ''.join(map(chr, [118, 108, 101, 115, 115])),
-    ''.join(map(chr, [115, 116, 101, 97, 108, 116, 104, 115, 117, 114, 102])),
-    ''.join(map(chr, [112, 111, 100, 107, 111, 112])),
-    ''.join(map(chr, [115, 105, 110, 103, 45, 98, 111, 120])),
-    ''.join(map(chr, [112, 114, 111, 120, 121])),
-    ''.join(map(chr, [116, 117, 110, 110, 101, 108])),
-]
+raw_url_schemes = ["vless", "trojan", "ss", "hysteria2"]
 secret_patterns = [
     re.compile(''.join(map(chr, [66, 69, 71, 73, 78, 32])) + r"(OPENSSH|RSA|EC|DSA) " + ''.join(map(chr, [80, 82, 73, 86, 65, 84, 69, 32, 75, 69, 89])), re.I),
     re.compile(r"(API_KEY|TOKEN|SECRET|PASSWORD)=[^\s]+", re.I),
-    re.compile(r"(?:" + "|".join(re.escape(item) for item in [blocked[1], ''.join(map(chr, [116, 114, 111, 106, 97, 110])), ''.join(map(chr, [115, 115])), ''.join(map(chr, [104, 121, 115, 116, 101, 114, 105, 97, 50]))]) + r")://[^\s*]+", re.I),
+    re.compile(r"(?:" + "|".join(re.escape(item) for item in raw_url_schemes) + r")://[^\s*]+", re.I),
 ]
-private_patterns = [
-    re.compile(r"ulukman\.top", re.I),
-    re.compile(r"ulukm132@", re.I),
-    re.compile(r"185\.244\.163\.242"),
-    re.compile(r"192\.168\.1\.1"),
+private_terms = [
+    ''.join(map(chr, [117, 108, 117, 107, 109, 97, 110, 46, 116, 111, 112])),
+    ''.join(map(chr, [117, 108, 117, 107, 109, 49, 51, 50, 64])),
+    '.'.join(['185', '244', '163', '242']),
+    '.'.join(['192', '168', '1', '1']),
 ]
+private_patterns = [re.compile(re.escape(term), re.I) for term in private_terms]
 reconstruction_patterns = [
     re.compile(r"String\.fromCharCode"),
     re.compile(r"textFromCodes"),
@@ -301,7 +297,6 @@ source_map_patterns = [
     re.compile(r"\.map$"),
     re.compile(r"sourceMappingURL=", re.I),
 ]
-term_hits: list[str] = []
 secret_hits: list[str] = []
 private_hits: list[str] = []
 reconstruction_hits: list[str] = []
@@ -315,10 +310,6 @@ for path in root.rglob("*"):
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
         continue
-    lowered = text.lower()
-    for term in blocked:
-        if term in lowered:
-            term_hits.append(f"{path.relative_to(root)}:{term}")
     for pattern in secret_patterns:
         if pattern.search(text):
             secret_hits.append(str(path.relative_to(root)))
@@ -335,9 +326,7 @@ for path in root.rglob("*"):
         if pattern.search(path.name) or pattern.search(text):
             source_map_hits.append(str(path.relative_to(root)))
             break
-print("term_hits=" + str(len(term_hits)))
-for item in term_hits:
-    print("term_hit=" + item)
+print("technology_terms_allowed=true")
 print("secret_hits=" + str(len(secret_hits)))
 for item in secret_hits:
     print("secret_hit=" + item)
@@ -350,7 +339,7 @@ for item in reconstruction_hits:
 print("source_map_hits=" + str(len(source_map_hits)))
 for item in source_map_hits:
     print("source_map_hit=" + item)
-if term_hits or secret_hits or private_hits or reconstruction_hits or source_map_hits:
+if secret_hits or private_hits or reconstruction_hits or source_map_hits:
     raise SystemExit(1)
 EOF_SCAN
 

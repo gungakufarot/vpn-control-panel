@@ -10,13 +10,15 @@ Provision a new OpenWrt router from a clean or supported base state so it can re
 
 Do not duplicate-install sing-box when the official Podkop installer already installs it.
 
-The official Podkop installer command is:
+The official upstream Podkop installer source is:
 
 ```sh
 sh <(wget -O - https://raw.githubusercontent.com/itdoginfo/podkop/refs/heads/main/install.sh)
 ```
 
 OpenWrt `ash` does not support process substitution, so installer scripts should run the same source through a compatible form such as `wget -O - URL | sh`.
+
+For user-facing installs, do not fetch GitHub raw directly by default. Mirror or pin the reviewed Podkop installer through the install-domain artifact flow, publish its checksum, then verify it before execution.
 
 Installer logic must be:
 
@@ -65,6 +67,8 @@ Our own domain/server should be used for:
 - Panel/API runtime.
 - Router registration endpoint.
 - Install metadata.
+- Channel manifests and checksums.
+- Mirrored or pinned Podkop installer artifact.
 - Optional fallback/mirror logic.
 
 Reason: GitHub raw may be blocked or unavailable from some networks.
@@ -74,6 +78,9 @@ Reason: GitHub raw may be blocked or unavailable from some networks.
 - Fetch installer from our own install domain/server.
 - Validate checksum/signature if available.
 - Run dry-run first.
+- Fetch channel manifest from `https://install.<our-domain>/openwrt/<stable|beta>/manifest.json`.
+- Verify checksums for downloaded agent scripts and init scripts.
+- Verify the mirrored/pinned Podkop installer checksum before execution.
 - Install Podkop using the official installer if Podkop is not already installed.
 - Verify Podkop installed.
 - Verify sing-box installed by Podkop.
@@ -82,6 +89,8 @@ Reason: GitHub raw may be blocked or unavailable from some networks.
 - Configure panel URL.
 - Configure registration token without printing it.
 - Register router.
+- Exchange the one-time registration token for a router agent token through `/api/router/enroll`.
+- Store only the router ID and router agent token in `/etc/vpn-agent/config` with mode `0600`.
 - Enable required services.
 - Start required services.
 - Run healthcheck.
@@ -114,8 +123,45 @@ The installer should support:
 - No Podkop reinstall if Podkop is already installed unless `--force` is used.
 - No separate sing-box install by default.
 - Backup existing vpn-agent/watchdog configs before changing them.
+- Token-in-header agent communication; router tokens must not be sent in result/incident POST bodies.
+- Root-only local backups and raw URL cleanup policy.
 - Preserve network, firewall, WAN, and PPPoE by default.
 - Fail safely with a clear final status.
+
+## Install Artifact Manifest
+
+The current lab-ready manifest is flat JSON so OpenWrt `ash` can parse it without `jq`:
+
+```json
+{
+  "name": "edgelink-openwrt-installer",
+  "version": "0.5.1-observation",
+  "channel": "stable",
+  "publishable_execute": "true",
+  "podkop_install_url": "https://install.example-control.test/openwrt/stable/podkop-install.sh",
+  "podkop_install_sha256": "...",
+  "vpn_agent_url": "https://install.example-control.test/openwrt/stable/vpn-agent",
+  "vpn_agent_sha256": "..."
+}
+```
+
+The full generated manifest also includes `vpn-agent-apply`, `vpn-agent-healthcheck`, `vpn-agent-watchdog`, and init-script URLs/checksums.
+
+Build command:
+
+```bash
+INSTALL_BASE_URL=https://install.example-control.test CHANNEL=stable PODKOP_INSTALLER_FILE=/secure/input/podkop-install.sh scripts/build-openwrt-install-artifacts.sh
+```
+
+If `PODKOP_INSTALLER_FILE` is omitted, the generated manifest is dry-run only and execute mode must remain blocked by the missing Podkop checksum.
+
+## Raw URL Backup Policy
+
+- `/etc/vpn-agent/backups` and per-apply backup directories are root-only.
+- Raw URL helper files are never printed and never uploaded to the backend.
+- Masked diagnostics are retained for troubleshooting.
+- `old-url.raw` and raw diagnostic files are deleted after a successful apply plus health observation.
+- Stale raw helper files are also removed after `RAW_URL_RETENTION_DAYS`, default `7`.
 
 ## Registration
 
@@ -155,8 +201,8 @@ Router installer production readiness: NO-GO.
 
 Reason:
 
-- Initial skeleton scripts exist, but the full hosted installer, signed checksums, install metadata endpoint, registration endpoint contract, and clean-router test matrix still need dedicated validation.
+- Lab-ready installer and artifact builder exist, but hosted install-domain publishing, Podkop mirror/pin validation, signature policy, registration endpoint lab run, reboot persistence, and clean-router test matrix still need dedicated validation.
 
 Recommended next installer task:
 
-- Build a hosted installer artifact pipeline on `https://install.<our-domain>/openwrt.sh` with checksums and a lab-router test run.
+- Publish generated artifacts to `https://install.<our-domain>/openwrt.sh` and `https://install.<our-domain>/openwrt/<channel>/manifest.json`, then run a clean lab-router dry-run and execute validation.

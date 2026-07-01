@@ -902,11 +902,12 @@ function EnrollmentPage({ clients, sites, channels, tokens, reload }) {
 
 function BackupsPage({ backupStatus }) {
   const restore = backupStatus?.restore_test || {};
+  const backupRemoteConfigured = backupStatus?.backup_remote_configured ?? backupStatus?.gdrive_remote_configured;
   return (
     <section className="panel readable">
       <h2>Резервные копии</h2>
       <div className="status-row"><span>Инструмент копирования установлен</span><Badge tone={backupStatus?.rclone_installed ? 'ok' : 'danger'}>{String(backupStatus?.rclone_installed)}</Badge></div>
-      <div className="status-row"><span>Хранилище настроено</span><Badge tone={backupStatus?.gdrive_remote_configured ? 'ok' : 'warn'}>{String(backupStatus?.gdrive_remote_configured)}</Badge></div>
+      <div className="status-row"><span>Хранилище настроено</span><Badge tone={backupRemoteConfigured ? 'ok' : 'warn'}>{String(backupRemoteConfigured)}</Badge></div>
       <div className="status-row"><span>Архиватор установлен</span><Badge tone={backupStatus?.restic_installed ? 'ok' : 'warn'}>{String(backupStatus?.restic_installed)}</Badge></div>
       <div className="status-row"><span>Ключ архива доступен</span><Badge tone={backupStatus?.restic_password_present ? 'ok' : 'warn'}>{String(backupStatus?.restic_password_present)}</Badge></div>
       <div className="status-row"><span>Репозиторий инициализирован</span><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{String(backupStatus?.restic_repository_initialized)}</Badge></div>

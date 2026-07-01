@@ -1,6 +1,6 @@
 # Public Release Plan
 
-The current repository must remain private.
+The current operational repository must remain private until a separate public branch or repository is built from reviewed sanitized content.
 
 Plan:
 
@@ -9,12 +9,12 @@ Plan:
 3. Future public repository name: `edgelink-manager`.
 4. Create the public repository from a clean sanitized export, not by changing current repository visibility.
 5. Do not include old git history in the public repository.
-6. Public repository should contain generic core, neutral UI, generic provider interfaces, mock provider, mock device, and neutral OpenWrt bootstrap.
-7. Private repository keeps real provider adapters, real device connector internals, deployment secrets, and provider-specific operational docs.
+6. Public repository may honestly describe OpenWrt, Podkop, sing-box, router agents, and proxy profile delivery.
+7. Private repository keeps deployment secrets, private identifiers, private operational logs, and provider-specific credentials.
 
 Before any public export:
 
 - Run a secret scan.
 - Run frontend bundle text scan.
-- Remove provider-specific implementation names from public docs.
+- Remove private provider account names, real domains, real IPs, and private IDs from public docs.
 - Keep real deployment domains, tokens, and operational accounts out of public examples.

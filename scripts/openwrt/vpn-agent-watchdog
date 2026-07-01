@@ -119,7 +119,6 @@ run_check() {
   save_state "$status_value" "$consecutive"
 
   api_post_incident "router_id=${ROUTER_ID}
-router_token=${ROUTER_TOKEN}
 internet_channel_id=${channel_id}
 report_type=${report_type}
 incident_type=${status_value}

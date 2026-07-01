@@ -6,7 +6,7 @@ Default deployment state:
 
 ```text
 SMTP_ENABLED=false
-PUBLIC_PANEL_URL=https://panel.ulukman.top
+PUBLIC_PANEL_URL=https://panel.example-control.test
 ```
 
 When SMTP is disabled:
@@ -25,7 +25,7 @@ SMTP_USER=
 SMTP_PASSWORD=
 SMTP_FROM=
 SMTP_TLS=true
-PUBLIC_PANEL_URL=https://panel.ulukman.top
+PUBLIC_PANEL_URL=https://panel.example-control.test
 ```
 
 Gmail note:
@@ -48,19 +48,18 @@ Testing after credentials are added:
 Emergency CLI password reset:
 
 ```bash
-docker compose exec backend python -m app.cli reset-admin-password --email ulukm132@gmail.com
+docker compose exec backend python -m app.cli reset-admin-password --email admin@example.com
 ```
 
 Non-interactive emergency mode:
 
 ```bash
-NEW_ADMIN_PASSWORD='...' docker compose exec backend python -m app.cli reset-admin-password --email ulukm132@gmail.com --from-env
+NEW_ADMIN_PASSWORD='...' docker compose exec backend python -m app.cli reset-admin-password --email admin@example.com --from-env
 ```
 
 Warning: environment-based use may remain in shell history depending on shell usage.
 
-Admin account distinction:
+Operational account distinction:
 
-- Admin/login account: `ulukm132@gmail.com`
-- Backup storage Google account: `ulukm1324@gmail.com`
-- This distinction is private operational documentation and must be removed from any public export.
+- Admin/login account and backup storage account should be separate when possible.
+- Do not publish real account addresses in public docs or examples.

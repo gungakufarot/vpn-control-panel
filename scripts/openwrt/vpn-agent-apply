@@ -12,6 +12,7 @@ fi
 . "$CONFIG_FILE"
 CONFIG_PODKOP_URL_FIELD="${PODKOP_URL_FIELD:-podkop.main.proxy_string}"
 CONFIG_MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
+RAW_URL_RETENTION_DAYS="${RAW_URL_RETENTION_DAYS:-7}"
 
 parse_command_value() {
   key="$1"
@@ -50,12 +51,31 @@ mask_urls() {
   sed -E 's#[[:alnum:]+.-]+://[^[:space:]]*#hidden://***#g'
 }
 
+cleanup_expired_raw_url_files() {
+  case "$RAW_URL_RETENTION_DAYS" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ -d /etc/vpn-agent/backups ] || return 0
+  find /etc/vpn-agent/backups -type f -name 'old-url.raw' -mtime +"$RAW_URL_RETENTION_DAYS" -exec rm -f {} \; 2>/dev/null || true
+  find /etc/vpn-agent/backups -type f -name '*.raw.txt' -mtime +"$RAW_URL_RETENTION_DAYS" -exec rm -f {} \; 2>/dev/null || true
+}
+
+cleanup_current_raw_url_files() {
+  dir="$1"
+  rm -f "$dir/old-url.raw" "$dir/uci-podkop.before.raw.txt" 2>/dev/null || true
+  {
+    printf 'raw_url_files_cleaned=1\n'
+    printf 'cleanup_reason=successful_apply_observed\n'
+    printf 'retention_days=%s\n' "$RAW_URL_RETENTION_DAYS"
+  } > "$dir/raw-url-cleanup.txt" 2>/dev/null || true
+  chmod 600 "$dir/raw-url-cleanup.txt" 2>/dev/null || true
+}
+
 post_result() {
   status="$1"
   event="$2"
   extra="$3"
   api_post "router_id=${ROUTER_ID}
-router_token=${ROUTER_TOKEN}
 command_id=${COMMAND_ID}
 status=${status}
 event=${event}
@@ -128,6 +148,7 @@ if ! allowed_url "$NEW_URL"; then
 fi
 
 STAMP="$(date -u +%Y%m%d-%H%M%S 2>/dev/null || date +%Y%m%d-%H%M%S)"
+cleanup_expired_raw_url_files
 if [ "${INITIAL_PROVISION:-0}" = "1" ]; then
   BACKUP_DIR="/etc/vpn-agent/backups/initial-provision-${STAMP}"
 else
@@ -135,6 +156,7 @@ else
 fi
 umask 077
 mkdir -p "$BACKUP_DIR"
+chmod 700 /etc/vpn-agent/backups "$BACKUP_DIR" 2>/dev/null || true
 if [ ! -f /etc/config/podkop ]; then
   if [ "${INITIAL_PROVISION:-0}" = "1" ]; then
     : > /etc/config/podkop
@@ -149,9 +171,10 @@ cp /etc/config/podkop "$BACKUP_DIR/podkop.before" || {
 error_message=podkop_backup_failed"
   exit 1
 }
-uci show podkop > "$BACKUP_DIR/uci-podkop.before.raw.txt" 2>/dev/null || true
 uci show podkop 2>/dev/null | mask_urls > "$BACKUP_DIR/uci-podkop.before.masked.txt" || true
 uci -q get "$PODKOP_URL_FIELD" > "$BACKUP_DIR/old-url.raw" 2>/dev/null || true
+uci -q get "$PODKOP_URL_FIELD" 2>/dev/null | mask_urls > "$BACKUP_DIR/old-url.masked.txt" || true
+chmod 600 "$BACKUP_DIR"/* 2>/dev/null || true
 
 post_result "running" "router_podkop_backup_created" "backup_path=${BACKUP_DIR}"
 if [ "${INITIAL_PROVISION:-0}" = "1" ]; then
@@ -192,6 +215,7 @@ fi
 if [ "$HEALTH_STATUS" = "success_verified" ] || [ "$HEALTH_STATUS" = "service_running_proxy_verified" ]; then
   printf '%s\n' "${CONFIG_VERSION:-}" > /etc/vpn-agent/last_good_config_version
   printf '%s\n' "$HEALTH_STATUS" > /etc/vpn-agent/last_apply_status
+  cleanup_current_raw_url_files "$BACKUP_DIR"
   SUCCESS_EVENT="router_apply_success"
   [ "${INITIAL_PROVISION:-0}" = "1" ] && SUCCESS_EVENT="router_initial_provision_success"
   post_result "$HEALTH_STATUS" "$SUCCESS_EVENT" "backup_path=${BACKUP_DIR}

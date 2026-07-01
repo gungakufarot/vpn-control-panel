@@ -1,4 +1,5 @@
 import os
+import json
 import subprocess
 import uuid
 from datetime import UTC, datetime
@@ -51,8 +52,8 @@ def test_password_policy():
 
 
 def test_cli_reset_parser():
-    args = build_parser().parse_args(["reset-admin-password", "--email", "ulukm132@gmail.com", "--from-env"])
-    assert args.email == "ulukm132@gmail.com"
+    args = build_parser().parse_args(["reset-admin-password", "--email", "admin@example.com", "--from-env"])
+    assert args.email == "admin@example.com"
     assert args.from_env is True
 
 
@@ -974,6 +975,16 @@ def test_backup_probe_timeout_returns_failed_process(monkeypatch):
     assert "timed out" in result.stderr
 
 
+def test_backup_repository_derives_from_configurable_remote(monkeypatch):
+    monkeypatch.setattr(main.settings, "backup_restic_repository", "")
+    monkeypatch.setattr(main.settings, "backup_rclone_remote", "example-remote:")
+    monkeypatch.setattr(main.settings, "backup_restic_path", "edgelink-backups")
+    repository = main.configured_backup_repository()
+    assert repository == "rclone:example-remote:edgelink-backups"
+    assert main.configured_backup_remote(repository) == "example-remote:"
+    assert main.rclone_repository_path(repository) == "example-remote:edgelink-backups"
+
+
 def test_critical_incident_resolution_requires_confirmation(monkeypatch):
     app.dependency_overrides[main.require_admin] = lambda: {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "role": "admin"}
     monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"severity": "critical", "incident_type": "automation_rollback_failed"})
@@ -1001,3 +1012,108 @@ def test_cli_manual_refresh_push_preflights_before_provider_mutation(monkeypatch
     with pytest.raises(SystemExit) as exc:
         cli.automation_manual_refresh(args)
     assert exc.value.code == 1
+
+
+def test_router_command_result_uses_authorization_header_and_strips_body_tokens(monkeypatch):
+    router_id = "00000000-0000-0000-0000-000000000801"
+    command_id = "00000000-0000-0000-0000-000000000802"
+    token = "valid-router-token"
+    executed = []
+    audits = []
+    handled = []
+
+    def fake_query_one(sql, params=()):
+        if "from routers" in sql:
+            return {"id": router_id, "agent_token_hash": main.hash_token(token)}
+        if "from commands" in sql:
+            return {"id": command_id, "router_id": router_id, "command_type": "run_healthcheck", "payload_json": {}, "config_version": None}
+        return None
+
+    monkeypatch.setattr(main, "query_one", fake_query_one)
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, params)))
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+    monkeypatch.setattr(main, "handle_automation_command_result", lambda command, router, status, payload, command_status: handled.append(payload))
+
+    response = client.post(
+        "/api/router/command-result",
+        data=(
+            f"router_id={router_id}\n"
+            f"command_id={command_id}\n"
+            "status=success_verified\n"
+            "event=router_healthcheck_success\n"
+            "health_status=success_verified\n"
+            "router_token=bad\n"
+            "agent_token=bad2\n"
+        ),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain"},
+    )
+
+    assert response.status_code == 200
+    command_update = next((params for sql, params in executed if "update commands set" in sql), None)
+    assert command_update is not None
+    stored_result = json.loads(command_update[2])
+    assert "router_token" not in stored_result
+    assert "agent_token" not in stored_result
+    assert "bad" not in json.dumps(stored_result)
+    assert "bad2" not in json.dumps(stored_result)
+    assert all("bad" not in str(item) and "bad2" not in str(item) for item in audits)
+    assert handled
+
+
+def test_router_incident_uses_authorization_header_and_strips_body_tokens(monkeypatch):
+    router_id = "00000000-0000-0000-0000-000000000811"
+    channel_id = "00000000-0000-0000-0000-000000000812"
+    incident_id = "00000000-0000-0000-0000-000000000813"
+    token = "valid-router-token"
+    executed = []
+    inserted = []
+    audits = []
+
+    def fake_query_one(sql, params=()):
+        if "from routers" in sql:
+            return {"id": router_id, "agent_token_hash": main.hash_token(token)}
+        if "from incidents" in sql:
+            return None
+        return None
+
+    def fake_execute_one(sql, params=()):
+        inserted.append((sql, params))
+        return {"id": incident_id, "router_id": router_id, "internet_channel_id": channel_id, "incident_type": "profile_path_failed", "details": json.loads(params[4])}
+
+    monkeypatch.setattr(main, "query_one", fake_query_one)
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, params)))
+    monkeypatch.setattr(main, "execute_one", fake_execute_one)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+    monkeypatch.setattr(main, "get_channel_policy", lambda _channel_id, create=True: {**main.WATCHDOG_POLICY_DEFAULTS, "enabled": True, "mode": "dry_run", "fail_threshold_seconds": 30})
+    monkeypatch.setattr(main, "evaluate_auto_refresh_decision", lambda incident, options=None: {"decision_mode": "dry_run", "actual_refresh_executed": False, "actual_push_executed": False})
+    monkeypatch.setattr(main, "record_decision", lambda incident, decision, source: {"id": "decision"})
+    monkeypatch.setattr(main, "execute_active_auto_refresh", lambda incident, decision, decision_row, source: None)
+    monkeypatch.setattr(main, "create_incident_task", lambda incident, decision, source: None)
+
+    response = client.post(
+        "/api/router/incidents",
+        data=(
+            f"router_id={router_id}\n"
+            f"internet_channel_id={channel_id}\n"
+            "incident_type=profile_path_failed\n"
+            "health_status=profile_path_failed\n"
+            "failed_seconds=60\n"
+            "consecutive_failures=3\n"
+            "router_token=bad\n"
+            "agent_token=bad2\n"
+        ),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain"},
+    )
+
+    assert response.status_code == 200
+    assert inserted
+    details_json = inserted[0][1][4]
+    last_event_json = inserted[0][1][6]
+    router_state_params = "\n".join(str(params) for _sql, params in executed)
+    assert "router_token" not in details_json
+    assert "agent_token" not in details_json
+    assert "router_token" not in last_event_json
+    assert "agent_token" not in last_event_json
+    assert "bad" not in details_json + last_event_json + router_state_params
+    assert "bad2" not in details_json + last_event_json + router_state_params
+    assert all("bad" not in str(item) and "bad2" not in str(item) for item in audits)

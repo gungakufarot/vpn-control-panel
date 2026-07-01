@@ -4,16 +4,35 @@ Date: 2026-07-01
 
 ## Current Backend
 
-The current production backup stack uses:
+The current backup stack uses:
 
 - `restic` for encrypted snapshots.
 - `rclone` for remote transport.
-- Google Drive remote through rclone.
+- A deployment-configured rclone remote. The current private production deployment may use Google Drive, but generic scripts must not assume Google Drive.
 - An encrypted restic repository stored outside the application database.
 - A production backup script at `/opt/vpn-control-panel/scripts/backup-now.sh`.
 - Backup status records in the PostgreSQL `backups` table.
 
 Secrets are not stored in this document. The restic password, rclone config, app master key, and deployment `.env` must remain private and must never be committed.
+
+## Configuration Variables
+
+Generic backup scripts resolve storage in this order:
+
+- `RESTIC_REPOSITORY`.
+- `BACKUP_RESTIC_REPOSITORY`.
+- `BACKUP_RCLONE_REMOTE` plus `BACKUP_RESTIC_PATH`.
+
+Example only:
+
+```text
+BACKUP_RCLONE_REMOTE=example-remote:
+BACKUP_RESTIC_PATH=edgelink-backups
+BACKUP_RESTIC_REPOSITORY=rclone:example-remote:edgelink-backups
+RESTIC_PASSWORD=<private-secret-storage-only>
+```
+
+The backend backup status endpoint now derives the rclone remote and repository path from the configured repository instead of probing `gdrive:` directly.
 
 ## Current Measurements
 
@@ -58,7 +77,7 @@ Recommended providers:
 
 Configuration locations:
 
-- Backup destination: deployment environment, currently equivalent to `RESTIC_REPOSITORY` or `BACKUP_RESTIC_REPOSITORY`.
+- Backup destination: deployment environment, currently equivalent to `RESTIC_REPOSITORY`, `BACKUP_RESTIC_REPOSITORY`, or `BACKUP_RCLONE_REMOTE` plus `BACKUP_RESTIC_PATH`.
 - Encrypted repository password: deployment secret storage, not git.
 - rclone config: host-level private config or encrypted app-managed secret, not git.
 - Backup status: PostgreSQL `backups` table.
@@ -159,3 +178,4 @@ Required alerts:
 - Keep DB dumps and restic repositories out of git.
 - Prefer dry-run retention first.
 - Record retention and prune activity in audit logs or an operator report.
+- Keep `scripts/backup-cleanup-broken-gdrive.sh` as an explicitly provider-specific legacy repair helper; do not use it as the generic backup model.

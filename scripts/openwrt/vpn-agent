@@ -50,7 +50,6 @@ post_health_result() {
       ;;
   esac
   api_post "router_id=${ROUTER_ID}
-router_token=${ROUTER_TOKEN}
 command_id=${command_id}
 status=${status_value}
 event=${final_event}
@@ -93,7 +92,6 @@ run_once() {
       ;;
     *)
       api_post "router_id=${ROUTER_ID}
-router_token=${ROUTER_TOKEN}
 command_id=${command_id}
 status=failed
 event=router_command_rejected

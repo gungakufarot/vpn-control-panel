@@ -2,7 +2,6 @@
 set -euo pipefail
 
 PROJECT_DIR="${PROJECT_DIR:-/opt/vpn-control-panel}"
-RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-rclone:gdrive:control-panel-backups}"
 
 if [[ -f "${PROJECT_DIR}/.env" ]]; then
   set -a
@@ -11,22 +10,40 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
   set +a
 fi
 
+RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-}}"
+BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE:-}"
+BACKUP_RESTIC_PATH="${BACKUP_RESTIC_PATH:-control-panel-backups}"
+if [[ -z "${RESTIC_REPOSITORY}" && -n "${BACKUP_RCLONE_REMOTE}" ]]; then
+  BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE%:}:"
+  RESTIC_REPOSITORY="rclone:${BACKUP_RCLONE_REMOTE}${BACKUP_RESTIC_PATH}"
+fi
+if [[ -z "${BACKUP_RCLONE_REMOTE}" && "${RESTIC_REPOSITORY}" == rclone:*:* ]]; then
+  repo_tail="${RESTIC_REPOSITORY#rclone:}"
+  BACKUP_RCLONE_REMOTE="${repo_tail%%:*}:"
+fi
+
 printf 'rclone: '
 if command -v rclone >/dev/null 2>&1; then rclone version | sed -n '1p'; else printf 'missing\n'; fi
 
 printf 'restic: '
 if command -v restic >/dev/null 2>&1; then restic version; else printf 'missing\n'; fi
 
-printf 'gdrive remote: '
-if command -v rclone >/dev/null 2>&1 && rclone listremotes | grep -qx 'gdrive:'; then printf 'configured\n'; else printf 'missing\n'; fi
+printf 'backup remote: '
+if [[ -z "${BACKUP_RCLONE_REMOTE}" ]]; then
+  printf 'not_configured\n'
+elif command -v rclone >/dev/null 2>&1 && rclone listremotes | grep -qx "${BACKUP_RCLONE_REMOTE}"; then
+  printf 'configured (%s)\n' "${BACKUP_RCLONE_REMOTE}"
+else
+  printf 'missing (%s)\n' "${BACKUP_RCLONE_REMOTE}"
+fi
 
 printf 'RESTIC_PASSWORD: '
 if [[ -n "${RESTIC_PASSWORD:-}" ]]; then printf 'present\n'; else printf 'missing\n'; fi
 
-if command -v rclone >/dev/null 2>&1 && rclone listremotes | grep -qx 'gdrive:'; then
-  rclone about gdrive: || true
+if [[ -n "${BACKUP_RCLONE_REMOTE}" ]] && command -v rclone >/dev/null 2>&1 && rclone listremotes | grep -qx "${BACKUP_RCLONE_REMOTE}"; then
+  rclone about "${BACKUP_RCLONE_REMOTE}" || true
 fi
 
-if command -v restic >/dev/null 2>&1 && [[ -n "${RESTIC_PASSWORD:-}" ]]; then
+if command -v restic >/dev/null 2>&1 && [[ -n "${RESTIC_PASSWORD:-}" && -n "${RESTIC_REPOSITORY}" ]]; then
   restic -r "${RESTIC_REPOSITORY}" snapshots || true
 fi

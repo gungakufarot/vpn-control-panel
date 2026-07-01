@@ -10,12 +10,12 @@
 
 ## Domain Routing
 
-- `health.ulukman.top/health` -> backend `/health`
-- `api.ulukman.top/*` -> backend
-- `install.ulukman.top/*` -> backend setup-link routing
-- `update.ulukman.top/*` -> backend update routing
-- `panel.ulukman.top/*` -> frontend
-- `auto.ulukman.top` -> simple Caddy response
+- `health.example-control.test/health` -> backend `/health`
+- `api.example-control.test/*` -> backend
+- `install.example-control.test/*` -> setup links and OpenWrt install artifacts
+- `update.example-control.test/*` -> optional update/version routing
+- `panel.example-control.test/*` -> frontend
+- `auto.example-control.test` -> optional DNS failover target
 
 ## Data Model
 
@@ -39,6 +39,6 @@ Secrets are referenced by secret-ref fields and must not be stored directly in g
 
 - Add authentication and authorization.
 - Add setup-link issuance.
-- Keep mock-device flows useful while real device access is unavailable.
+- Keep mock-device flows useful for development while real OpenWrt agent flows remain guarded by readiness checks.
 - Keep provider and device internals behind adapter boundaries.
 - Keep public health minimal and detailed status authenticated.

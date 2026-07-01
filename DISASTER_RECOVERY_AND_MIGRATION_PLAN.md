@@ -32,6 +32,7 @@ High-level restore flow:
 - Restore app master key file.
 - Restore rclone config.
 - Set restic repository password through private environment or secret storage.
+- Confirm `RESTIC_REPOSITORY`, `BACKUP_RESTIC_REPOSITORY`, or `BACKUP_RCLONE_REMOTE` plus `BACKUP_RESTIC_PATH` points at the intended backup repository.
 - Confirm backup storage connectivity.
 - Restore latest restic snapshot into a temporary restore directory.
 - Restore PostgreSQL dump into the database.
@@ -135,6 +136,7 @@ Ready:
 - Fresh snapshots are visible remotely.
 - Backup DB rows are recorded.
 - Restore-test script exists and has hardened local permissions.
+- Restore helper script documents the current manual-safe restore flow and configured repository without printing secrets.
 - Public health/version endpoints are stable.
 
 Remaining blockers:

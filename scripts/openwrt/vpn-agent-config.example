@@ -1,6 +1,6 @@
-API_BASE=https://api.ulukman.top
+API_BASE=https://api.example-control.test
 ROUTER_ID=00000000-0000-0000-0000-000000000000
-ROUTER_TOKEN=replace-with-router-token
+ROUTER_TOKEN=change-me
 PODKOP_URL_FIELD=podkop.main.proxy_string
 MIXED_PROXY_PORT=2080
 POLL_INTERVAL=20

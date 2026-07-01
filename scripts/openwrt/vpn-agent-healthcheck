@@ -4,7 +4,7 @@ set -u
 CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
 
-API_BASE="${API_BASE:-https://api.ulukman.top}"
+API_BASE="${API_BASE:-https://api.example-control.test}"
 MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
 PROXY_IP=""
 PROXY_HTTP_OK=1

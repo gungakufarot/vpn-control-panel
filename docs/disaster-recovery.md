@@ -2,18 +2,18 @@
 
 ## DNS Strategy
 
-The service hosts are CNAMEs to `auto.ulukman.top`. Disaster recovery should update only the `auto.ulukman.top` A record after a read-before-write check.
+Service hosts should point at a single failover target such as `auto.example-control.test`. Disaster recovery should update only that target after a read-before-write check.
 
-Phase 1 does not change DNS records.
+DNS changes must remain explicitly approved and guarded.
 
 ## Backup Strategy
 
-Use server-side rclone with Google Drive and restic encryption after manual OAuth authorization.
+Use server-side rclone or another restic-supported backend with restic encryption. Provider details must be configured outside git.
 
-Recommended restic repository:
+Example restic repository:
 
 ```text
-rclone:gdrive:control-panel-backups
+rclone:example-remote:edgelink-backups
 ```
 
 Recommended contents:
@@ -36,17 +36,14 @@ RESTIC_PASSWORD
 
 The user must store this outside the server. Without it, encrypted backups cannot be restored.
 
-## rclone OAuth Steps
+## rclone Setup Notes
 
 1. Install rclone on the server.
 2. Run `rclone config`.
-3. Create remote `gdrive`.
-4. Select Google Drive.
-5. Choose the desired Drive scope.
-6. Select headless mode when asked for auto config.
-7. Open the printed OAuth URL in your browser.
-8. Paste the authorization code back into the server prompt.
-9. Verify with `rclone lsd gdrive:`.
+3. Create a provider-specific remote such as `example-remote`.
+4. Choose the least-privileged scope supported by the provider.
+5. Complete provider authorization without committing tokens.
+6. Verify with `rclone lsd example-remote:`.
 
 Config location for root:
 
@@ -64,11 +61,11 @@ Never commit `rclone.conf`.
 4. Start PostgreSQL and Redis.
 5. Restore PostgreSQL dump.
 6. Start backend, frontend, and Caddy.
-7. Verify `https://health.ulukman.top/health`.
+7. Verify `https://health.example-control.test/health`.
 
 ## Timeweb DNS Dry Run
 
-Use `scripts/timeweb-dns-dry-run.sh` to compare the current server public IP with `auto.ulukman.top` in Timeweb.
+Use the provider-specific DNS dry-run helper to compare the current server public IP with the failover target before any DNS change.
 
 Dry-run only:
 
@@ -81,7 +78,7 @@ The script does not change DNS by default. The `--apply` path is intentionally g
 ## Must Be Stored Outside The Server
 
 - `RESTIC_PASSWORD`.
-- Google account access for `gdrive:`.
-- Timeweb API token.
+- Storage provider access for the configured rclone/restic repository.
+- DNS provider API token, if DNS migration is approved.
 - GitHub access.
 - Server SSH key.

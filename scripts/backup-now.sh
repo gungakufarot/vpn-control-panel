@@ -15,7 +15,17 @@ if [[ -f "${PROJECT_DIR}/.env" ]]; then
   set +a
 fi
 
-RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-rclone:gdrive:control-panel-backups}}"
+RESTIC_REPOSITORY="${RESTIC_REPOSITORY:-${BACKUP_RESTIC_REPOSITORY:-}}"
+BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE:-}"
+BACKUP_RESTIC_PATH="${BACKUP_RESTIC_PATH:-control-panel-backups}"
+if [[ -z "${RESTIC_REPOSITORY}" && -n "${BACKUP_RCLONE_REMOTE}" ]]; then
+  BACKUP_RCLONE_REMOTE="${BACKUP_RCLONE_REMOTE%:}:"
+  RESTIC_REPOSITORY="rclone:${BACKUP_RCLONE_REMOTE}${BACKUP_RESTIC_PATH}"
+fi
+if [[ -z "${BACKUP_RCLONE_REMOTE}" && "${RESTIC_REPOSITORY}" == rclone:*:* ]]; then
+  repo_tail="${RESTIC_REPOSITORY#rclone:}"
+  BACKUP_RCLONE_REMOTE="${repo_tail%%:*}:"
+fi
 RESTIC_RETRY_LOCK="${RESTIC_RETRY_LOCK:-2m}"
 BACKUP_RESTIC_RETRIES="${BACKUP_RESTIC_RETRIES:-5}"
 BACKUP_RESTIC_RETRY_DELAY_SECONDS="${BACKUP_RESTIC_RETRY_DELAY_SECONDS:-20}"
@@ -139,8 +149,13 @@ if [[ -z "${RESTIC_PASSWORD:-}" ]]; then
   exit 1
 fi
 
-if ! timeout 60 rclone listremotes | grep -qx 'gdrive:'; then
-  printf 'rclone remote gdrive: is not configured.\n' >&2
+if [[ -z "${RESTIC_REPOSITORY}" ]]; then
+  printf 'RESTIC_REPOSITORY or BACKUP_RESTIC_REPOSITORY is required.\n' >&2
+  exit 1
+fi
+
+if [[ -n "${BACKUP_RCLONE_REMOTE}" ]] && ! timeout 60 rclone listremotes | grep -qx "${BACKUP_RCLONE_REMOTE}"; then
+  printf 'rclone remote is not configured: %s\n' "${BACKUP_RCLONE_REMOTE}" >&2
   exit 1
 fi
 

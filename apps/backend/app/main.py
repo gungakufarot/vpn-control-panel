@@ -30,18 +30,19 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "edgelink-manager"
     app_version: str = "0.5.1-observation"
-    phase: str = "3E"
+    phase: str = "5C.4"
     database_url: str
     redis_url: str
     cors_origins: str = ""
     session_cookie_name: str = "vcp_session"
-    session_cookie_domain: str | None = ".ulukman.top"
+    session_cookie_domain: str | None = None
     session_cookie_secure: bool = True
     app_master_key_path: str = "/run/app-secrets/app_master_key"
     admin_email: str | None = None
     admin_password: str | None = None
-    backup_rclone_remote: str = "gdrive:"
-    backup_restic_repository: str = "rclone:gdrive:control-panel-backups"
+    backup_rclone_remote: str = ""
+    backup_restic_path: str = "control-panel-backups"
+    backup_restic_repository: str = ""
     restic_password: str | None = None
     smtp_enabled: bool = False
     smtp_host: str = ""
@@ -50,7 +51,9 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_from: str = ""
     smtp_tls: bool = True
-    public_panel_url: str = "https://panel.ulukman.top"
+    public_api_url: str = "https://api.example-control.test"
+    public_panel_url: str = "https://panel.example-control.test"
+    install_base_url: str = "https://install.example-control.test"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -2797,7 +2800,8 @@ def create_enrollment_token(request: Request, payload: dict[str, Any] = Body(...
         "values (%s, %s, %s, %s, 'active', %s, %s, %s) returning *",
         (hash_token(token), payload.get("client_id"), payload.get("site_id"), payload.get("internet_channel_id"), expires_at, str(user["id"]), payload.get("notes")),
     )
-    command = f"sh -c \"$(wget -qO- https://install.ulukman.top/i/{token})\""
+    install_base_url = settings.install_base_url.rstrip("/")
+    command = f"sh -c \"$(wget -qO- {install_base_url}/i/{token})\""
     audit_log("enrollment_token_created", "enrollment_token", str(row["id"]), {"expires_at": expires_at.isoformat()}, str(user["id"]), request.client.host if request.client else None)
     return {**row, "token": token, "command": command}
 
@@ -2822,9 +2826,10 @@ def revoke_enrollment_token(token_id: str, _: dict[str, Any] = Depends(require_u
 
 
 def installer_script(token: str) -> str:
+    api_base = settings.public_api_url.rstrip("/")
     return f"""#!/bin/sh
 set -u
-API_BASE="https://api.ulukman.top"
+API_BASE="{api_base}"
 TOKEN="{token}"
 echo "=== EdgeLink Device Enrollment ==="
 if [ ! -f /etc/openwrt_release ]; then
@@ -2844,6 +2849,7 @@ HAS_WGET=0; command -v wget >/dev/null 2>&1 && HAS_WGET=1
 HAS_CURL=0; command -v curl >/dev/null 2>&1 && HAS_CURL=1
 HAS_JQ=0; command -v jq >/dev/null 2>&1 && HAS_JQ=1
 HAS_UCI=0; command -v uci >/dev/null 2>&1 && HAS_UCI=1
+API_HOST="$(echo "$API_BASE" | sed 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##; s#/.*##')"
 HAS_PODKOP=0
 PODKOP_STATUS="podkop_missing"
 if uci show podkop >/dev/null 2>&1; then
@@ -2853,7 +2859,7 @@ fi
 EXTERNAL_IP="$(wget -qO- -T 15 https://api.ipify.org 2>/dev/null || true)"
 DEFAULT_ROUTE="$(ip route 2>/dev/null | awk '/^default/ {{print; exit}}')"
 WAN_INTERFACE="$(ip route 2>/dev/null | awk '/^default/ {{for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}}')"
-nslookup api.ulukman.top >/dev/null 2>&1 && DNS_OK=true || DNS_OK=false
+nslookup "$API_HOST" >/dev/null 2>&1 && DNS_OK=true || DNS_OK=false
 PAYLOAD="token=$TOKEN
 hostname=$HOSTNAME
 model=$MODEL
@@ -2986,7 +2992,7 @@ def router_enroll_audit(payload: RouterAuditPayload) -> dict[str, Any]:
         "status": "accepted",
         "mode": "mock",
         "phase": settings.phase,
-        "message": "Router audit payload accepted. No router changes are performed in Phase 2.",
+        "message": "Router audit payload accepted. No router changes are performed by the audit endpoint.",
         "received": payload.model_dump(),
     }
 
@@ -3698,6 +3704,42 @@ def parse_rclone_about(raw: str | None) -> dict[str, str | None]:
     return result
 
 
+def configured_backup_repository() -> str:
+    repository = (settings.backup_restic_repository or "").strip()
+    if repository:
+        return repository
+    remote = (settings.backup_rclone_remote or "").strip()
+    if not remote:
+        return ""
+    if not remote.endswith(":"):
+        remote = f"{remote}:"
+    path = (settings.backup_restic_path or "control-panel-backups").strip().strip("/") or "control-panel-backups"
+    return f"rclone:{remote}{path}"
+
+
+def configured_backup_remote(repository: str) -> str:
+    remote = (settings.backup_rclone_remote or "").strip()
+    if remote:
+        return remote if remote.endswith(":") else f"{remote}:"
+    if repository.startswith("rclone:"):
+        tail = repository.removeprefix("rclone:")
+        if ":" in tail:
+            return f"{tail.split(':', 1)[0]}:"
+    return ""
+
+
+def rclone_repository_path(repository: str) -> str | None:
+    if not repository.startswith("rclone:"):
+        return None
+    tail = repository.removeprefix("rclone:")
+    if ":" not in tail:
+        return None
+    remote_name, path = tail.split(":", 1)
+    if not remote_name or not path:
+        return None
+    return f"{remote_name}:{path.strip('/')}"
+
+
 def backup_probe_command(args: list[str], timeout_seconds: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout_seconds, env=env)
@@ -3711,25 +3753,31 @@ def backup_probe_command(args: list[str], timeout_seconds: int, env: dict[str, s
 def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rclone_installed = command_exists("rclone")
     restic_installed = command_exists("restic")
+    repository = configured_backup_repository()
+    backup_remote = configured_backup_remote(repository)
+    repository_path = rclone_repository_path(repository)
+    remote_required = repository.startswith("rclone:")
     listremotes = backup_probe_command(["rclone", "listremotes"], 10) if rclone_installed else None
     remotes = listremotes.stdout.splitlines() if listremotes and listremotes.returncode == 0 else []
-    gdrive_configured = "gdrive:" in remotes
+    backup_remote_configured = (not remote_required and bool(repository)) or (bool(backup_remote) and backup_remote in remotes)
     about = None
     quota = parse_rclone_about(None)
     restic_repository_initialized = False
     restic_error = None
     restic_broken_repository = False
     last_snapshot = None
-    if gdrive_configured:
-        proc = backup_probe_command(["rclone", "about", "gdrive:"], 20)
+    if backup_remote_configured:
+        proc = backup_probe_command(["rclone", "about", backup_remote], 20)
         about = proc.stdout if proc.returncode == 0 else proc.stderr
         quota = parse_rclone_about(about)
-        config_check = backup_probe_command(["rclone", "lsf", "gdrive:control-panel-backups/config"], 20)
-        dir_check = backup_probe_command(["rclone", "lsf", "gdrive:control-panel-backups"], 20)
-        restic_broken_repository = dir_check.returncode == 0 and config_check.returncode != 0
-    if restic_installed and gdrive_configured and settings.restic_password:
+        if repository_path:
+            config_check = backup_probe_command(["rclone", "lsf", f"{repository_path}/config"], 20)
+            dir_check = backup_probe_command(["rclone", "lsf", repository_path], 20)
+            restic_broken_repository = dir_check.returncode == 0 and config_check.returncode != 0
+    remote_ready = (not remote_required) or backup_remote_configured
+    if restic_installed and repository and remote_ready and settings.restic_password:
         env = {**os.environ, "RESTIC_PASSWORD": settings.restic_password}
-        proc = backup_probe_command(["restic", "-r", settings.backup_restic_repository, "snapshots", "--json"], 120, env=env)
+        proc = backup_probe_command(["restic", "-r", repository, "snapshots", "--json"], 120, env=env)
         restic_repository_initialized = proc.returncode == 0
         if proc.returncode == 0:
             try:
@@ -3744,7 +3792,7 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     last_backup = query_one("select * from backups order by created_at desc limit 1")
     timer_status = read_backup_timer_status()
     restore_test = read_restore_test_status()
-    prerequisites_ready = rclone_installed and restic_installed and gdrive_configured and bool(settings.restic_password)
+    prerequisites_ready = restic_installed and bool(repository) and remote_ready and bool(settings.restic_password) and (not remote_required or rclone_installed)
     if not prerequisites_ready:
         status_value = "backup_destination_not_configured"
     elif restic_broken_repository and not restic_repository_initialized:
@@ -3758,12 +3806,14 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     return {
         "rclone_installed": rclone_installed,
         "restic_installed": restic_installed,
-        "gdrive_remote_configured": gdrive_configured,
+        "backup_remote": backup_remote,
+        "backup_remote_configured": backup_remote_configured,
+        "gdrive_remote_configured": backup_remote_configured,
         "restic_password_present": bool(settings.restic_password),
         "restic_repository_initialized": restic_repository_initialized,
         "restic_broken_repository": restic_broken_repository,
         "restic_error": restic_error,
-        "repository": settings.backup_restic_repository,
+        "repository": repository,
         "quota": quota,
         "quota_total": quota.get("total"),
         "quota_free": quota.get("free"),
