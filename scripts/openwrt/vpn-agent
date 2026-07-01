@@ -1,5 +1,6 @@
 #!/bin/sh
 set -u
+umask 077
 
 CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 [ -f "$CONFIG_FILE" ] || exit 0
@@ -62,8 +63,9 @@ mixed_proxy_port=${MIXED_PROXY_PORT:-2080}"
 }
 
 run_once() {
-  tmp="/tmp/vpn-agent-command.$$"
-  rm -f "$tmp"
+  tmp="$(mktemp /tmp/vpn-agent-command.XXXXXX 2>/dev/null || printf '/tmp/vpn-agent-command.%s' "$$")"
+  : > "$tmp"
+  chmod 600 "$tmp" 2>/dev/null || true
   if ! api_get_next "$tmp"; then
     rm -f "$tmp"
     return 0

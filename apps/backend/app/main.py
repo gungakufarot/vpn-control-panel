@@ -752,6 +752,7 @@ ALLOWED_COMMAND_TYPES = {
     "podkop_audit",
     "restart_podkop",
 }
+GENERIC_QUEUE_COMMAND_TYPES = {"run_healthcheck", "podkop_audit"}
 APPLY_SUCCESS_STATUSES = {"success_verified", "service_running_proxy_verified"}
 FINAL_SUCCESS_STATUSES = APPLY_SUCCESS_STATUSES | {"success", "healthcheck_success", "podkop_audit_success", "restart_success"}
 FINAL_FAILURE_STATUSES = {
@@ -940,8 +941,19 @@ def backup_readiness_reasons(include_backup: bool) -> tuple[list[str], dict[str,
 def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[str, Any]:
     context = get_router_apply_context(router_id)
     reasons = router_apply_base_reasons(context)
+    channel_id = str(context.get("internet_channel_id") or "")
     if context.get("last_healthcheck_status") not in APPLY_SUCCESS_STATUSES:
         reasons.append("last_healthcheck_not_proxy_verified")
+    if context.get("sing_box_status") != "running":
+        reasons.append("sing_box_down")
+    if not context.get("agent_token_hash") or not router_agent_recent(context):
+        reasons.append("vpn_agent_down")
+    if count_router_commands_in_progress(router_id) > 0:
+        reasons.append("command_queue_dirty")
+    if count_open_critical_incidents(router_id, channel_id) > 0:
+        reasons.append("critical_incident_open")
+    if count_stuck_automation_locks() > 0:
+        reasons.append("active_lock_stuck")
     backup_reasons, backup_state = backup_readiness_reasons(include_backup)
     reasons.extend(backup_reasons)
     return apply_readiness_response(context, reasons, backup_state, "normal")
@@ -1950,7 +1962,7 @@ def wait_for_canary_action(action_id: str, wait_seconds: int) -> dict[str, Any]:
     if command_id:
         execute(
             "update commands set status = 'failed', result_status = 'controlled_canary_timeout', error_message = 'controlled_canary_timeout', finished_at = now(), updated_at = now() "
-            "where id = %s and status = 'queued'",
+            "where id = %s and status in ('queued', 'running')",
             (command_id,),
         )
     append_automation_state(str(action_id), "push_failed", {"reason": "controlled_canary_timeout", "wait_seconds": wait_seconds, "command_id": str(command_id) if command_id else None})
@@ -2595,10 +2607,12 @@ def bind_router_channel(router_id: str, payload: dict[str, Any] = Body(...), _: 
 
 
 @app.post("/api/routers/{router_id}/queue-command")
-def queue_command(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+def queue_command(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     command_type = payload.get("command_type")
     if command_type not in ALLOWED_COMMAND_TYPES:
         raise HTTPException(status_code=400, detail="command_type_not_allowed")
+    if command_type not in GENERIC_QUEUE_COMMAND_TYPES:
+        raise HTTPException(status_code=400, detail="command_requires_dedicated_endpoint")
     return create_router_command(router_id, command_type, payload.get("payload", {}), payload.get("internet_channel_id"))
 
 
@@ -2625,6 +2639,11 @@ def request_podkop_audit(request: Request, router_id: str, user: dict[str, Any] 
     row = create_router_command(router_id, "podkop_audit", {"mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080)}, context.get("internet_channel_id"))
     audit_log("router_podkop_audit_requested", "router", router_id, {"command_id": str(row["id"])}, str(user["id"]), request.client.host if request.client else None)
     return row
+
+
+@app.post("/api/routers/{router_id}/commands/audit")
+def request_router_audit(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return request_podkop_audit(request, router_id, user)
 
 
 @app.post("/api/routers/{router_id}/commands/restart-podkop")
@@ -2689,25 +2708,20 @@ def router_events(router_id: str, _: dict[str, Any] = Depends(require_user)) -> 
     return query_all("select * from audit_logs where entity_id = %s order by created_at desc limit 100", (router_id,))
 
 
-@app.get("/api/router/next-command")
-def router_next_command(request: Request) -> PlainTextResponse:
-    router_id = request.query_params.get("router_id")
-    token = router_token_from_request(request)
-    router = require_router_auth(router_id, token)
-    with get_conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "select * from commands where router_id = %s and status = 'queued' and command_type = any(%s) "
-                "order by created_at asc limit 1 for update skip locked",
-                (router_id, list(ALLOWED_COMMAND_TYPES)),
-            )
-            command = cur.fetchone()
-            if not command:
-                cur.execute("update routers set last_seen_at = now(), updated_at = now() where id = %s", (router_id,))
-                conn.commit()
-                return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
-            cur.execute("update commands set status = 'running', picked_up_at = now(), started_at = coalesce(started_at, now()), updated_at = now() where id = %s", (command["id"],))
-        conn.commit()
+class CommandDeliveryError(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def fail_router_command_delivery(command_id: str, reason: str) -> None:
+    execute(
+        "update commands set status = 'failed', result_status = %s, error_message = %s, finished_at = now(), updated_at = now() where id = %s",
+        (reason, reason, command_id),
+    )
+
+
+def build_router_command_response_lines(router_id: str, router: dict[str, Any], command: dict[str, Any]) -> list[str]:
     payload = command.get("payload_json") or {}
     command_type = command["command_type"]
     lines = [
@@ -2727,13 +2741,50 @@ def router_next_command(request: Request) -> PlainTextResponse:
     if command_type in {"apply_connection_url", "initial_provision_podkop_profile"}:
         secret_id = payload.get("url_secret_id")
         if not secret_id:
-            execute("update commands set status = 'failed', error_message = 'url_secret_missing', updated_at = now() where id = %s", (command["id"],))
-            return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
-        raw_url = get_secret(str(secret_id))
+            raise CommandDeliveryError("url_secret_missing")
+        context = get_router_apply_context(router_id)
+        payload_profile_id = str(payload.get("vpn_config_id") or "")
+        if payload_profile_id and str(context.get("vpn_config_id") or "") != payload_profile_id:
+            raise CommandDeliveryError("vpn_config_scope_mismatch")
+        if str(context.get("connection_url_secret_id") or "") != str(secret_id):
+            raise CommandDeliveryError("url_secret_scope_mismatch")
+        try:
+            raw_url = get_secret(str(secret_id))
+        except HTTPException as exc:
+            raise CommandDeliveryError("url_secret_unavailable") from exc
+        except Exception as exc:
+            raise CommandDeliveryError("url_secret_unavailable") from exc
         if not is_allowed_vpn_url(raw_url):
-            execute("update commands set status = 'failed', error_message = 'url_scheme_not_allowed', updated_at = now() where id = %s", (command["id"],))
-            return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
+            raise CommandDeliveryError("url_scheme_not_allowed")
         lines.append("URL_B64=" + base64.b64encode(raw_url.encode("utf-8")).decode("ascii"))
+    return lines
+
+
+@app.get("/api/router/next-command")
+def router_next_command(request: Request) -> PlainTextResponse:
+    router_id = request.query_params.get("router_id")
+    token = router_token_from_request(request)
+    router = require_router_auth(router_id, token)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select * from commands where router_id = %s and status = 'queued' and command_type = any(%s) "
+                "order by created_at asc limit 1 for update skip locked",
+                (router_id, list(ALLOWED_COMMAND_TYPES)),
+            )
+            command = cur.fetchone()
+            if not command:
+                cur.execute("update routers set last_seen_at = now(), updated_at = now() where id = %s", (router_id,))
+                conn.commit()
+                return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
+            cur.execute("update commands set status = 'running', picked_up_at = now(), started_at = coalesce(started_at, now()), updated_at = now() where id = %s", (command["id"],))
+        conn.commit()
+    try:
+        lines = build_router_command_response_lines(str(router_id), router, command)
+    except CommandDeliveryError as exc:
+        fail_router_command_delivery(str(command["id"]), exc.reason)
+        audit_log("router_command_delivery_failed", "command", str(command["id"]), {"reason": exc.reason, "router_id": str(router_id)})
+        return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain")
 
 
@@ -2950,13 +3001,20 @@ def router_heartbeat(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if not row or row["agent_token_hash"] != hash_token(agent_token):
         raise HTTPException(status_code=401, detail="invalid_agent_token")
     podkop_status = payload.get("podkop_status")
-    status_value = podkop_status or payload.get("vpn_status") or "online"
-    execute(
-        "update routers set last_seen_at = now(), current_external_ip = coalesce(%s, current_external_ip), "
-        "agent_version = coalesce(%s, agent_version), status = %s, podkop_status = coalesce(%s, podkop_status), "
-        "updated_at = now() where id = %s",
-        (payload.get("external_ip"), payload.get("agent_version"), status_value, podkop_status, router_id),
-    )
+    status_value = podkop_status or payload.get("vpn_status")
+    if status_value:
+        execute(
+            "update routers set last_seen_at = now(), current_external_ip = coalesce(%s, current_external_ip), "
+            "agent_version = coalesce(%s, agent_version), status = %s, podkop_status = coalesce(%s, podkop_status), "
+            "updated_at = now() where id = %s",
+            (payload.get("external_ip"), payload.get("agent_version"), status_value, podkop_status, router_id),
+        )
+    else:
+        execute(
+            "update routers set last_seen_at = now(), current_external_ip = coalesce(%s, current_external_ip), "
+            "agent_version = coalesce(%s, agent_version), updated_at = now() where id = %s",
+            (payload.get("external_ip"), payload.get("agent_version"), router_id),
+        )
     commands = query_all(
         "select id, command_type, payload_json from commands where router_id = %s and status = 'queued' order by created_at asc limit 5",
         (router_id,),
@@ -3002,6 +3060,12 @@ def handle_automation_command_result(command: dict[str, Any], router_id: str, st
         return
     action = query_one("select * from automation_actions where id = %s", (action_id,))
     if not action:
+        return
+    if action.get("push_command_id") and str(action.get("push_command_id")) != str(command.get("id")):
+        audit_log("automation_command_result_ignored", "automation_action", str(action_id), {"reason": "command_id_mismatch", "command_id": str(command.get("id"))})
+        return
+    if action.get("finished_at") or action.get("state") in CANARY_TERMINAL_STATES:
+        audit_log("automation_command_result_ignored", "automation_action", str(action_id), {"reason": "action_already_terminal", "command_id": str(command.get("id")), "state": action.get("state")})
         return
     channel_id = str(action.get("internet_channel_id") or command.get("internet_channel_id") or "")
     profile_id = str(action.get("vpn_config_id") or command_payload.get("vpn_config_id") or "")
@@ -3634,11 +3698,20 @@ def parse_rclone_about(raw: str | None) -> dict[str, str | None]:
     return result
 
 
+def backup_probe_command(args: list[str], timeout_seconds: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout_seconds, env=env)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(args, 124, "", f"{args[0]} timed out")
+    except OSError as exc:
+        return subprocess.CompletedProcess(args, 127, "", f"{args[0]} failed: {exc.__class__.__name__}")
+
+
 @app.get("/api/backups/status")
 def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     rclone_installed = command_exists("rclone")
     restic_installed = command_exists("restic")
-    listremotes = subprocess.run(["rclone", "listremotes"], capture_output=True, text=True, timeout=10) if rclone_installed else None
+    listremotes = backup_probe_command(["rclone", "listremotes"], 10) if rclone_installed else None
     remotes = listremotes.stdout.splitlines() if listremotes and listremotes.returncode == 0 else []
     gdrive_configured = "gdrive:" in remotes
     about = None
@@ -3648,30 +3721,26 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     restic_broken_repository = False
     last_snapshot = None
     if gdrive_configured:
-        try:
-            proc = subprocess.run(["rclone", "about", "gdrive:"], capture_output=True, text=True, timeout=20)
-            about = proc.stdout if proc.returncode == 0 else proc.stderr
-            quota = parse_rclone_about(about)
-        except subprocess.TimeoutExpired:
-            about = "rclone about timed out"
-        config_check = subprocess.run(["rclone", "lsf", "gdrive:control-panel-backups/config"], capture_output=True, text=True, timeout=20)
-        dir_check = subprocess.run(["rclone", "lsf", "gdrive:control-panel-backups"], capture_output=True, text=True, timeout=20)
+        proc = backup_probe_command(["rclone", "about", "gdrive:"], 20)
+        about = proc.stdout if proc.returncode == 0 else proc.stderr
+        quota = parse_rclone_about(about)
+        config_check = backup_probe_command(["rclone", "lsf", "gdrive:control-panel-backups/config"], 20)
+        dir_check = backup_probe_command(["rclone", "lsf", "gdrive:control-panel-backups"], 20)
         restic_broken_repository = dir_check.returncode == 0 and config_check.returncode != 0
     if restic_installed and gdrive_configured and settings.restic_password:
         env = {**os.environ, "RESTIC_PASSWORD": settings.restic_password}
-        try:
-            proc = subprocess.run(["restic", "-r", settings.backup_restic_repository, "snapshots", "--json"], capture_output=True, text=True, timeout=120, env=env)
-            restic_repository_initialized = proc.returncode == 0
-            if proc.returncode == 0:
+        proc = backup_probe_command(["restic", "-r", settings.backup_restic_repository, "snapshots", "--json"], 120, env=env)
+        restic_repository_initialized = proc.returncode == 0
+        if proc.returncode == 0:
+            try:
                 snapshots = json.loads(proc.stdout or "[]")
                 if snapshots:
                     last_snapshot = snapshots[-1]
-            if proc.returncode != 0:
-                restic_error = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else "restic_snapshots_failed"
-        except subprocess.TimeoutExpired:
-            restic_error = "restic snapshots timed out"
-        except json.JSONDecodeError:
-            restic_error = "restic snapshots json parse failed"
+            except json.JSONDecodeError:
+                restic_repository_initialized = False
+                restic_error = "restic snapshots json parse failed"
+        else:
+            restic_error = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else "restic_snapshots_failed"
     last_backup = query_one("select * from backups order by created_at desc limit 1")
     timer_status = read_backup_timer_status()
     restore_test = read_restore_test_status()
@@ -3790,6 +3859,11 @@ def request_device_audit(request: Request, router_id: str, user: dict[str, Any] 
     return request_podkop_audit(request, router_id, user)
 
 
+@app.post("/api/devices/{router_id}/commands/audit")
+def request_device_neutral_audit(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return request_podkop_audit(request, router_id, user)
+
+
 @app.post("/api/devices/{router_id}/commands/rollback-test")
 def request_device_rollback_test(request: Request, router_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     return request_rollback_test(request, router_id, user)
@@ -3879,20 +3953,30 @@ def acknowledge_incident(request: Request, incident_id: str, user: dict[str, Any
 
 
 @app.post("/api/incidents/{incident_id}/resolve")
-def resolve_incident(request: Request, incident_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+def resolve_incident(request: Request, incident_id: str, payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    current = query_one("select severity, incident_type from incidents where id = %s", (incident_id,))
+    if not current:
+        raise HTTPException(status_code=404, detail="incident_not_found")
+    if current.get("severity") == "critical" and payload.get("confirm") != ACTIVE_AUTOMATION_CONFIRMATION:
+        raise HTTPException(status_code=400, detail="critical_incident_confirmation_required")
     row = execute_one("update incidents set status = 'resolved', resolved_at = now(), updated_at = now() where id = %s returning *", (incident_id,))
     if not row:
         raise HTTPException(status_code=404, detail="incident_not_found")
-    audit_log("incident_resolved", "incident", incident_id, {}, str(user["id"]), request.client.host if request.client else None)
+    audit_log("incident_resolved", "incident", incident_id, {"reason": sanitize_value(payload.get("reason") or "manual_admin"), "incident_type": current.get("incident_type"), "severity": current.get("severity")}, str(user["id"]), request.client.host if request.client else None)
     return row
 
 
 @app.post("/api/incidents/{incident_id}/ignore")
-def ignore_incident(request: Request, incident_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+def ignore_incident(request: Request, incident_id: str, payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    current = query_one("select severity, incident_type from incidents where id = %s", (incident_id,))
+    if not current:
+        raise HTTPException(status_code=404, detail="incident_not_found")
+    if current.get("severity") == "critical" and payload.get("confirm") != ACTIVE_AUTOMATION_CONFIRMATION:
+        raise HTTPException(status_code=400, detail="critical_incident_confirmation_required")
     row = execute_one("update incidents set status = 'ignored', ignored_at = now(), updated_at = now() where id = %s returning *", (incident_id,))
     if not row:
         raise HTTPException(status_code=404, detail="incident_not_found")
-    audit_log("incident_ignored", "incident", incident_id, {}, str(user["id"]), request.client.host if request.client else None)
+    audit_log("incident_ignored", "incident", incident_id, {"reason": sanitize_value(payload.get("reason") or "manual_admin"), "incident_type": current.get("incident_type"), "severity": current.get("severity")}, str(user["id"]), request.client.host if request.client else None)
     return row
 
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 PROJECT_DIR="${PROJECT_DIR:-/opt/vpn-control-panel}"
 RESTORE_ROOT="${RESTORE_ROOT:-/var/backups/vpn-control-panel/restore-test}"
@@ -87,7 +88,7 @@ if [[ -z "${RESTIC_PASSWORD:-}" ]]; then
   exit 1
 fi
 
-mkdir -p "${RESTORE_DIR}"
+mkdir -p -m 700 "${RESTORE_DIR}"
 
 SNAPSHOTS_JSON="${RESTORE_DIR}/latest-snapshot.json"
 restic -r "${RESTIC_REPOSITORY}" snapshots --latest 1 --json > "${SNAPSHOTS_JSON}"
@@ -110,6 +111,7 @@ if [[ -z "${SNAPSHOT_ID}" ]]; then
 fi
 
 restic -r "${RESTIC_REPOSITORY}" restore latest --target "${RESTORE_DIR}" >/dev/null
+chmod -R go-rwx "${RESTORE_DIR}"
 
 POSTGRES_DUMP="$(find "${RESTORE_DIR}" -type f -name 'postgres.sql' | head -n 1 || true)"
 ENV_FILE="$(find "${RESTORE_DIR}" -type f -path '*/project/.env' | head -n 1 || true)"

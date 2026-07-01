@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 PROJECT_DIR="${PROJECT_DIR:-/opt/vpn-control-panel}"
 BACKUP_WORKDIR="${BACKUP_WORKDIR:-/var/backups/vpn-control-panel/work}"
@@ -143,7 +144,7 @@ if ! timeout 60 rclone listremotes | grep -qx 'gdrive:'; then
   exit 1
 fi
 
-mkdir -p "${WORKDIR}"
+mkdir -p -m 700 "${WORKDIR}"
 
 BACKUP_ID="$(psql_exec -tAc "insert into backups(backup_type, destination, remote_path, status, file_name, started_at, created_at) values ('full', '${RESTIC_REPOSITORY}', '${RESTIC_REPOSITORY}', 'running', '${STAMP}', now(), now()) returning id" | awk 'NF {print $1; exit}')"
 
@@ -152,6 +153,7 @@ docker compose --project-directory "${PROJECT_DIR}" -f "${PROJECT_DIR}/deploy/do
 
 mkdir -p "${WORKDIR}/project" "${WORKDIR}/secrets"
 cp "${PROJECT_DIR}/.env" "${WORKDIR}/project/.env"
+chmod 600 "${WORKDIR}/project/.env"
 cp "${PROJECT_DIR}/deploy/docker-compose.yml" "${WORKDIR}/project/docker-compose.yml"
 cp -R "${PROJECT_DIR}/deploy/caddy" "${WORKDIR}/project/caddy"
 cp -R "${PROJECT_DIR}/apps/backend/migrations" "${WORKDIR}/project/migrations"
@@ -159,6 +161,7 @@ cp -R "${PROJECT_DIR}/docs" "${WORKDIR}/project/docs"
 
 if [[ -f "${PROJECT_DIR}/secrets/app_master_key" ]]; then
   cp "${PROJECT_DIR}/secrets/app_master_key" "${WORKDIR}/secrets/app_master_key"
+  chmod 600 "${WORKDIR}/secrets/app_master_key"
 fi
 
 {

@@ -34,10 +34,98 @@ done
 rm -rf "${EXPORT_DIR}"
 mkdir -p "${EXPORT_DIR}/apps" "${EXPORT_DIR}/docs" "${EXPORT_DIR}/install" "${EXPORT_DIR}/deploy" "${EXPORT_DIR}/scripts"
 
-rsync -a --delete \
-  --exclude='dist' \
-  --exclude='node_modules' \
-  "${SOURCE_DIR}/apps/frontend/" "${EXPORT_DIR}/apps/frontend/"
+mkdir -p "${EXPORT_DIR}/apps/frontend/src"
+cat > "${EXPORT_DIR}/apps/frontend/package.json" <<'EOF_FRONTEND_PACKAGE'
+{
+  "scripts": {
+    "build": "vite --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "latest",
+    "vite": "latest",
+    "react": "latest",
+    "react-dom": "latest"
+  },
+  "devDependencies": {}
+}
+EOF_FRONTEND_PACKAGE
+
+cat > "${EXPORT_DIR}/apps/frontend/index.html" <<'EOF_FRONTEND_INDEX'
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EdgeLink Manager</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/App.jsx"></script>
+  </body>
+</html>
+EOF_FRONTEND_INDEX
+
+cat > "${EXPORT_DIR}/apps/frontend/src/App.jsx" <<'EOF_FRONTEND_APP'
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import './styles.css';
+
+function App() {
+  return (
+    <main className="shell">
+      <section className="hero">
+        <p className="eyebrow">EdgeLink Manager</p>
+        <h1>Neutral Edge Device Control Panel</h1>
+        <p>Public clean-room interface for device inventory, access profiles, health checks, incidents, and backup readiness.</p>
+      </section>
+      <section className="cards">
+        <article><strong>Devices</strong><span>Monitor health and delivery state.</span></article>
+        <article><strong>Profiles</strong><span>Track assigned access profile versions.</span></article>
+        <article><strong>Backups</strong><span>Review backup readiness before changes.</span></article>
+      </section>
+    </main>
+  );
+}
+
+createRoot(document.getElementById('root')).render(<App />);
+EOF_FRONTEND_APP
+
+cat > "${EXPORT_DIR}/apps/frontend/src/styles.css" <<'EOF_FRONTEND_STYLES'
+:root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #172033; background: #f4f7fb; }
+body { margin: 0; }
+.shell { min-height: 100vh; display: grid; place-items: center; gap: 32px; padding: 48px 20px; box-sizing: border-box; }
+.hero { max-width: 760px; padding: 42px; border-radius: 28px; background: linear-gradient(135deg, #ffffff, #eaf1ff); box-shadow: 0 24px 80px rgba(20, 44, 84, 0.14); }
+.eyebrow { margin: 0 0 12px; text-transform: uppercase; letter-spacing: .14em; color: #3d63dd; font-size: 12px; font-weight: 800; }
+h1 { margin: 0 0 18px; font-size: clamp(36px, 7vw, 72px); line-height: .92; letter-spacing: -0.06em; }
+p { margin: 0; color: #536176; font-size: 18px; line-height: 1.6; }
+.cards { width: min(760px, 100%); display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+article { padding: 18px; border-radius: 18px; background: #ffffff; box-shadow: 0 14px 40px rgba(20, 44, 84, 0.08); }
+strong, span { display: block; }
+span { margin-top: 8px; color: #536176; }
+@media (max-width: 720px) { .cards { grid-template-columns: 1fr; } .hero { padding: 30px; } }
+EOF_FRONTEND_STYLES
+
+cat > "${EXPORT_DIR}/apps/frontend/vite.config.js" <<'EOF_FRONTEND_VITE'
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig({
+  plugins: [react()],
+  build: { sourcemap: false },
+});
+EOF_FRONTEND_VITE
+
+cat > "${EXPORT_DIR}/apps/frontend/Dockerfile" <<'EOF_FRONTEND_DOCKER'
+FROM node:22-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+RUN npm run build
+
+FROM nginx:1.27-alpine
+COPY --from=build /app/dist /usr/share/nginx/html
+EOF_FRONTEND_DOCKER
 
 cp "${SOURCE_DIR}/install/openwrt-bootstrap.sh" "${EXPORT_DIR}/install/openwrt-bootstrap.sh"
 cp "${SOURCE_DIR}/docs/adapters.md" "${EXPORT_DIR}/docs/adapters.md"
@@ -198,8 +286,26 @@ secret_patterns = [
     re.compile(r"(API_KEY|TOKEN|SECRET|PASSWORD)=[^\s]+", re.I),
     re.compile(r"(?:" + "|".join(re.escape(item) for item in [blocked[1], ''.join(map(chr, [116, 114, 111, 106, 97, 110])), ''.join(map(chr, [115, 115])), ''.join(map(chr, [104, 121, 115, 116, 101, 114, 105, 97, 50]))]) + r")://[^\s*]+", re.I),
 ]
+private_patterns = [
+    re.compile(r"ulukman\.top", re.I),
+    re.compile(r"ulukm132@", re.I),
+    re.compile(r"185\.244\.163\.242"),
+    re.compile(r"192\.168\.1\.1"),
+]
+reconstruction_patterns = [
+    re.compile(r"String\.fromCharCode"),
+    re.compile(r"textFromCodes"),
+    re.compile(r"legacyField"),
+]
+source_map_patterns = [
+    re.compile(r"\.map$"),
+    re.compile(r"sourceMappingURL=", re.I),
+]
 term_hits: list[str] = []
 secret_hits: list[str] = []
+private_hits: list[str] = []
+reconstruction_hits: list[str] = []
+source_map_hits: list[str] = []
 for path in root.rglob("*"):
     if not path.is_file() or ".git" in path.parts:
         continue
@@ -217,13 +323,34 @@ for path in root.rglob("*"):
         if pattern.search(text):
             secret_hits.append(str(path.relative_to(root)))
             break
+    for pattern in private_patterns:
+        if pattern.search(text):
+            private_hits.append(str(path.relative_to(root)))
+            break
+    for pattern in reconstruction_patterns:
+        if pattern.search(text):
+            reconstruction_hits.append(str(path.relative_to(root)))
+            break
+    for pattern in source_map_patterns:
+        if pattern.search(path.name) or pattern.search(text):
+            source_map_hits.append(str(path.relative_to(root)))
+            break
 print("term_hits=" + str(len(term_hits)))
 for item in term_hits:
     print("term_hit=" + item)
 print("secret_hits=" + str(len(secret_hits)))
 for item in secret_hits:
     print("secret_hit=" + item)
-if term_hits or secret_hits:
+print("private_hits=" + str(len(private_hits)))
+for item in private_hits:
+    print("private_hit=" + item)
+print("reconstruction_hits=" + str(len(reconstruction_hits)))
+for item in reconstruction_hits:
+    print("reconstruction_hit=" + item)
+print("source_map_hits=" + str(len(source_map_hits)))
+for item in source_map_hits:
+    print("source_map_hit=" + item)
+if term_hits or secret_hits or private_hits or reconstruction_hits or source_map_hits:
     raise SystemExit(1)
 EOF_SCAN
 

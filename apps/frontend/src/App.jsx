@@ -2,7 +2,7 @@ import React, { useEffect, useState, startTransition } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || (window.location.hostname.endsWith('ulukman.top') ? 'https://api.ulukman.top' : 'http://localhost');
+const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
 const textFromCodes = (...codes) => String.fromCharCode(...codes);
 const legacy = {
   profile: textFromCodes(118, 112, 110),
@@ -764,7 +764,7 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
                 <td>{router[fields.assignedProfileTitle] || <Badge tone="warn">не назначен</Badge>}<br /><small>{neutralText(router[fields.assignedProfileMask] || '')}</small></td>
                 <td>
                   <button className="small" onClick={() => action(router, `/api/devices/${router.id}/commands/run-healthcheck`)}>Проверить связь</button>
-                  <button className="small" onClick={() => action(router, `/api/devices/${router.id}/commands/${legacyField(legacy.deviceService, '-audit')}`)}>Диагностика</button>
+                  <button className="small" onClick={() => action(router, `/api/devices/${router.id}/commands/audit`)}>Диагностика</button>
                   <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={() => action(router, `/api/devices/${router.id}/commands/rollback-test`)}>Тест rollback</button>
                   <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={() => pushConfig(router)}>Отправить профиль</button>
                   {router.is_mock && <button className="small" onClick={() => mockAction(router, 'health/success')}>Симулировать норму</button>}
@@ -976,7 +976,7 @@ function SettingsPage({ status, user, reload }) {
         <div className="status-row"><span>SMTP не настроен</span><Badge tone={status?.smtp?.configured ? 'ok' : 'warn'}>{status?.smtp?.configured ? 'нет, настроен' : 'да'}</Badge></div>
         <div className="status-row"><span>Сброс по email недоступен</span><Badge tone={status?.smtp?.password_reset_email_available ? 'ok' : 'warn'}>{status?.smtp?.password_reset_email_available ? 'нет, доступен' : 'да'}</Badge></div>
         <div className="status-row"><span>Подтверждение смены email</span><Badge tone={status?.smtp?.email_change_confirmation_available ? 'ok' : 'warn'}>{status?.smtp?.email_change_confirmation_available ? 'доступно' : 'недоступно'}</Badge></div>
-        {!status?.smtp?.configured && <p className="muted">Используйте серверный CLI reset: docker compose exec backend python -m app.cli reset-admin-password --email ulukm132@gmail.com</p>}
+        {!status?.smtp?.configured && <p className="muted">Используйте серверный CLI reset: docker compose exec backend python -m app.cli reset-admin-password --email admin@example.com</p>}
       </article>
       <form className="panel form readable" onSubmit={changePassword}>
         <h2>Сменить пароль</h2>

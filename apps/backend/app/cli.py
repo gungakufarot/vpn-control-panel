@@ -27,6 +27,7 @@ from app.main import (
     queue_pending_recovery_apply,
     query_one,
     router_apply_readiness,
+    router_bound_to_profile,
     sanitize_value,
     store_refreshed_access_profile,
     update_channel_policy,
@@ -222,21 +223,26 @@ def automation_simulate_active(args: argparse.Namespace) -> None:
 def automation_manual_refresh(args: argparse.Namespace) -> None:
     require_danger_flag(args)
     profile = get_access_profile_refresh_context(args.profile_id)
+    push_context = None
+    if args.push_to_router_id:
+        if not router_bound_to_profile(args.push_to_router_id, args.profile_id):
+            print_json({"status": "blocked", "reasons": ["device_not_bound_to_profile_channel"]})
+            raise SystemExit(1)
+        readiness = router_apply_readiness(args.push_to_router_id)
+        if not readiness["enabled"]:
+            print_json({"status": "blocked", "reasons": readiness["reasons"]})
+            raise SystemExit(1)
+        push_context = get_router_apply_context(args.push_to_router_id)
     refreshed, status_code = provider_refresh_profile(profile)
     updated = store_refreshed_access_profile(profile, refreshed, status_code)
     command = None
     if args.push_to_router_id:
-        readiness = router_apply_readiness(args.push_to_router_id)
-        if not readiness["enabled"]:
-            print_json({"status": "blocked", "reasons": readiness["reasons"], "profile": updated})
-            raise SystemExit(1)
-        context = get_router_apply_context(args.push_to_router_id)
         command = create_router_command(
             args.push_to_router_id,
             "apply_connection_url",
             {
-                "podkop_url_field": context.get("podkop_url_field"),
-                "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+                "podkop_url_field": push_context.get("podkop_url_field"),
+                "mixed_proxy_port": int(push_context.get("mixed_proxy_port") or 2080),
                 "url_secret_id": str(updated.get("connection_url_secret_id")),
                 "rollback_on_fail": True,
                 "vpn_config_id": args.profile_id,
@@ -244,7 +250,7 @@ def automation_manual_refresh(args: argparse.Namespace) -> None:
                 "masked_vpn_url": updated.get("connection_url_masked"),
                 "config_version": updated.get("config_version"),
             },
-            context.get("internet_channel_id"),
+            push_context.get("internet_channel_id"),
             updated.get("config_version"),
         )
     audit_log("automation_manual_refresh_cli", "vpn_config", args.profile_id, {"provider_status_code": status_code, "new_config_version": updated.get("config_version"), "push_command_id": str(command["id"]) if command else None})

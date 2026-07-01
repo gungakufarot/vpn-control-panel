@@ -133,6 +133,10 @@ def test_public_export_dry_run():
     result = subprocess.run([str(root / "scripts/public-export.sh"), "--dry-run"], cwd=root, capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "scan_status=passed" in result.stdout
+    exported_app = Path("/tmp/edgelink-manager-public-export/apps/frontend/src/App.jsx").read_text(encoding="utf-8")
+    assert "String.fromCharCode" not in exported_app
+    assert "ulukman" not in exported_app.lower()
+    assert "@gmail.com" not in exported_app.lower()
 
 
 def test_neutral_api_aliases():
@@ -831,3 +835,169 @@ def test_phase5c1_preflight_verifies_active_secret_storage_without_mutation(monk
     assert result["secret_storage"]["ready"] is True
     assert result["active_lock"] is None
     assert result["running_action"] is None
+
+
+def normal_apply_context(**overrides):
+    context = {
+        "id": "00000000-0000-0000-0000-000000000401",
+        "name": "device",
+        "status": "podkop_running",
+        "podkop_status": "podkop_running",
+        "podkop_url_field": "podkop.main.proxy_string",
+        "mixed_proxy_port": 2080,
+        "internet_channel_id": "00000000-0000-0000-0000-000000000402",
+        "internet_channel_code": "channel",
+        "assigned_vpn_config_id": "00000000-0000-0000-0000-000000000403",
+        "vpn_config_id": "00000000-0000-0000-0000-000000000403",
+        "connection_url_secret_id": "00000000-0000-0000-0000-000000000404",
+        "connection_url_masked": "vless://*** len=18",
+        "config_version": 4,
+        "last_healthcheck_status": "success_verified",
+        "sing_box_status": "running",
+        "agent_token_hash": "hash",
+        "last_seen_at": main.now_utc(),
+    }
+    context.update(overrides)
+    return context
+
+
+def install_normal_apply_dependencies(monkeypatch, context=None, command_count=0, critical_count=0, stuck_locks=0):
+    monkeypatch.setattr(main, "get_router_apply_context", lambda _router_id: context or normal_apply_context())
+    monkeypatch.setattr(main, "backup_readiness_reasons", lambda _include_backup: ([], None))
+    monkeypatch.setattr(main, "count_router_commands_in_progress", lambda _router_id: command_count)
+    monkeypatch.setattr(main, "count_open_critical_incidents", lambda *_args: critical_count)
+    monkeypatch.setattr(main, "count_stuck_automation_locks", lambda: stuck_locks)
+
+
+def test_generic_queue_rejects_mutating_command(monkeypatch):
+    app.dependency_overrides[main.require_admin] = lambda: {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "role": "admin"}
+    monkeypatch.setattr(main, "create_router_command", lambda *_args, **_kwargs: pytest.fail("mutating generic queue must not create a command"))
+    try:
+        response = client.post(
+            "/api/routers/00000000-0000-0000-0000-000000000401/queue-command",
+            json={"command_type": "apply_connection_url", "payload": {"url_secret_id": "00000000-0000-0000-0000-000000000404"}},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 400
+    assert response.json()["detail"] == "command_requires_dedicated_endpoint"
+
+
+def test_normal_apply_readiness_blocks_stale_agent(monkeypatch):
+    install_normal_apply_dependencies(monkeypatch, normal_apply_context(last_seen_at=datetime(2026, 1, 1, tzinfo=UTC)))
+    result = main.router_apply_readiness("00000000-0000-0000-0000-000000000401", include_backup=False)
+    assert result["enabled"] is False
+    assert "vpn_agent_down" in result["reasons"]
+
+
+def test_normal_apply_readiness_blocks_dirty_queue(monkeypatch):
+    install_normal_apply_dependencies(monkeypatch, command_count=1)
+    result = main.router_apply_readiness("00000000-0000-0000-0000-000000000401", include_backup=False)
+    assert result["enabled"] is False
+    assert "command_queue_dirty" in result["reasons"]
+
+
+def test_normal_apply_readiness_blocks_critical_incident(monkeypatch):
+    install_normal_apply_dependencies(monkeypatch, critical_count=1)
+    result = main.router_apply_readiness("00000000-0000-0000-0000-000000000401", include_backup=False)
+    assert result["enabled"] is False
+    assert "critical_incident_open" in result["reasons"]
+
+
+def test_command_delivery_blocks_url_secret_scope_mismatch(monkeypatch):
+    monkeypatch.setattr(main, "get_router_apply_context", lambda _router_id: normal_apply_context(connection_url_secret_id="00000000-0000-0000-0000-000000000499"))
+    monkeypatch.setattr(main, "get_secret", lambda _secret_id: pytest.fail("scope mismatch must block before decrypt"))
+    command = {
+        "id": "00000000-0000-0000-0000-000000000405",
+        "command_type": "apply_connection_url",
+        "payload_json": {"url_secret_id": "00000000-0000-0000-0000-000000000404", "vpn_config_id": "00000000-0000-0000-0000-000000000403"},
+        "config_version": 4,
+    }
+    with pytest.raises(main.CommandDeliveryError) as exc:
+        main.build_router_command_response_lines("00000000-0000-0000-0000-000000000401", normal_apply_context(), command)
+    assert exc.value.reason == "url_secret_scope_mismatch"
+
+
+def test_command_delivery_failure_marks_terminal(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): calls.append((sql, params)))
+    main.fail_router_command_delivery("00000000-0000-0000-0000-000000000405", "url_secret_unavailable")
+    assert calls
+    assert "status = 'failed'" in calls[0][0]
+    assert "finished_at = now()" in calls[0][0]
+    assert calls[0][1][0] == "url_secret_unavailable"
+
+
+def test_late_automation_command_result_ignored_for_terminal_action(monkeypatch):
+    audits = []
+    monkeypatch.setattr(
+        main,
+        "query_one",
+        lambda _sql, _params=(): {
+            "id": "00000000-0000-0000-0000-000000000501",
+            "state": "push_failed",
+            "finished_at": main.now_utc(),
+            "push_command_id": "00000000-0000-0000-0000-000000000502",
+            "internet_channel_id": "00000000-0000-0000-0000-000000000503",
+            "vpn_config_id": "00000000-0000-0000-0000-000000000504",
+        },
+    )
+    monkeypatch.setattr(main, "audit_log", lambda *args, **_kwargs: audits.append(args))
+    monkeypatch.setattr(main, "append_automation_state", lambda *_args, **_kwargs: pytest.fail("terminal actions must not be rewritten"))
+    main.handle_automation_command_result(
+        {"id": "00000000-0000-0000-0000-000000000502", "internet_channel_id": "00000000-0000-0000-0000-000000000503", "payload_json": {"automation_action_id": "00000000-0000-0000-0000-000000000501"}},
+        "00000000-0000-0000-0000-000000000401",
+        "success_verified",
+        {"status": "success_verified"},
+        "success",
+    )
+    assert audits[0][0] == "automation_command_result_ignored"
+
+
+def test_heartbeat_without_operational_status_preserves_router_status(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"id": "router", "agent_token_hash": main.hash_token("token")})
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): calls.append((sql, params)))
+    monkeypatch.setattr(main, "query_all", lambda _sql, _params=(): [])
+    result = main.router_heartbeat({"router_id": "router", "agent_token": "token", "agent_version": "test"})
+    assert result == {"status": "ok", "commands": []}
+    assert "status = %s" not in calls[0][0]
+
+
+def test_backup_probe_timeout_returns_failed_process(monkeypatch):
+    def raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd=["rclone"], timeout=1)
+
+    monkeypatch.setattr(main.subprocess, "run", raise_timeout)
+    result = main.backup_probe_command(["rclone", "listremotes"], 1)
+    assert result.returncode == 124
+    assert "timed out" in result.stderr
+
+
+def test_critical_incident_resolution_requires_confirmation(monkeypatch):
+    app.dependency_overrides[main.require_admin] = lambda: {"id": "00000000-0000-0000-0000-000000000001", "email": "admin@example.com", "role": "admin"}
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"severity": "critical", "incident_type": "automation_rollback_failed"})
+    monkeypatch.setattr(main, "execute_one", lambda *_args, **_kwargs: pytest.fail("critical incident must not close without confirmation"))
+    try:
+        response = client.post("/api/incidents/00000000-0000-0000-0000-000000000601/resolve", json={"reason": "test"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 400
+    assert response.json()["detail"] == "critical_incident_confirmation_required"
+
+
+def test_cli_manual_refresh_push_preflights_before_provider_mutation(monkeypatch):
+    monkeypatch.setattr(cli, "get_access_profile_refresh_context", lambda _profile_id: {"id": "00000000-0000-0000-0000-000000000403"})
+    monkeypatch.setattr(cli, "router_bound_to_profile", lambda *_args: False)
+    monkeypatch.setattr(cli, "provider_refresh_profile", lambda *_args: pytest.fail("provider refresh must not run before push preflight passes"))
+    args = build_parser().parse_args([
+        "automation-manual-refresh",
+        "--profile-id",
+        "00000000-0000-0000-0000-000000000403",
+        "--push-to-router-id",
+        "00000000-0000-0000-0000-000000000401",
+        "--i-understand-this-can-change-customer-access",
+    ])
+    with pytest.raises(SystemExit) as exc:
+        cli.automation_manual_refresh(args)
+    assert exc.value.code == 1
