@@ -491,6 +491,7 @@ def canary_ready_preflight():
         "context": context,
         "policy": {"id": "00000000-0000-0000-0000-000000000309", **main.WATCHDOG_POLICY_DEFAULTS},
         "backup": {"id": "00000000-0000-0000-0000-000000000310", "status": "success", "file_name": "d9453ace"},
+        "secret_storage": {"ready": True, "provider_credential_decrypt_probe": "pass", "access_url_decrypt_probe": "pass", "encryption_self_check": "pass"},
         "router_readiness": {"enabled": True, "reasons": []},
         "provider_patch_cap": 1,
         "router_apply_cap": 1,
@@ -516,6 +517,7 @@ def test_phase5c0_canary_preflight_missing_backup_blocks(monkeypatch):
     monkeypatch.setattr(main, "exact_canary_scope_context", lambda *_args: (canary_context(), []))
     monkeypatch.setattr(main, "get_channel_policy", lambda *_args, **_kwargs: {"id": "policy", **main.WATCHDOG_POLICY_DEFAULTS})
     monkeypatch.setattr(main, "latest_successful_backup", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "canary_secret_storage_readiness", lambda _context: {"ready": True})
     monkeypatch.setattr(main, "router_apply_readiness", lambda *_args, **_kwargs: {"enabled": True, "reasons": []})
     monkeypatch.setattr(main, "active_lock_for_scope", lambda _scope_key: None)
     monkeypatch.setattr(main, "running_action_for_scope", lambda _scope_key: None)
@@ -569,3 +571,115 @@ def test_phase5c0_canary_exception_restores_and_releases(monkeypatch):
         main.controlled_canary_run(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)], preflight_only=False, dry_run=False, confirmed=True, wait_seconds=1)
     assert restored == ["00000000-0000-0000-0000-000000000304"]
     assert released == ["router=00000000-0000-0000-0000-000000000303|channel=00000000-0000-0000-0000-000000000304|profile=00000000-0000-0000-0000-000000000305"]
+
+
+def install_canary_preflight_dependencies(monkeypatch, secret_ready=True):
+    monkeypatch.setattr(main, "exact_canary_scope_context", lambda *_args: (canary_context(), []))
+    monkeypatch.setattr(main, "get_channel_policy", lambda *_args, **_kwargs: {"id": "policy", **main.WATCHDOG_POLICY_DEFAULTS})
+    monkeypatch.setattr(main, "latest_successful_backup", lambda *_args, **_kwargs: {"id": "backup", "status": "success", "file_name": "snapshot"})
+    monkeypatch.setattr(main, "canary_secret_storage_readiness", lambda _context: {"ready": secret_ready, "reason": None if secret_ready else "secret_storage_unavailable"})
+    monkeypatch.setattr(main, "router_apply_readiness", lambda *_args, **_kwargs: {"enabled": True, "reasons": []})
+    monkeypatch.setattr(main, "active_lock_for_scope", lambda _scope_key: None)
+    monkeypatch.setattr(main, "running_action_for_scope", lambda _scope_key: None)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+
+
+def test_phase5c1_secret_readiness_initializes_before_decrypt(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda require_existing_key=True: calls.append("init") or {"ready": True})
+    monkeypatch.setattr(main, "get_secret", lambda secret_id: calls.append(f"get:{secret_id}") or ("vless" + "://current" if secret_id.endswith("308") else "provider-key"))
+    monkeypatch.setattr(main, "encrypt_secret", lambda raw: calls.append("encrypt") or f"encrypted:{raw}")
+    monkeypatch.setattr(main, "decrypt_secret", lambda encrypted: calls.append("decrypt") or encrypted.removeprefix("encrypted:"))
+
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is True
+    assert result["provider_credential_decrypt_probe"] == "pass"
+    assert result["access_url_decrypt_probe"] == "pass"
+    assert result["encryption_self_check"] == "pass"
+    assert calls[0] == "init"
+    assert calls.index("get:00000000-0000-0000-0000-000000000307") < calls.index("get:00000000-0000-0000-0000-000000000308")
+
+
+def test_phase5c1_secret_storage_unavailable_blocks_before_active_window(monkeypatch):
+    install_canary_preflight_dependencies(monkeypatch, secret_ready=False)
+    monkeypatch.setattr(main, "open_canary_guardrails", lambda *_args, **_kwargs: pytest.fail("active window must not open without secret storage"))
+    monkeypatch.setattr(main, "execute_active_auto_refresh", lambda *_args, **_kwargs: pytest.fail("provider refresh must not run without secret storage"))
+    monkeypatch.setattr(main, "create_router_command", lambda *_args, **_kwargs: pytest.fail("router apply must not be queued without secret storage"))
+
+    with pytest.raises(main.HTTPException) as exc:
+        main.controlled_canary_run(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)], preflight_only=False, dry_run=False, confirmed=True)
+    assert exc.value.status_code == 400
+    assert "secret_storage_unavailable" in exc.value.detail["reasons"]
+
+
+def test_phase5c1_missing_master_key_blocks_preflight(monkeypatch):
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda *_args, **_kwargs: (_ for _ in ()).throw(main.HTTPException(status_code=503, detail="secret_storage_unavailable")))
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is False
+    assert result["reason"] == "secret_storage_unavailable"
+    assert result["provider_credential_decrypt_probe"] == "not_run"
+
+
+def test_phase5c1_invalid_master_key_blocks_preflight(monkeypatch):
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda *_args, **_kwargs: (_ for _ in ()).throw(main.HTTPException(status_code=503, detail="secret_storage_recovery_mode")))
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is False
+    assert result["reason"] == "secret_storage_recovery_mode"
+    assert result["provider_credential_decrypt_probe"] == "not_run"
+
+
+def test_phase5c1_provider_credential_decrypt_failure_blocks_patch_and_apply(monkeypatch):
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda *_args, **_kwargs: {"ready": True})
+    monkeypatch.setattr(main, "get_secret", lambda _secret_id: (_ for _ in ()).throw(main.HTTPException(status_code=503, detail="secret_decrypt_failed")))
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is False
+    assert result["reason"] == "credential_decrypt_failed"
+    assert result["access_url_decrypt_probe"] == "not_run"
+
+
+def test_phase5c1_access_url_decrypt_failure_blocks_patch_and_apply(monkeypatch):
+    def fake_get_secret(secret_id):
+        if secret_id.endswith("307"):
+            return "provider-key"
+        raise main.HTTPException(status_code=503, detail="secret_decrypt_failed")
+
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda *_args, **_kwargs: {"ready": True})
+    monkeypatch.setattr(main, "get_secret", fake_get_secret)
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is False
+    assert result["provider_credential_decrypt_probe"] == "pass"
+    assert result["reason"] == "access_url_decrypt_failed"
+
+
+def test_phase5c1_access_url_encrypt_self_check_blocks_patch_and_apply(monkeypatch):
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda *_args, **_kwargs: {"ready": True})
+    monkeypatch.setattr(main, "get_secret", lambda secret_id: "vless" + "://current" if secret_id.endswith("308") else "provider-key")
+    monkeypatch.setattr(main, "encrypt_secret", lambda _raw: (_ for _ in ()).throw(main.HTTPException(status_code=503, detail="secret_storage_unavailable")))
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is False
+    assert result["provider_credential_decrypt_probe"] == "pass"
+    assert result["access_url_decrypt_probe"] == "pass"
+    assert result["reason"] == "access_url_encrypt_failed"
+
+
+def test_phase5c1_valid_secret_readiness_has_no_recovery_mode(monkeypatch):
+    monkeypatch.setattr(main, "initialize_secret_storage", lambda *_args, **_kwargs: {"ready": True})
+    monkeypatch.setattr(main, "get_secret", lambda secret_id: "vless" + "://current" if secret_id.endswith("308") else "provider-key")
+    monkeypatch.setattr(main, "encrypt_secret", lambda raw: f"encrypted:{raw}")
+    monkeypatch.setattr(main, "decrypt_secret", lambda encrypted: encrypted.removeprefix("encrypted:"))
+    result = main.canary_secret_storage_readiness(canary_context())
+    assert result["ready"] is True
+    assert result["reason"] is None
+    assert "secret_storage_recovery_mode" not in str(result)
+
+
+def test_phase5c1_preflight_verifies_active_secret_storage_without_mutation(monkeypatch):
+    install_canary_preflight_dependencies(monkeypatch, secret_ready=True)
+    monkeypatch.setattr(main, "open_canary_guardrails", lambda *_args, **_kwargs: pytest.fail("preflight must not open active window"))
+    monkeypatch.setattr(main, "execute_active_auto_refresh", lambda *_args, **_kwargs: pytest.fail("preflight must not execute provider refresh"))
+
+    result = main.controlled_canary_preflight(*[CANARY_ARGS[index] for index in range(1, len(CANARY_ARGS), 2)])
+    assert result["status"] == "ready"
+    assert result["secret_storage"]["ready"] is True
+    assert result["active_lock"] is None
+    assert result["running_action"] is None

@@ -293,6 +293,35 @@ def initialize_installation() -> None:
         set_setting("initialized_at", now_utc().isoformat())
 
 
+def initialize_secret_storage(require_existing_key: bool = True) -> dict[str, Any]:
+    global fernet, master_key_fingerprint, recovery_mode
+    try:
+        if require_existing_key:
+            key_path = Path(settings.app_master_key_path)
+            if not key_path.exists():
+                raise HTTPException(status_code=503, detail="secret_storage_unavailable")
+            key = key_path.read_bytes().strip()
+            if not key:
+                raise HTTPException(status_code=503, detail="secret_storage_unavailable")
+            initialized = Fernet(key)
+            fingerprint = hashlib.sha256(key).hexdigest()[:24]
+        else:
+            initialized, fingerprint = ensure_master_key()
+        stored_fingerprint = get_setting("app_master_key_fingerprint")
+        fernet = initialized
+        master_key_fingerprint = fingerprint
+        if stored_fingerprint and stored_fingerprint != fingerprint:
+            recovery_mode = True
+            raise HTTPException(status_code=503, detail="secret_storage_recovery_mode")
+        recovery_mode = False
+        return {"ready": True, "master_key_fingerprint_present": bool(fingerprint), "recovery_mode": False}
+    except HTTPException:
+        raise
+    except (OSError, ValueError) as exc:
+        recovery_mode = True
+        raise HTTPException(status_code=503, detail="secret_storage_unavailable") from exc
+
+
 def ensure_admin_user() -> None:
     if not settings.admin_email or not settings.admin_password:
         return
@@ -1614,6 +1643,61 @@ def running_action_for_scope(scope_key: str) -> dict[str, Any] | None:
     )
 
 
+def canary_secret_storage_readiness(context: dict[str, Any]) -> dict[str, Any]:
+    readiness: dict[str, Any] = {
+        "ready": False,
+        "reason": None,
+        "secret_storage_initialized": False,
+        "provider_credential_decrypt_probe": "not_run",
+        "access_url_decrypt_probe": "not_run",
+        "encryption_self_check": "not_run",
+    }
+    try:
+        initialize_secret_storage(require_existing_key=True)
+        readiness["secret_storage_initialized"] = True
+    except HTTPException as exc:
+        detail = str(exc.detail)
+        readiness["reason"] = "secret_storage_recovery_mode" if detail == "secret_storage_recovery_mode" else "secret_storage_unavailable"
+        return readiness
+    provider_secret_id = context.get("provider_key_secret_id")
+    if not provider_secret_id:
+        readiness["reason"] = "provider_api_key_missing"
+        return readiness
+    try:
+        if not get_secret(str(provider_secret_id)):
+            readiness["reason"] = "credential_decrypt_failed"
+            return readiness
+        readiness["provider_credential_decrypt_probe"] = "pass"
+    except HTTPException as exc:
+        readiness["reason"] = "credential_decrypt_failed" if str(exc.detail) == "secret_decrypt_failed" else "secret_storage_unavailable"
+        return readiness
+    access_secret_id = context.get("connection_url_secret_id")
+    if not access_secret_id:
+        readiness["reason"] = "access_profile_secret_missing"
+        return readiness
+    try:
+        current_url = get_secret(str(access_secret_id))
+        if not current_url or not is_allowed_vpn_url(current_url):
+            readiness["reason"] = "access_url_decrypt_failed"
+            return readiness
+        readiness["access_url_decrypt_probe"] = "pass"
+    except HTTPException as exc:
+        readiness["reason"] = "access_url_decrypt_failed" if str(exc.detail) == "secret_decrypt_failed" else "secret_storage_unavailable"
+        return readiness
+    try:
+        probe = "canary-secret-storage-self-check"
+        encrypted_probe = encrypt_secret(probe)
+        if decrypt_secret(encrypted_probe) != probe:
+            readiness["reason"] = "access_url_encrypt_failed"
+            return readiness
+        readiness["encryption_self_check"] = "pass"
+    except HTTPException:
+        readiness["reason"] = "access_url_encrypt_failed"
+        return readiness
+    readiness["ready"] = True
+    return readiness
+
+
 def controlled_canary_preflight(
     client_id: str,
     site_id: str,
@@ -1635,6 +1719,11 @@ def controlled_canary_preflight(
     backup = latest_successful_backup(max_backup_age_seconds)
     if not backup:
         reasons.append("fresh_successful_backup_missing")
+    secret_readiness: dict[str, Any] = {"ready": False, "reason": "scope_not_valid"}
+    if context:
+        secret_readiness = canary_secret_storage_readiness(context)
+        if not secret_readiness.get("ready"):
+            reasons.append(str(secret_readiness.get("reason") or "secret_storage_unavailable"))
     readiness: dict[str, Any] = {"enabled": False, "reasons": ["scope_not_valid"], "backup_status": None}
     if context:
         readiness = router_apply_readiness(router_id, include_backup=False)
@@ -1657,6 +1746,7 @@ def controlled_canary_preflight(
             "policy_safe_before_canary": canary_policy_is_safe(policy),
             "backup": backup,
             "backup_max_age_seconds": max_backup_age_seconds,
+            "secret_storage": secret_readiness,
             "router_readiness": readiness,
             "active_lock": lock,
             "running_action": running_action,
