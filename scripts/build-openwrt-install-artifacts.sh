@@ -68,6 +68,8 @@ copy_artifact "${ROOT_DIR}/scripts/openwrt/vpn-agent-healthcheck" "vpn-agent-hea
 copy_artifact "${ROOT_DIR}/scripts/openwrt/vpn-agent-watchdog" "vpn-agent-watchdog"
 copy_artifact "${ROOT_DIR}/scripts/openwrt/vpn-agent.init" "vpn-agent.init"
 copy_artifact "${ROOT_DIR}/scripts/openwrt/vpn-agent-watchdog.init" "vpn-agent-watchdog.init"
+copy_artifact "${ROOT_DIR}/scripts/openwrt-healthcheck.sh" "openwrt-healthcheck.sh"
+copy_artifact "${ROOT_DIR}/scripts/openwrt-uninstall.sh" "openwrt-uninstall.sh"
 cp "${ROOT_DIR}/scripts/openwrt-install.sh" "${OUTPUT_DIR}/openwrt.sh"
 chmod 0644 "${OUTPUT_DIR}/openwrt.sh"
 
@@ -91,8 +93,13 @@ cat > "${ARTIFACT_DIR}/manifest.json" <<EOF_MANIFEST
   "channel": "${CHANNEL}",
   "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "publishable_execute": "${publishable}",
+  "checksums_url": "${INSTALL_BASE_URL}/checksums.${CHANNEL}.txt",
   "podkop_install_url": "${podkop_url}",
   "podkop_install_sha256": "${podkop_sha}",
+  "openwrt_healthcheck_url": "${INSTALL_BASE_URL}/openwrt/${CHANNEL}/openwrt-healthcheck.sh",
+  "openwrt_healthcheck_sha256": "$(sha256_file "${ARTIFACT_DIR}/openwrt-healthcheck.sh")",
+  "openwrt_uninstall_url": "${INSTALL_BASE_URL}/openwrt/${CHANNEL}/openwrt-uninstall.sh",
+  "openwrt_uninstall_sha256": "$(sha256_file "${ARTIFACT_DIR}/openwrt-uninstall.sh")",
   "vpn_agent_url": "${INSTALL_BASE_URL}/openwrt/${CHANNEL}/vpn-agent",
   "vpn_agent_sha256": "$(sha256_file "${ARTIFACT_DIR}/vpn-agent")",
   "vpn_agent_apply_url": "${INSTALL_BASE_URL}/openwrt/${CHANNEL}/vpn-agent-apply",

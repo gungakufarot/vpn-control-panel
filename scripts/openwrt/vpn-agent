@@ -8,6 +8,16 @@ CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 
 API_BASE="${API_BASE%/}"
 POLL_INTERVAL="${POLL_INTERVAL:-20}"
+STATE_FILE="${VPN_AGENT_STATE_FILE:-/tmp/vpn-agent.state}"
+
+save_poll_state() {
+  status="$1"
+  umask 077
+  {
+    printf 'LAST_POLL_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)"
+    printf 'LAST_POLL_STATUS=%s\n' "$status"
+  } > "$STATE_FILE" 2>/dev/null || true
+}
 
 api_get_next() {
   out="$1"
@@ -66,31 +76,37 @@ run_once() {
   : > "$tmp"
   chmod 600 "$tmp" 2>/dev/null || true
   if ! api_get_next "$tmp"; then
+    save_poll_state "backend_unreachable"
     rm -f "$tmp"
     return 0
   fi
   command="$(parse_value COMMAND "$tmp")"
   command_id="$(parse_value COMMAND_ID "$tmp")"
   case "$command" in
-    none|"") rm -f "$tmp"; return 0 ;;
+    none|"") save_poll_state "ok_no_command"; rm -f "$tmp"; return 0 ;;
     run_healthcheck)
+      save_poll_state "command_received"
       out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
       post_health_result "$command_id" "router_healthcheck_success" "$out"
       ;;
     podkop_audit)
+      save_poll_state "command_received"
       out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
       post_health_result "$command_id" "router_podkop_audit_success" "$out"
       ;;
     restart_podkop)
+      save_poll_state "command_received"
       service podkop restart >/dev/null 2>&1 || true
       sleep 12
       out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
       post_health_result "$command_id" "router_command_result" "$out"
       ;;
     initial_provision_podkop_profile|apply_connection_url|apply_connection_url_test_force_failure)
+      save_poll_state "command_received"
       /usr/bin/vpn-agent-apply "$tmp"
       ;;
     *)
+      save_poll_state "command_rejected"
       api_post "router_id=${ROUTER_ID}
 command_id=${command_id}
 status=failed

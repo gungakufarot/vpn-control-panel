@@ -1117,3 +1117,205 @@ def test_router_incident_uses_authorization_header_and_strips_body_tokens(monkey
     assert "bad" not in details_json + last_event_json + router_state_params
     assert "bad2" not in details_json + last_event_json + router_state_params
     assert all("bad" not in str(item) and "bad2" not in str(item) for item in audits)
+
+
+def test_create_enrollment_token_hashes_token_and_returns_plaintext_once(monkeypatch):
+    app.dependency_overrides[main.require_user] = lambda: {"id": "00000000-0000-0000-0000-000000000901", "email": "admin@example.com", "role": "admin"}
+    captured = {}
+    audits = []
+
+    def fake_execute_one(sql, params=()):
+        captured["sql"] = sql
+        captured["params"] = params
+        return {
+            "id": "00000000-0000-0000-0000-000000000902",
+            "token_hash": params[0],
+            "client_id": params[1],
+            "site_id": params[2],
+            "internet_channel_id": params[3],
+            "router_name": params[4],
+            "status": "pending",
+            "expires_at": params[5],
+            "max_uses": 1,
+            "used_count": 0,
+            "created_by": params[6],
+            "notes": params[7],
+        }
+
+    monkeypatch.setattr(main.py_secrets, "token_urlsafe", lambda size: "sample-enrollment-token")
+    monkeypatch.setattr(main, "execute_one", fake_execute_one)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+
+    try:
+        response = client.post(
+            "/api/enrollment-tokens",
+            json={"client_id": None, "site_id": None, "router_name": "Lab Router", "channel": "stable", "expires_in_hours": 2},
+        )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["token"] == "sample-enrollment-token"
+    assert body["token_shown_once"] is True
+    assert body["status"] == "pending"
+    assert body["max_uses"] == 1
+    assert "token_hash" not in body
+    assert "--enrollment-token sample-enrollment-token" in body["command"]
+    assert captured["params"][0] == main.hash_token("sample-enrollment-token")
+    assert "sample-enrollment-token" not in json.dumps(audits, default=str)
+
+
+def test_list_enrollment_tokens_does_not_return_plaintext_or_hash(monkeypatch):
+    app.dependency_overrides[main.require_user] = lambda: {"id": "00000000-0000-0000-0000-000000000901", "email": "admin@example.com", "role": "admin"}
+    monkeypatch.setattr(
+        main,
+        "query_all",
+        lambda _sql: [
+            {
+                "id": "00000000-0000-0000-0000-000000000902",
+                "router_name": "Lab Router",
+                "status": "pending",
+                "max_uses": 1,
+                "used_count": 0,
+            }
+        ],
+    )
+    try:
+        response = client.get("/api/enrollment-tokens")
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    body = response.json()[0]
+    assert "token" not in body
+    assert "token_hash" not in body
+    assert body["max_uses"] == 1
+
+
+def test_router_enroll_rejects_invalid_or_used_token_without_logging_token(monkeypatch):
+    audits = []
+    queries = []
+    failures = []
+    monkeypatch.setattr(main, "query_one", lambda sql, params=(): queries.append((sql, params)) or None)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+    monkeypatch.setattr(main, "execute", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(main, "enforce_enrollment_failure_limit", lambda token: None)
+    monkeypatch.setattr(main, "record_enrollment_failure", lambda token: failures.append(token))
+
+    response = client.post("/api/router/enroll", data="enrollment_token=bad-sample-token\nhostname=OpenWrt\n", headers={"Content-Type": "text/plain"})
+
+    assert response.status_code == 401
+    assert "status in ('pending', 'active')" in queries[0][0]
+    assert "used_count" in queries[0][0]
+    assert "expires_at > now()" in queries[0][0]
+    assert failures == ["bad-sample-token"]
+    assert "bad-sample-token" not in json.dumps(audits, default=str)
+
+
+def test_enrollment_failure_rate_limit_uses_token_hash(monkeypatch):
+    keys = []
+
+    class FakeRedis:
+        def get(self, key):
+            keys.append(key)
+            return "10"
+
+    monkeypatch.setattr(main.redis, "from_url", lambda *args, **kwargs: FakeRedis())
+
+    with pytest.raises(main.HTTPException) as exc:
+        main.enforce_enrollment_failure_limit("bad-sample-token", limit=10)
+
+    assert exc.value.status_code == 429
+    assert keys
+    assert keys[0].startswith("enrollment-fail:")
+    assert "bad-sample-token" not in keys[0]
+
+
+def test_router_enroll_returns_router_token_and_uses_outbound_cgnat_model(monkeypatch):
+    router_id = "00000000-0000-0000-0000-000000000911"
+    channel_id = "00000000-0000-0000-0000-000000000912"
+    inserted = []
+    executed = []
+    audits = []
+
+    monkeypatch.setattr(main.py_secrets, "token_urlsafe", lambda size: "sample-router-token")
+    monkeypatch.setattr(main, "enforce_enrollment_failure_limit", lambda token: None)
+    monkeypatch.setattr(main, "record_enrollment_failure", lambda token: pytest.fail("valid enrollment must not record a failure"))
+    monkeypatch.setattr(
+        main,
+        "query_one",
+        lambda _sql, _params=(): {
+            "id": "00000000-0000-0000-0000-000000000913",
+            "token_hash": main.hash_token("sample-enrollment-token"),
+            "client_id": "00000000-0000-0000-0000-000000000914",
+            "site_id": "00000000-0000-0000-0000-000000000915",
+            "internet_channel_id": channel_id,
+            "router_name": "Store Router",
+            "status": "pending",
+            "max_uses": 1,
+            "used_count": 0,
+        },
+    )
+    monkeypatch.setattr(main, "insert_row", lambda table, data: inserted.append((table, data)) or {"id": router_id, **data})
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, params)))
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+
+    response = client.post(
+        "/api/router/enroll",
+        data=(
+            "enrollment_token=sample-enrollment-token\n"
+            "hostname=OpenWrt\n"
+            "has_podkop=1\n"
+            "podkop_status=podkop_running\n"
+            "architecture=aarch64_cortex-a53\n"
+        ),
+        headers={"Content-Type": "text/plain"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["router_id"] == router_id
+    assert body["router_token"] == "sample-router-token"
+    assert "agent_token" not in body
+    assert body["polling_interval"] == 20
+    assert body["feature_flags"]["outbound_command_polling"] is True
+    assert body["feature_flags"]["inbound_ssh_required"] is False
+    router_data = inserted[0][1]
+    assert router_data["name"] == "Store Router"
+    assert router_data["agent_token_hash"] == main.hash_token("sample-router-token")
+    assert "management_ip" not in router_data
+    assert not any("ssh" in key.lower() for key in router_data)
+    assert any("used_count = coalesce" in sql for sql, _params in executed)
+    assert "sample-router-token" not in json.dumps(audits, default=str)
+    assert "sample-enrollment-token" not in json.dumps(audits, default=str)
+
+
+def test_router_install_result_uses_authorization_header_and_strips_tokens(monkeypatch):
+    router_id = "00000000-0000-0000-0000-000000000921"
+    token = "valid-router-token"
+    executed = []
+    audits = []
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"id": router_id, "agent_token_hash": main.hash_token(token)})
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, params)))
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: audits.append((args, kwargs)))
+
+    response = client.post(
+        "/api/router/install-result",
+        data=(
+            f"router_id={router_id}\n"
+            "status=success_verified\n"
+            "health_status=success_verified\n"
+            "sing_box_status=running\n"
+            "router_token=bad\n"
+            "agent_token=bad2\n"
+        ),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "text/plain"},
+    )
+
+    assert response.status_code == 200
+    assert executed
+    audit_json = json.dumps(audits, default=str)
+    assert "router_token" not in audit_json
+    assert "agent_token" not in audit_json
+    assert "bad" not in audit_json
+    assert "bad2" not in audit_json

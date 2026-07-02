@@ -5,36 +5,40 @@ INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.example-control.test}"
 PANEL_URL=""
 MANIFEST_URL=""
 PODKOP_INSTALL_URL=""
-REGISTRATION_TOKEN=""
-REGISTRATION_TOKEN_FILE=""
+ENROLLMENT_TOKEN=""
+ENROLLMENT_TOKEN_FILE=""
 CHANNEL="stable"
 DRY_RUN=1
 FORCE=0
+MIN_OVERLAY_KB="${MIN_OVERLAY_KB:-15360}"
+MIN_RAM_KB="${MIN_RAM_KB:-65536}"
 
 usage() {
   cat <<'EOF_USAGE'
 Usage: scripts/openwrt-install.sh --panel-url URL [options]
 
-Lab-preview installer for OpenWrt routers. Default mode is dry-run.
+CG-NAT-safe OpenWrt installer. Default mode is dry-run.
 
 Options:
   --panel-url URL                 EdgeLink API base URL.
   --install-base-url URL          Primary install artifact base URL. Default: https://install.example-control.test.
   --manifest-url URL              Explicit manifest URL. Overrides --install-base-url/--channel resolution.
   --podkop-install-url URL        Explicit mirrored/pinned Podkop installer URL. Overrides manifest value.
-  --registration-token TOKEN      One-time enrollment token. Not printed or stored.
-  --registration-token-file PATH  File containing one-time enrollment token.
+  --enrollment-token TOKEN        One-time enrollment token. Not printed or stored after exchange.
+  --enrollment-token-file PATH    File containing one-time enrollment token.
+  --registration-token TOKEN      Backward-compatible alias for --enrollment-token.
+  --registration-token-file PATH  Backward-compatible alias for --enrollment-token-file.
   --channel stable|beta           Install channel. Default: stable.
   --dry-run                       Print checks and planned actions only. Default.
-  --execute                       Perform supported actions.
-  --force                         Permit reinstall of agent files. Does not reinstall Podkop by itself.
+  --execute                       Perform supported local installation actions.
+  --force                         Permit reinstall of EdgeLink agent files. Podkop is not reinstalled by default.
   -h, --help                      Show help.
 
 Safety model:
-  - Primary user-facing installer is https://install.<our-domain>/openwrt.sh.
-  - GitHub is source/release/mirror, not the primary install source.
-  - Podkop installer should be mirrored or pinned through the install domain.
-  - Podkop is responsible for installing sing-box; this script verifies sing-box after Podkop.
+  - Initial install is run locally on the router by a technician/customer.
+  - After install, the router uses outbound HTTPS polling; inbound SSH is not required.
+  - Podkop is installed only via the mirrored/pinned Podkop installer artifact.
+  - Podkop is responsible for installing sing-box; this script only verifies sing-box afterward.
   - This script does not change WAN, firewall, PPPoE, or general network config.
 EOF_USAGE
 }
@@ -66,12 +70,12 @@ while [ "$#" -gt 0 ]; do
       PODKOP_INSTALL_URL="${2:-}"
       shift 2
       ;;
-    --registration-token)
-      REGISTRATION_TOKEN="${2:-}"
+    --enrollment-token|--registration-token)
+      ENROLLMENT_TOKEN="${2:-}"
       shift 2
       ;;
-    --registration-token-file)
-      REGISTRATION_TOKEN_FILE="${2:-}"
+    --enrollment-token-file|--registration-token-file)
+      ENROLLMENT_TOKEN_FILE="${2:-}"
       shift 2
       ;;
     --channel)
@@ -108,13 +112,13 @@ INSTALL_BASE_URL="${INSTALL_BASE_URL%/}"
 PANEL_URL="${PANEL_URL%/}"
 [ -n "$MANIFEST_URL" ] || MANIFEST_URL="${INSTALL_BASE_URL}/openwrt/${CHANNEL}/manifest.json"
 
-if [ -n "$REGISTRATION_TOKEN_FILE" ]; then
-  [ -f "$REGISTRATION_TOKEN_FILE" ] || die "registration_token_file_missing"
-  REGISTRATION_TOKEN="$(sed -n '1p' "$REGISTRATION_TOKEN_FILE")"
+if [ -n "$ENROLLMENT_TOKEN_FILE" ]; then
+  [ -f "$ENROLLMENT_TOKEN_FILE" ] || die "enrollment_token_file_missing"
+  ENROLLMENT_TOKEN="$(sed -n '1p' "$ENROLLMENT_TOKEN_FILE")"
 fi
 
 if [ "$DRY_RUN" -eq 0 ]; then
-  [ -n "$REGISTRATION_TOKEN" ] || die "registration_token_required_for_execute"
+  [ -n "$ENROLLMENT_TOKEN" ] || die "enrollment_token_required_for_execute"
 fi
 
 have_cmd() {
@@ -125,6 +129,10 @@ service_exists() {
   [ -x "/etc/init.d/$1" ]
 }
 
+service_running() {
+  service "$1" status >/dev/null 2>&1
+}
+
 fetch_to() {
   url="$1"
   out="$2"
@@ -133,6 +141,15 @@ fetch_to() {
     return $?
   fi
   wget -qO "$out" -T 45 "$url"
+}
+
+fetch_stdout() {
+  url="$1"
+  if have_cmd curl; then
+    curl -fsS --max-time 10 "$url" 2>/dev/null || true
+    return
+  fi
+  wget -qO- -T 10 "$url" 2>/dev/null || true
 }
 
 sha256_file() {
@@ -159,6 +176,12 @@ json_string_value() {
   sed -n 's/.*"'"$key"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | sed -n '1p'
 }
 
+value_from_text() {
+  key="$1"
+  text="$2"
+  printf '%s\n' "$text" | awk -F= -v k="$key" '$1 == k { sub($1 "=", ""); print; exit }'
+}
+
 download_verified() {
   key="$1"
   dest="$2"
@@ -177,6 +200,12 @@ download_verified() {
   rm -f "$tmp"
 }
 
+require_manifest_key() {
+  key="$1"
+  value="$(manifest_value "$key")"
+  [ -n "$value" ] || die "manifest_${key}_missing"
+}
+
 podkop_installed() {
   service_exists podkop || have_cmd podkop || uci -q show podkop >/dev/null 2>&1
 }
@@ -185,19 +214,85 @@ sing_box_present() {
   have_cmd sing-box || service sing-box status >/dev/null 2>&1 || pidof sing-box >/dev/null 2>&1
 }
 
+agent_installed() {
+  service_exists vpn-agent || [ -x /usr/bin/vpn-agent ]
+}
+
+watchdog_installed() {
+  service_exists vpn-agent-watchdog || [ -x /usr/bin/vpn-agent-watchdog ]
+}
+
 load_manifest() {
   MANIFEST_FILE="/tmp/edgelink-openwrt-manifest.$$"
   rm -f "$MANIFEST_FILE"
   if fetch_to "$MANIFEST_URL" "$MANIFEST_FILE"; then
     log "manifest_url=${MANIFEST_URL}"
     log "manifest_fetch=ok"
-    return 0
+  else
+    rm -f "$MANIFEST_FILE"
+    log "manifest_url=${MANIFEST_URL}"
+    log "manifest_fetch=failed"
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    die "manifest_fetch_failed"
   fi
-  rm -f "$MANIFEST_FILE"
-  log "manifest_url=${MANIFEST_URL}"
-  log "manifest_fetch=failed"
-  [ "$DRY_RUN" -eq 1 ] && return 0
-  die "manifest_fetch_failed"
+  require_manifest_key publishable_execute
+  require_manifest_key podkop_install_sha256
+  require_manifest_key openwrt_healthcheck_url
+  require_manifest_key openwrt_healthcheck_sha256
+  require_manifest_key openwrt_uninstall_url
+  require_manifest_key openwrt_uninstall_sha256
+  require_manifest_key vpn_agent_url
+  require_manifest_key vpn_agent_sha256
+  require_manifest_key vpn_agent_apply_url
+  require_manifest_key vpn_agent_apply_sha256
+  require_manifest_key vpn_agent_healthcheck_url
+  require_manifest_key vpn_agent_healthcheck_sha256
+  require_manifest_key vpn_agent_watchdog_url
+  require_manifest_key vpn_agent_watchdog_sha256
+  require_manifest_key vpn_agent_init_url
+  require_manifest_key vpn_agent_init_sha256
+  require_manifest_key vpn_agent_watchdog_init_url
+  require_manifest_key vpn_agent_watchdog_init_sha256
+  log "manifest_publishable_execute=$(manifest_value publishable_execute)"
+  if [ "$DRY_RUN" -eq 0 ] && [ "$(manifest_value publishable_execute)" != "true" ]; then
+    die "manifest_not_publishable_for_execute"
+  fi
+}
+
+check_router_prerequisites() {
+  [ -f /etc/openwrt_release ] || die "openwrt_release_missing"
+  . /etc/openwrt_release 2>/dev/null || true
+  architecture="$(uname -m 2>/dev/null || true)"
+  overlay_free_kb="$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')"
+  ram_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  package_manager="missing"
+  have_cmd opkg && package_manager="opkg"
+  have_cmd apk && package_manager="apk"
+  api_host="$(printf '%s\n' "$PANEL_URL" | sed 's#^[a-zA-Z][a-zA-Z0-9+.-]*://##; s#/.*##')"
+  dns_ok=0
+  nslookup "$api_host" >/dev/null 2>&1 && dns_ok=1
+  backend_reachable=0
+  fetch_stdout "${PANEL_URL}/health" | grep -q 'ok' && backend_reachable=1
+
+  log "openwrt_detected=yes"
+  log "openwrt_version=${DISTRIB_RELEASE:-unknown}"
+  log "architecture=${architecture}"
+  log "package_manager=${package_manager}"
+  log "overlay_free_kb=${overlay_free_kb:-unknown}"
+  log "ram_kb=${ram_kb:-unknown}"
+  log "dns_ok=${dns_ok}"
+  log "backend_reachable=${backend_reachable}"
+
+  [ -n "$architecture" ] || die "architecture_missing"
+  [ "$package_manager" != "missing" ] || die "package_manager_missing"
+  have_cmd wget || have_cmd curl || die "wget_or_curl_missing"
+  have_cmd uci || die "uci_missing"
+  case "${overlay_free_kb:-}" in ''|*[!0-9]*) [ "$DRY_RUN" -eq 1 ] || die "overlay_free_unknown" ;; *) [ "$overlay_free_kb" -ge "$MIN_OVERLAY_KB" ] || die "overlay_space_insufficient" ;; esac
+  case "${ram_kb:-}" in ''|*[!0-9]*) [ "$DRY_RUN" -eq 1 ] || die "ram_unknown" ;; *) [ "$ram_kb" -ge "$MIN_RAM_KB" ] || die "ram_insufficient" ;; esac
+  if [ "$DRY_RUN" -eq 0 ]; then
+    [ "$dns_ok" = "1" ] || die "dns_unavailable"
+    [ "$backend_reachable" = "1" ] || die "backend_unreachable"
+  fi
 }
 
 install_podkop_if_needed() {
@@ -211,12 +306,13 @@ install_podkop_if_needed() {
   [ -n "$url" ] || url="${INSTALL_BASE_URL}/openwrt/${CHANNEL}/podkop-install.sh"
   log "podkop_installer_source=install_domain_mirror_or_pin"
   if [ "$DRY_RUN" -eq 1 ]; then
-    log "would_install_podkop_from=${url}"
+    log "podkop_install=planned"
     return 0
   fi
   expected="$(manifest_value podkop_install_sha256)"
   [ -n "$expected" ] || die "podkop_install_sha256_missing"
   tmp="/tmp/podkop-install.$$"
+  rm -f "$tmp"
   fetch_to "$url" "$tmp" || die "podkop_installer_download_failed"
   actual="$(sha256_file "$tmp")"
   [ "$actual" = "$expected" ] || die "podkop_installer_checksum_mismatch"
@@ -231,16 +327,16 @@ collect_enrollment_payload() {
   model="$(printf '%s\n' "$board_json" | sed -n 's/.*"model"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')"
   board="$(printf '%s\n' "$board_json" | sed -n 's/.*"board_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')"
   . /etc/openwrt_release 2>/dev/null || true
-  external_ip="$(wget -qO- -T 15 https://api.ipify.org 2>/dev/null || true)"
+  external_ip="$(fetch_stdout https://api.ipify.org)"
   wan_interface="$(ip route 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}')"
   has_podkop=0
   podkop_status="podkop_missing"
   if podkop_installed; then
     has_podkop=1
-    if service podkop status >/dev/null 2>&1; then podkop_status="podkop_running"; else podkop_status="podkop_stopped"; fi
+    if service_running podkop; then podkop_status="podkop_running"; else podkop_status="podkop_stopped"; fi
   fi
   cat <<EOF_PAYLOAD
-token=${REGISTRATION_TOKEN}
+enrollment_token=${ENROLLMENT_TOKEN}
 hostname=${hostname_value}
 model=${model}
 board=${board}
@@ -270,10 +366,12 @@ register_router() {
     wget -qO "$response_file" -T 45 --header='Content-Type: text/plain' --post-data="$payload" "${PANEL_URL}/api/router/enroll"
   fi
   router_id="$(json_string_value router_id "$response_file")"
-  agent_token="$(json_string_value agent_token "$response_file")"
+  router_token="$(json_string_value router_token "$response_file")"
+  poll_interval="$(json_string_value polling_interval "$response_file")"
   rm -f "$response_file"
   [ -n "$router_id" ] || die "enrollment_router_id_missing"
-  [ -n "$agent_token" ] || die "enrollment_agent_token_missing"
+  [ -n "$router_token" ] || die "enrollment_router_token_missing"
+  case "${poll_interval:-}" in ''|*[!0-9]*) poll_interval=20 ;; esac
 }
 
 install_agent_files() {
@@ -300,8 +398,8 @@ install_agent_files() {
   cat > /etc/vpn-agent/config <<EOF_CONFIG
 API_BASE=${PANEL_URL}
 ROUTER_ID=${router_id}
-ROUTER_TOKEN=${agent_token}
-POLL_INTERVAL=20
+ROUTER_TOKEN=${router_token}
+POLL_INTERVAL=${poll_interval}
 MIXED_PROXY_PORT=2080
 PODKOP_URL_FIELD=podkop.main.proxy_string
 RAW_URL_RETENTION_DAYS=7
@@ -313,46 +411,80 @@ EOF_CONFIG
     printf 'manifest_url=%s\n' "$MANIFEST_URL"
     printf 'router_id=%s\n' "$router_id"
     printf 'network_firewall_wan_changes=no\n'
+    printf 'inbound_ssh_required=no\n'
   } > /etc/vpn-agent/install-state
   chmod 600 /etc/vpn-agent/install-state
 }
 
-log "status=lab_preview"
+report_install_result() {
+  health_out="$1"
+  health_status="$(value_from_text STATUS "$health_out")"
+  sing_box_status="$(value_from_text SING_BOX_STATUS "$health_out")"
+  listener_2080="$(value_from_text LISTENER_2080 "$health_out")"
+  backend_health="$(value_from_text BACKEND_HEALTH "$health_out")"
+  [ -n "$health_status" ] || health_status="unknown"
+  [ -n "$sing_box_status" ] || sing_box_status="unknown"
+  body="router_id=${router_id}
+event=router_install_result
+status=${health_status}
+health_status=${health_status}
+podkop_status=$(podkop_installed && printf podkop_installed || printf podkop_missing)
+sing_box_status=${sing_box_status}
+listener_2080=${listener_2080}
+backend_health=${backend_health}
+agent_version=0.1.0
+channel=${CHANNEL}
+inbound_ssh_required=no
+network_firewall_wan_changes=no"
+  if have_cmd curl; then
+    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${router_token}" -H 'Content-Type: text/plain' --data-binary "$body" "${PANEL_URL}/api/router/install-result" >/dev/null 2>&1 || true
+    return
+  fi
+  wget -qO- -T 20 --header="Authorization: Bearer ${router_token}" --header='Content-Type: text/plain' --post-data="$body" "${PANEL_URL}/api/router/install-result" >/dev/null 2>&1 || true
+}
+
+log "status=cgnat_safe_installer"
 log "dry_run=$DRY_RUN"
 log "channel=$CHANNEL"
 log "install_base_url=${INSTALL_BASE_URL}"
 log "panel_url_configured=yes"
-if [ -n "$REGISTRATION_TOKEN" ]; then
-  log "registration_token_present=yes"
+if [ -n "$ENROLLMENT_TOKEN" ]; then
+  log "enrollment_token_present=yes"
 else
-  log "registration_token_present=no"
+  log "enrollment_token_present=no"
 fi
+log "inbound_ssh_required_after_install=no"
+log "outbound_polling_model=yes"
 log "network_firewall_wan_changes=no"
 
-[ -f /etc/openwrt_release ] || die "openwrt_release_missing"
-have_cmd opkg || die "opkg_missing"
-have_cmd wget || have_cmd curl || die "wget_or_curl_missing"
-have_cmd uci || die "uci_missing"
-
+check_router_prerequisites
 load_manifest
 install_podkop_if_needed
 
 if sing_box_present; then
-  log "sing_box_present=yes"
+  log "sing_box_verified=yes"
 else
-  log "sing_box_present=no"
+  log "sing_box_verified=no"
   [ "$DRY_RUN" -eq 1 ] || die "sing_box_not_installed_by_podkop"
 fi
 
+if agent_installed; then log "vpn_agent_installed_current=yes"; else log "vpn_agent_installed_current=no"; fi
+if watchdog_installed; then log "watchdog_installed_current=yes"; else log "watchdog_installed_current=no"; fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
-  log "agent_install=would_download_from_manifest"
-  log "watchdog_install=would_download_from_manifest"
-  log "registration=would_exchange_one_time_token_for_router_agent_token"
+  log "router_registered=no"
+  log "registration=would_exchange_one_time_enrollment_token_for_router_token"
+  log "vpn_agent_installed=planned"
+  log "watchdog_installed=planned"
+  log "services_enable_start=planned"
+  log "healthcheck_result=not_run"
+  log "install_result_reported=no"
   log "final_status=dry_run_complete"
   exit 0
 fi
 
-if [ "$FORCE" -ne 1 ] && service_exists vpn-agent; then
+if [ "$FORCE" -ne 1 ] && agent_installed; then
+  log "already_installed=yes"
   die "vpn_agent_already_installed_use_force"
 fi
 
@@ -362,9 +494,21 @@ install_agent_files
 /etc/init.d/vpn-agent-watchdog enable >/dev/null 2>&1 || true
 /etc/init.d/vpn-agent restart >/dev/null 2>&1 || true
 /etc/init.d/vpn-agent-watchdog restart >/dev/null 2>&1 || true
+health_out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
+health_status="$(value_from_text STATUS "$health_out")"
+[ -n "$health_status" ] || health_status="unknown"
+report_install_result "$health_out"
 
 log "router_registered=yes"
-log "agent_config_written=yes"
+log "router_token_stored_root_only=yes"
+log "podkop_installed=$(podkop_installed && printf yes || printf no)"
+log "sing_box_verified=$(sing_box_present && printf yes || printf no)"
+log "vpn_agent_installed=yes"
+log "watchdog_installed=yes"
 log "agent_services_enabled=yes"
+log "backend_reachable=${backend_reachable:-unknown}"
+log "healthcheck_result=${health_status}"
+log "install_result_reported=yes"
 log "network_firewall_wan_changes=no"
-log "final_status=installed_lab_ready"
+log "inbound_ssh_required_after_install=no"
+log "final_status=installed_cgnat_safe"

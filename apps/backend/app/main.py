@@ -876,6 +876,33 @@ def require_router_auth(router_id: str | None, token: str | None) -> dict[str, A
     return row
 
 
+def enrollment_failure_key(token: str) -> str:
+    return "enrollment-fail:" + hash_token(token)[:32]
+
+
+def enforce_enrollment_failure_limit(token: str, limit: int = 10) -> None:
+    try:
+        client = redis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=1, decode_responses=True)
+        current = client.get(enrollment_failure_key(token))
+        if current is not None and int(current) >= limit:
+            raise HTTPException(status_code=429, detail="too_many_enrollment_attempts")
+    except HTTPException:
+        raise
+    except Exception:
+        return
+
+
+def record_enrollment_failure(token: str) -> None:
+    try:
+        client = redis.from_url(settings.redis_url, socket_connect_timeout=1, socket_timeout=1, decode_responses=True)
+        key = enrollment_failure_key(token)
+        count = client.incr(key)
+        if count == 1:
+            client.expire(key, 300)
+    except Exception:
+        return
+
+
 def get_router_apply_context(router_id: str) -> dict[str, Any]:
     row = query_one(
         "select r.*, ic.id internet_channel_id, ic.code internet_channel_code, ic.assigned_vpn_config_id, "
@@ -2793,24 +2820,39 @@ def router_next_command(request: Request) -> PlainTextResponse:
 
 @app.post("/api/enrollment-tokens")
 def create_enrollment_token(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    token = py_secrets.token_urlsafe(24)
+    token = py_secrets.token_urlsafe(32)
     expires_at = now_utc() + timedelta(hours=int(payload.get("expires_in_hours") or 24))
+    router_name = payload.get("router_name") or payload.get("router_display_name") or payload.get("name")
+    channel = payload.get("channel") or "stable"
     row = execute_one(
-        "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, status, expires_at, created_by, notes) "
-        "values (%s, %s, %s, %s, 'active', %s, %s, %s) returning *",
-        (hash_token(token), payload.get("client_id"), payload.get("site_id"), payload.get("internet_channel_id"), expires_at, str(user["id"]), payload.get("notes")),
+        "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, router_name, status, expires_at, max_uses, used_count, created_by, notes) "
+        "values (%s, %s, %s, %s, %s, 'pending', %s, 1, 0, %s, %s) returning *",
+        (hash_token(token), payload.get("client_id"), payload.get("site_id"), payload.get("internet_channel_id"), router_name, expires_at, str(user["id"]), payload.get("notes")),
     )
     install_base_url = settings.install_base_url.rstrip("/")
-    command = f"sh -c \"$(wget -qO- {install_base_url}/i/{token})\""
-    audit_log("enrollment_token_created", "enrollment_token", str(row["id"]), {"expires_at": expires_at.isoformat()}, str(user["id"]), request.client.host if request.client else None)
-    return {**row, "token": token, "command": command}
+    public_api_url = settings.public_api_url.rstrip("/")
+    command = (
+        f"wget -O /tmp/edgelink-install.sh {install_base_url}/openwrt.sh && "
+        f"sh /tmp/edgelink-install.sh --panel-url {public_api_url} --enrollment-token {token} --channel {channel} --dry-run"
+    )
+    audit_log(
+        "enrollment_token_created",
+        "enrollment_token",
+        str(row["id"]),
+        {"expires_at": expires_at.isoformat(), "max_uses": 1, "channel": channel},
+        str(user["id"]),
+        request.client.host if request.client else None,
+    )
+    public_row = {key: value for key, value in row.items() if key != "token_hash"}
+    return {**public_row, "token": token, "token_shown_once": True, "command": command, "channel": channel}
 
 
 @app.get("/api/enrollment-tokens")
 def list_enrollment_tokens(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all(
         "select et.id, et.client_id, c.name client_name, et.site_id, s.name site_name, et.internet_channel_id, "
-        "ic.code internet_channel_code, et.router_id, et.status, et.expires_at, et.used_at, et.created_at, et.notes "
+        "ic.code internet_channel_code, et.router_id, et.router_name, et.status, et.expires_at, et.used_at, "
+        "coalesce(et.max_uses, 1) max_uses, coalesce(et.used_count, 0) used_count, et.created_at, et.notes "
         "from enrollment_tokens et "
         "left join clients c on c.id = et.client_id "
         "left join sites s on s.id = et.site_id "
@@ -2898,7 +2940,7 @@ echo "Enrollment finished. No access profile was applied by this installer."
 @app.get("/i/{token}")
 def installer(token: str) -> PlainTextResponse:
     row = query_one(
-        "select id from enrollment_tokens where token_hash = %s and status = 'active' and expires_at > now()",
+        "select id from enrollment_tokens where token_hash = %s and status in ('pending', 'active') and expires_at > now() and coalesce(used_count, 0) < coalesce(max_uses, 1)",
         (hash_token(token),),
     )
     if not row:
@@ -2931,29 +2973,33 @@ async def parse_router_payload(request: Request) -> dict[str, Any]:
 @app.post("/api/router/enroll")
 async def router_enroll(request: Request) -> dict[str, Any]:
     payload = await parse_router_payload(request)
-    token = payload.get("token")
+    token = payload.get("enrollment_token") or payload.get("token")
     if not token:
-        raise HTTPException(status_code=400, detail="token_required")
+        raise HTTPException(status_code=400, detail="enrollment_token_required")
+    enforce_enrollment_failure_limit(token)
     token_row = query_one(
-        "select * from enrollment_tokens where token_hash = %s and status = 'active' and expires_at > now()",
+        "select * from enrollment_tokens where token_hash = %s and status in ('pending', 'active') "
+        "and expires_at > now() and coalesce(used_count, 0) < coalesce(max_uses, 1)",
         (hash_token(token),),
     )
     if not token_row:
+        record_enrollment_failure(token)
+        audit_log("router_enrollment_rejected", "enrollment_token", None, {"reason": "invalid_or_expired_or_used"})
         raise HTTPException(status_code=401, detail="invalid_or_expired_token")
     podkop_status = payload.get("podkop_status") or ("podkop_installed" if str(payload.get("has_podkop")).lower() in {"1", "true", "yes"} else "podkop_missing")
     router_status = "podkop_missing" if podkop_status == "podkop_missing" else "waiting_config"
-    agent_token = py_secrets.token_urlsafe(32)
+    router_token = py_secrets.token_urlsafe(32)
     data = {
         "client_id": token_row.get("client_id"),
         "site_id": token_row.get("site_id"),
-        "name": payload.get("hostname") or "OpenWrt",
+        "name": token_row.get("router_name") or payload.get("hostname") or "OpenWrt",
         "model": payload.get("model"),
         "board": payload.get("board"),
         "architecture": payload.get("architecture"),
         "openwrt_version": payload.get("openwrt_version"),
         "kernel_version": payload.get("kernel_version"),
         "agent_version": "0.1.0",
-        "agent_token_hash": hash_token(agent_token),
+        "agent_token_hash": hash_token(router_token),
         "status": router_status,
         "podkop_status": podkop_status,
         "current_external_ip": payload.get("external_ip") or None,
@@ -2979,11 +3025,51 @@ async def router_enroll(request: Request) -> dict[str, Any]:
                 (token_row["internet_channel_id"], payload.get("external_ip"), router["id"]),
             )
     execute(
-        "update enrollment_tokens set status = 'used', used_at = now(), router_id = %s where id = %s",
+        "update enrollment_tokens set status = 'used', used_count = coalesce(used_count, 0) + 1, used_at = now(), router_id = %s where id = %s",
         (router["id"], token_row["id"]),
     )
     audit_log("router_enrolled", "router", str(router["id"]), {"podkop_status": podkop_status, "internet_channel_id": str(token_row.get("internet_channel_id") or "")})
-    return {"status": "ok", "router_id": router["id"], "agent_token": agent_token, "podkop_status": podkop_status}
+    return {
+        "status": "ok",
+        "router_id": router["id"],
+        "router_token": router_token,
+        "backend_urls": {
+            "api_base": settings.public_api_url.rstrip("/"),
+            "next_command": "/api/router/next-command",
+            "command_result": "/api/router/command-result",
+            "watchdog_policy": "/api/router/watchdog-policy",
+            "incidents": "/api/router/incidents",
+            "install_result": "/api/router/install-result",
+        },
+        "polling_interval": 20,
+        "feature_flags": {
+            "outbound_command_polling": True,
+            "inbound_ssh_required": False,
+            "watchdog_reports": True,
+        },
+        "podkop_status": podkop_status,
+    }
+
+
+@app.post("/api/router/install-result")
+async def router_install_result(request: Request) -> dict[str, str]:
+    payload = await parse_router_payload(request)
+    router_id = payload.get("router_id")
+    token = router_token_from_request(request, payload)
+    router = require_router_auth(router_id, token)
+    sanitized = sanitize_value({key: value for key, value in payload.items() if key not in {"router_token", "agent_token"}})
+    health_status = payload.get("health_status") or payload.get("status")
+    sing_box_status = payload.get("sing_box_status")
+    podkop_status = payload.get("podkop_status")
+    execute(
+        "update routers set last_seen_at = now(), agent_version = coalesce(%s, agent_version), "
+        "podkop_status = coalesce(%s, podkop_status), sing_box_status = coalesce(%s, sing_box_status), "
+        "last_healthcheck_status = coalesce(%s, last_healthcheck_status), last_healthcheck_at = now(), updated_at = now() "
+        "where id = %s",
+        (payload.get("agent_version"), podkop_status, sing_box_status, health_status, router["id"]),
+    )
+    audit_log("router_install_result", "router", str(router["id"]), sanitized)
+    return {"status": "ok"}
 
 
 @app.post("/api/router/enroll/audit")
