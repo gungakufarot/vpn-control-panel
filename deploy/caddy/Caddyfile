@@ -18,7 +18,13 @@ api.ulukman.top {
 install.ulukman.top {
     encode zstd gzip
     header -Server
-    reverse_proxy backend:8000
+    handle_path /staging/* {
+        root * /srv/edgelink-install-staging
+        file_server
+    }
+    handle {
+        reverse_proxy backend:8000
+    }
 }
 
 update.ulukman.top {
