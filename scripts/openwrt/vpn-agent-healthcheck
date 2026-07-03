@@ -4,7 +4,7 @@ set -u
 CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 [ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
 
-API_BASE="${API_BASE:-https://api.example-control.test}"
+API_BASE="${API_BASE:-}"
 MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
 PROXY_IP=""
 PROXY_HTTP_OK=1
@@ -23,7 +23,9 @@ PING_OK=0
 ping -c 2 -W 2 77.88.8.8 >/dev/null 2>&1 && PING_OK=1
 
 BACKEND_OK=0
-fetch_direct "${API_BASE%/}/health" | grep -q '"status":"ok"' && BACKEND_OK=1
+if [ -n "$API_BASE" ]; then
+  fetch_direct "${API_BASE%/}/health" | grep -q '"status":"ok"' && BACKEND_OK=1
+fi
 
 if [ -z "$DIRECT_IP" ] && [ "$PING_OK" = "0" ]; then
   STATUS="wan_down"

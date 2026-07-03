@@ -70,7 +70,13 @@ copy_artifact "${ROOT_DIR}/scripts/openwrt/vpn-agent.init" "vpn-agent.init"
 copy_artifact "${ROOT_DIR}/scripts/openwrt/vpn-agent-watchdog.init" "vpn-agent-watchdog.init"
 copy_artifact "${ROOT_DIR}/scripts/openwrt-healthcheck.sh" "openwrt-healthcheck.sh"
 copy_artifact "${ROOT_DIR}/scripts/openwrt-uninstall.sh" "openwrt-uninstall.sh"
-cp "${ROOT_DIR}/scripts/openwrt-install.sh" "${OUTPUT_DIR}/openwrt.sh"
+awk -v install_base_url="${INSTALL_BASE_URL}" '
+  /^INSTALL_BASE_URL="\$\{INSTALL_BASE_URL:-/ {
+    print "INSTALL_BASE_URL=\"${INSTALL_BASE_URL:-" install_base_url "}\""
+    next
+  }
+  { print }
+' "${ROOT_DIR}/scripts/openwrt-install.sh" > "${OUTPUT_DIR}/openwrt.sh"
 chmod 0644 "${OUTPUT_DIR}/openwrt.sh"
 
 podkop_sha=""

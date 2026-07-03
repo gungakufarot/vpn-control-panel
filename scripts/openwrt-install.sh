@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.example-control.test}"
+INSTALL_BASE_URL="${INSTALL_BASE_URL:-https://install.ulukman.top/staging}"
 PANEL_URL=""
 MANIFEST_URL=""
 PODKOP_INSTALL_URL=""
@@ -21,7 +21,7 @@ CG-NAT-safe OpenWrt installer. Default mode is dry-run.
 
 Options:
   --panel-url URL                 EdgeLink API base URL.
-  --install-base-url URL          Primary install artifact base URL. Default: https://install.example-control.test.
+  --install-base-url URL          Primary install artifact base URL. Default: generated into published installer.
   --manifest-url URL              Explicit manifest URL. Overrides --install-base-url/--channel resolution.
   --podkop-install-url URL        Explicit mirrored/pinned Podkop installer URL. Overrides manifest value.
   --enrollment-token TOKEN        One-time enrollment token. Not printed or stored after exchange.
