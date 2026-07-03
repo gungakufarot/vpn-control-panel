@@ -206,20 +206,110 @@ require_manifest_key() {
   [ -n "$value" ] || die "manifest_${key}_missing"
 }
 
+yes_no() {
+  if "$@"; then printf yes; else printf no; fi
+}
+
+package_installed() {
+  pkg="$1"
+  if have_cmd opkg; then
+    opkg list-installed 2>/dev/null | awk '{print $1}' | grep -qx "$pkg"
+    return $?
+  fi
+  if have_cmd apk; then
+    apk list --installed "$pkg" 2>/dev/null | grep -q "^${pkg}-"
+    return $?
+  fi
+  return 1
+}
+
+podkop_config_present() {
+  [ -f /etc/config/podkop ] || uci -q show podkop >/dev/null 2>&1
+}
+
+podkop_package_installed() {
+  package_installed podkop
+}
+
+podkop_init_present() {
+  service_exists podkop
+}
+
+podkop_running() {
+  podkop_init_present && service_running podkop
+}
+
 podkop_installed() {
-  service_exists podkop || have_cmd podkop || uci -q show podkop >/dev/null 2>&1
+  podkop_package_installed || podkop_init_present || have_cmd podkop
 }
 
 sing_box_present() {
-  have_cmd sing-box || service sing-box status >/dev/null 2>&1 || pidof sing-box >/dev/null 2>&1
+  have_cmd sing-box || package_installed sing-box || service sing-box status >/dev/null 2>&1 || pidof sing-box >/dev/null 2>&1
+}
+
+agent_script_present() {
+  [ -x /usr/bin/vpn-agent ]
+}
+
+agent_apply_script_present() {
+  [ -x /usr/bin/vpn-agent-apply ]
+}
+
+agent_init_present() {
+  service_exists vpn-agent
+}
+
+agent_config_present() {
+  [ -f /etc/vpn-agent/config ]
+}
+
+agent_install_state_present() {
+  [ -f /etc/vpn-agent/install-state ]
 }
 
 agent_installed() {
-  service_exists vpn-agent || [ -x /usr/bin/vpn-agent ]
+  agent_script_present || agent_init_present || agent_config_present
+}
+
+agent_current() {
+  agent_script_present && agent_init_present && agent_config_present && agent_install_state_present && grep -F -q "manifest_url=${MANIFEST_URL}" /etc/vpn-agent/install-state 2>/dev/null
+}
+
+watchdog_script_present() {
+  [ -x /usr/bin/vpn-agent-watchdog ]
+}
+
+watchdog_init_present() {
+  service_exists vpn-agent-watchdog
 }
 
 watchdog_installed() {
-  service_exists vpn-agent-watchdog || [ -x /usr/bin/vpn-agent-watchdog ]
+  watchdog_script_present || watchdog_init_present
+}
+
+log_podkop_state() {
+  log "podkop_config_present=$(yes_no podkop_config_present)"
+  log "podkop_package_installed=$(yes_no podkop_package_installed)"
+  log "podkop_init_present=$(yes_no podkop_init_present)"
+  log "podkop_running=$(yes_no podkop_running)"
+  log "podkop_installed=$(yes_no podkop_installed)"
+  if podkop_config_present && ! podkop_installed; then
+    log "stale_podkop_config_without_package=yes"
+  else
+    log "stale_podkop_config_without_package=no"
+  fi
+}
+
+log_agent_state() {
+  log "vpn_agent_script_present=$(yes_no agent_script_present)"
+  log "vpn_agent_apply_script_present=$(yes_no agent_apply_script_present)"
+  log "vpn_agent_init_present=$(yes_no agent_init_present)"
+  log "vpn_agent_config_present=$(yes_no agent_config_present)"
+  log "vpn_agent_install_state_present=$(yes_no agent_install_state_present)"
+  log "vpn_agent_installed_current=$(yes_no agent_current)"
+  log "watchdog_script_present=$(yes_no watchdog_script_present)"
+  log "watchdog_init_present=$(yes_no watchdog_init_present)"
+  log "watchdog_installed_current=$(yes_no watchdog_installed)"
 }
 
 load_manifest() {
@@ -296,11 +386,10 @@ check_router_prerequisites() {
 }
 
 install_podkop_if_needed() {
+  log_podkop_state
   if podkop_installed; then
-    log "podkop_installed=yes"
     return 0
   fi
-  log "podkop_installed=no"
   url="$PODKOP_INSTALL_URL"
   [ -n "$url" ] || url="$(manifest_value podkop_install_url)"
   [ -n "$url" ] || url="${INSTALL_BASE_URL}/openwrt/${CHANNEL}/podkop-install.sh"
@@ -319,6 +408,7 @@ install_podkop_if_needed() {
   sh "$tmp"
   rm -f "$tmp"
   podkop_installed || die "podkop_install_verify_failed"
+  log_podkop_state
 }
 
 collect_enrollment_payload() {
@@ -333,10 +423,11 @@ collect_enrollment_payload() {
   podkop_status="podkop_missing"
   if podkop_installed; then
     has_podkop=1
-    if service_running podkop; then podkop_status="podkop_running"; else podkop_status="podkop_stopped"; fi
+    if podkop_running; then podkop_status="podkop_running"; else podkop_status="podkop_stopped"; fi
   fi
   cat <<EOF_PAYLOAD
 enrollment_token=${ENROLLMENT_TOKEN}
+token=${ENROLLMENT_TOKEN}
 hostname=${hostname_value}
 model=${model}
 board=${board}
@@ -347,6 +438,10 @@ external_ip=${external_ip}
 wan_interface=${wan_interface}
 has_podkop=${has_podkop}
 podkop_status=${podkop_status}
+podkop_config_present=$(yes_no podkop_config_present)
+podkop_package_installed=$(yes_no podkop_package_installed)
+podkop_init_present=$(yes_no podkop_init_present)
+podkop_running=$(yes_no podkop_running)
 has_wget=$(have_cmd wget && printf 1 || printf 0)
 has_curl=$(have_cmd curl && printf 1 || printf 0)
 has_jq=$(have_cmd jq && printf 1 || printf 0)
@@ -367,6 +462,7 @@ register_router() {
   fi
   router_id="$(json_string_value router_id "$response_file")"
   router_token="$(json_string_value router_token "$response_file")"
+  [ -n "$router_token" ] || router_token="$(json_string_value agent_token "$response_file")"
   poll_interval="$(json_string_value polling_interval "$response_file")"
   rm -f "$response_file"
   [ -n "$router_id" ] || die "enrollment_router_id_missing"
@@ -429,6 +525,10 @@ event=router_install_result
 status=${health_status}
 health_status=${health_status}
 podkop_status=$(podkop_installed && printf podkop_installed || printf podkop_missing)
+podkop_config_present=$(yes_no podkop_config_present)
+podkop_package_installed=$(yes_no podkop_package_installed)
+podkop_init_present=$(yes_no podkop_init_present)
+podkop_running=$(yes_no podkop_running)
 sing_box_status=${sing_box_status}
 listener_2080=${listener_2080}
 backend_health=${backend_health}
@@ -468,8 +568,7 @@ else
   [ "$DRY_RUN" -eq 1 ] || die "sing_box_not_installed_by_podkop"
 fi
 
-if agent_installed; then log "vpn_agent_installed_current=yes"; else log "vpn_agent_installed_current=no"; fi
-if watchdog_installed; then log "watchdog_installed_current=yes"; else log "watchdog_installed_current=no"; fi
+log_agent_state
 
 if [ "$DRY_RUN" -eq 1 ]; then
   log "router_registered=no"
@@ -501,7 +600,11 @@ report_install_result "$health_out"
 
 log "router_registered=yes"
 log "router_token_stored_root_only=yes"
-log "podkop_installed=$(podkop_installed && printf yes || printf no)"
+log "podkop_config_present=$(yes_no podkop_config_present)"
+log "podkop_package_installed=$(yes_no podkop_package_installed)"
+log "podkop_init_present=$(yes_no podkop_init_present)"
+log "podkop_running=$(yes_no podkop_running)"
+log "podkop_installed=$(yes_no podkop_installed)"
 log "sing_box_verified=$(sing_box_present && printf yes || printf no)"
 log "vpn_agent_installed=yes"
 log "watchdog_installed=yes"
