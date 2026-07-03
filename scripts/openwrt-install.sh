@@ -14,6 +14,7 @@ MIN_OVERLAY_KB="${MIN_OVERLAY_KB:-15360}"
 MIN_RAM_KB="${MIN_RAM_KB:-65536}"
 PODKOP_LUCI_RU="${PODKOP_LUCI_RU:-no}"
 PODKOP_REMOVE_HTTPS_DNS_PROXY="${PODKOP_REMOVE_HTTPS_DNS_PROXY:-no}"
+PODKOP_INSTALL_TIMEOUT_SECONDS="${PODKOP_INSTALL_TIMEOUT_SECONDS:-900}"
 PROFILE_ASSIGNED="${PROFILE_ASSIGNED:-no}"
 INSTALL_RESULT_REPORTED="no"
 
@@ -36,6 +37,8 @@ Options:
   --podkop-luci-ru yes|no         Install Podkop Russian LuCI package if prompted. Default: no.
   --podkop-remove-https-dns-proxy yes|no
                                   Allow Podkop installer to remove conflicting https-dns-proxy. Default: no.
+  --podkop-install-timeout SECONDS
+                                  Timeout for Podkop installer subprocess. Default: 900.
   --profile-assigned yes|no       Whether enrollment already has a profile assigned. Default: no.
   --dry-run                       Print checks and planned actions only. Default.
   --execute                       Perform supported local installation actions.
@@ -98,6 +101,10 @@ while [ "$#" -gt 0 ]; do
       PODKOP_REMOVE_HTTPS_DNS_PROXY="${2:-no}"
       shift 2
       ;;
+    --podkop-install-timeout)
+      PODKOP_INSTALL_TIMEOUT_SECONDS="${2:-900}"
+      shift 2
+      ;;
     --profile-assigned)
       PROFILE_ASSIGNED="${2:-no}"
       shift 2
@@ -130,6 +137,7 @@ case "$CHANNEL" in stable|beta) ;; *) die "invalid_channel" ;; esac
 case "$PODKOP_LUCI_RU" in yes|y|1|true) PODKOP_LUCI_RU="yes" ;; no|n|0|false) PODKOP_LUCI_RU="no" ;; *) die "invalid_podkop_luci_ru" ;; esac
 case "$PODKOP_REMOVE_HTTPS_DNS_PROXY" in yes|y|1|true) PODKOP_REMOVE_HTTPS_DNS_PROXY="yes" ;; no|n|0|false) PODKOP_REMOVE_HTTPS_DNS_PROXY="no" ;; *) die "invalid_podkop_remove_https_dns_proxy" ;; esac
 case "$PROFILE_ASSIGNED" in yes|y|1|true) PROFILE_ASSIGNED="yes" ;; no|n|0|false) PROFILE_ASSIGNED="no" ;; *) die "invalid_profile_assigned" ;; esac
+case "$PODKOP_INSTALL_TIMEOUT_SECONDS" in ''|*[!0-9]*) die "invalid_podkop_install_timeout" ;; 0) die "invalid_podkop_install_timeout" ;; esac
 
 INSTALL_BASE_URL="${INSTALL_BASE_URL%/}"
 PANEL_URL="${PANEL_URL%/}"
@@ -406,6 +414,83 @@ install_stage_status_value() {
   printf '%s' "$raw_status"
 }
 
+podkop_luci_ru_answer() {
+  if [ "$PODKOP_LUCI_RU" = "yes" ]; then printf y; else printf n; fi
+}
+
+podkop_remove_https_dns_proxy_answer() {
+  if [ "$PODKOP_REMOVE_HTTPS_DNS_PROXY" = "yes" ]; then printf y; else printf n; fi
+}
+
+prepare_noninteractive_podkop_installer() {
+  source_file="$1"
+  output_file="$2"
+  luci_answer="$(podkop_luci_ru_answer)"
+  dnsproxy_answer="$(podkop_remove_https_dns_proxy_answer)"
+  awk -v luci_answer="$luci_answer" -v dnsproxy_answer="$dnsproxy_answer" '
+    /Install the Russian interface language/ {
+      print "            msg \"Russian interface language selection: noninteractive policy " luci_answer "\""
+      next
+    }
+    /Conflicting package detected: https-dns-proxy\. Remove\?/ {
+      print "        msg \"Conflicting package detected: https-dns-proxy; noninteractive removal policy " dnsproxy_answer "\""
+      next
+    }
+    /Continue\? \(yes\/no\)/ {
+      print "    msg \"Podkop config update prompt blocked by noninteractive policy\""
+      next
+    }
+    /read -r -p .*CONFIG_UPDATE/ {
+      print "            CONFIG_UPDATE=\"no\""
+      next
+    }
+    /read -r -p .*RUS/ {
+      print "                RUS=\"" luci_answer "\""
+      next
+    }
+    /read -r -p .*DNSPROXY/ {
+      print "                DNSPROXY=\"" dnsproxy_answer "\""
+      next
+    }
+    { print }
+  ' "$source_file" > "$output_file"
+  chmod 700 "$output_file"
+}
+
+run_podkop_installer_with_timeout() {
+  script_file="$1"
+  output_file="$2"
+  timeout_seconds="$PODKOP_INSTALL_TIMEOUT_SECONDS"
+  if have_cmd timeout; then
+    timeout "$timeout_seconds" sh "$script_file" > "$output_file" 2>&1
+    return $?
+  fi
+  sh "$script_file" > "$output_file" 2>&1 &
+  podkop_pid="$!"
+  elapsed=0
+  while kill -0 "$podkop_pid" 2>/dev/null; do
+    if [ "$elapsed" -ge "$timeout_seconds" ]; then
+      kill "$podkop_pid" >/dev/null 2>&1 || true
+      wait "$podkop_pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  wait "$podkop_pid"
+  return $?
+}
+
+podkop_output_has_prompt() {
+  output_file="$1"
+  grep -q 'Install the Russian interface language' "$output_file" && return 0
+  grep -q 'Русский язык интерфейса ставим' "$output_file" && return 0
+  grep -q 'Введите y или n' "$output_file" && return 0
+  grep -q 'Continue? (yes/no)' "$output_file" && return 0
+  grep -q 'Conflicting package detected: https-dns-proxy. Remove?' "$output_file" && return 0
+  return 1
+}
+
 load_manifest() {
   MANIFEST_FILE="/tmp/edgelink-openwrt-manifest.$$"
   rm -f "$MANIFEST_FILE"
@@ -501,12 +586,41 @@ install_podkop_if_needed() {
   [ "$actual" = "$expected" ] || die "podkop_installer_checksum_mismatch"
   log "podkop_luci_ru=${PODKOP_LUCI_RU}"
   log "podkop_remove_https_dns_proxy=${PODKOP_REMOVE_HTTPS_DNS_PROXY}"
-  if https_dns_proxy_installed; then
-    printf '%s\n%s\n' "$PODKOP_REMOVE_HTTPS_DNS_PROXY" "$PODKOP_LUCI_RU" | sh "$tmp"
+  log "podkop_luci_ru_answer=$(podkop_luci_ru_answer)"
+  log "podkop_remove_https_dns_proxy_answer=$(podkop_remove_https_dns_proxy_answer)"
+  log "podkop_install_timeout_seconds=${PODKOP_INSTALL_TIMEOUT_SECONDS}"
+  patched="/tmp/podkop-install-noninteractive.$$"
+  podkop_output="/tmp/podkop-install-output.$$"
+  rm -f "$patched" "$podkop_output"
+  prepare_noninteractive_podkop_installer "$tmp" "$patched" || die "podkop_installer_noninteractive_patch_failed"
+  if run_podkop_installer_with_timeout "$patched" "$podkop_output"; then
+    podkop_rc=0
   else
-    printf '%s\n' "$PODKOP_LUCI_RU" | sh "$tmp"
+    podkop_rc=$?
   fi
-  rm -f "$tmp"
+  if podkop_output_has_prompt "$podkop_output"; then
+    log "interactive_prompt_detected=yes"
+    log "podkop_install_status=podkop_install_noninteractive_failed"
+    rm -f "$tmp" "$patched" "$podkop_output"
+    die "podkop_install_noninteractive_failed"
+  fi
+  if [ "$podkop_rc" -eq 124 ]; then
+    log "interactive_prompt_detected=unknown"
+    log "podkop_install_timed_out=yes"
+    log "podkop_install_status=timeout"
+    rm -f "$tmp" "$patched" "$podkop_output"
+    die "podkop_install_timeout"
+  fi
+  if [ "$podkop_rc" -ne 0 ]; then
+    log "interactive_prompt_detected=no"
+    log "podkop_install_exit_code=${podkop_rc}"
+    log "podkop_install_status=failed"
+    rm -f "$tmp" "$patched" "$podkop_output"
+    die "podkop_install_failed"
+  fi
+  log "interactive_prompt_detected=no"
+  log "podkop_install_status=completed"
+  rm -f "$tmp" "$patched" "$podkop_output"
   podkop_installed || die "podkop_install_verify_failed"
   log_podkop_state
 }
@@ -662,6 +776,7 @@ log "install_base_url=${INSTALL_BASE_URL}"
 log "panel_url_configured=yes"
 log "podkop_luci_ru=${PODKOP_LUCI_RU}"
 log "podkop_remove_https_dns_proxy=${PODKOP_REMOVE_HTTPS_DNS_PROXY}"
+log "podkop_install_timeout_seconds=${PODKOP_INSTALL_TIMEOUT_SECONDS}"
 log "profile_assigned=${PROFILE_ASSIGNED}"
 if [ -n "$ENROLLMENT_TOKEN" ]; then
   log "enrollment_token_present=yes"
