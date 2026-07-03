@@ -407,9 +407,13 @@ backup_stale_sing_box_config_if_needed() {
 
 install_stage_status_value() {
   raw_status="$1"
-  if [ "$raw_status" = "profile_path_failed" ] && [ "$PROFILE_ASSIGNED" = "no" ]; then
-    printf profile_pending
-    return
+  if [ "$PROFILE_ASSIGNED" = "no" ]; then
+    case "$raw_status" in
+      profile_path_failed|mixed_listener_missing|proxy_listener_missing|sing_box_down)
+        printf profile_pending
+        return
+        ;;
+    esac
   fi
   printf '%s' "$raw_status"
 }

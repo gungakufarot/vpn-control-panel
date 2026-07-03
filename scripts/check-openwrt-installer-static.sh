@@ -28,6 +28,7 @@ require_text 'podkop_install_noninteractive_failed'
 require_text 'interactive_prompt_detected=yes'
 require_text 'podkop_install_timeout'
 require_text 'INSTALL_RESULT_REPORTED="no"'
+require_text 'profile_path_failed|mixed_listener_missing|proxy_listener_missing|sing_box_down'
 
 if grep -Fq 'printf '\''%s\n'\'' "$PODKOP_LUCI_RU" | sh "$tmp"' "${INSTALLER}"; then
   printf 'unsafe_direct_podkop_stdin_pipe=present\n' >&2
