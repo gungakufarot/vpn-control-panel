@@ -12,6 +12,10 @@ DRY_RUN=1
 FORCE=0
 MIN_OVERLAY_KB="${MIN_OVERLAY_KB:-15360}"
 MIN_RAM_KB="${MIN_RAM_KB:-65536}"
+PODKOP_LUCI_RU="${PODKOP_LUCI_RU:-no}"
+PODKOP_REMOVE_HTTPS_DNS_PROXY="${PODKOP_REMOVE_HTTPS_DNS_PROXY:-no}"
+PROFILE_ASSIGNED="${PROFILE_ASSIGNED:-no}"
+INSTALL_RESULT_REPORTED="no"
 
 usage() {
   cat <<'EOF_USAGE'
@@ -29,6 +33,10 @@ Options:
   --registration-token TOKEN      Backward-compatible alias for --enrollment-token.
   --registration-token-file PATH  Backward-compatible alias for --enrollment-token-file.
   --channel stable|beta           Install channel. Default: stable.
+  --podkop-luci-ru yes|no         Install Podkop Russian LuCI package if prompted. Default: no.
+  --podkop-remove-https-dns-proxy yes|no
+                                  Allow Podkop installer to remove conflicting https-dns-proxy. Default: no.
+  --profile-assigned yes|no       Whether enrollment already has a profile assigned. Default: no.
   --dry-run                       Print checks and planned actions only. Default.
   --execute                       Perform supported local installation actions.
   --force                         Permit reinstall of EdgeLink agent files. Podkop is not reinstalled by default.
@@ -82,6 +90,18 @@ while [ "$#" -gt 0 ]; do
       CHANNEL="${2:-stable}"
       shift 2
       ;;
+    --podkop-luci-ru)
+      PODKOP_LUCI_RU="${2:-no}"
+      shift 2
+      ;;
+    --podkop-remove-https-dns-proxy)
+      PODKOP_REMOVE_HTTPS_DNS_PROXY="${2:-no}"
+      shift 2
+      ;;
+    --profile-assigned)
+      PROFILE_ASSIGNED="${2:-no}"
+      shift 2
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -107,6 +127,9 @@ done
 
 [ -n "$PANEL_URL" ] || die "panel_url_required"
 case "$CHANNEL" in stable|beta) ;; *) die "invalid_channel" ;; esac
+case "$PODKOP_LUCI_RU" in yes|y|1|true) PODKOP_LUCI_RU="yes" ;; no|n|0|false) PODKOP_LUCI_RU="no" ;; *) die "invalid_podkop_luci_ru" ;; esac
+case "$PODKOP_REMOVE_HTTPS_DNS_PROXY" in yes|y|1|true) PODKOP_REMOVE_HTTPS_DNS_PROXY="yes" ;; no|n|0|false) PODKOP_REMOVE_HTTPS_DNS_PROXY="no" ;; *) die "invalid_podkop_remove_https_dns_proxy" ;; esac
+case "$PROFILE_ASSIGNED" in yes|y|1|true) PROFILE_ASSIGNED="yes" ;; no|n|0|false) PROFILE_ASSIGNED="no" ;; *) die "invalid_profile_assigned" ;; esac
 
 INSTALL_BASE_URL="${INSTALL_BASE_URL%/}"
 PANEL_URL="${PANEL_URL%/}"
@@ -239,12 +262,40 @@ podkop_running() {
   podkop_init_present && service_running podkop
 }
 
+podkop_status_value() {
+  if podkop_installed; then
+    if podkop_running; then printf podkop_running; else printf podkop_stopped; fi
+  else
+    printf podkop_missing
+  fi
+}
+
 podkop_installed() {
   podkop_package_installed || podkop_init_present || have_cmd podkop
 }
 
+sing_box_config_present() {
+  [ -f /etc/config/sing-box ] || [ -f /etc/sing-box/config.json ] || uci -q show sing-box >/dev/null 2>&1
+}
+
+sing_box_package_installed() {
+  package_installed sing-box
+}
+
+https_dns_proxy_installed() {
+  package_installed https-dns-proxy
+}
+
+sing_box_running() {
+  service sing-box status >/dev/null 2>&1 || pidof sing-box >/dev/null 2>&1 || pgrep -f sing-box >/dev/null 2>&1
+}
+
 sing_box_present() {
-  have_cmd sing-box || package_installed sing-box || service sing-box status >/dev/null 2>&1 || pidof sing-box >/dev/null 2>&1
+  have_cmd sing-box || sing_box_package_installed || sing_box_running
+}
+
+stale_sing_box_config_without_package() {
+  sing_box_config_present && ! sing_box_package_installed && ! sing_box_running
 }
 
 agent_script_present() {
@@ -310,6 +361,49 @@ log_agent_state() {
   log "watchdog_script_present=$(yes_no watchdog_script_present)"
   log "watchdog_init_present=$(yes_no watchdog_init_present)"
   log "watchdog_installed_current=$(yes_no watchdog_installed)"
+}
+
+log_sing_box_config_state() {
+  log "sing_box_config_present=$(yes_no sing_box_config_present)"
+  log "sing_box_package_installed=$(yes_no sing_box_package_installed)"
+  log "sing_box_running=$(yes_no sing_box_running)"
+  log "stale_sing_box_config_present=$(yes_no sing_box_config_present)"
+  log "stale_sing_box_config_without_package=$(yes_no stale_sing_box_config_without_package)"
+  log "stale_sing_box_config_backup_planned=$(yes_no stale_sing_box_config_without_package)"
+}
+
+backup_stale_sing_box_config_if_needed() {
+  log_sing_box_config_state
+  stale_sing_box_config_without_package || return 0
+  [ "$DRY_RUN" -eq 0 ] || return 0
+  backup_dir="/root/edgelink-stale-sing-box-backup-$(date -u +%Y%m%d-%H%M%S 2>/dev/null || date +%Y%m%d-%H%M%S)"
+  mkdir -p "$backup_dir"
+  chmod 700 "$backup_dir"
+  moved=0
+  if [ -f /etc/config/sing-box ]; then
+    mv /etc/config/sing-box "$backup_dir/etc-config-sing-box"
+    moved=1
+  fi
+  if [ -f /etc/sing-box/config.json ]; then
+    mkdir -p "$backup_dir/etc-sing-box"
+    mv /etc/sing-box/config.json "$backup_dir/etc-sing-box/config.json"
+    moved=1
+  fi
+  if [ "$moved" = "1" ]; then
+    log "stale_sing_box_config_backed_up=yes"
+    log "stale_sing_box_config_backup_dir=${backup_dir}"
+  else
+    log "stale_sing_box_config_backed_up=no"
+  fi
+}
+
+install_stage_status_value() {
+  raw_status="$1"
+  if [ "$raw_status" = "profile_path_failed" ] && [ "$PROFILE_ASSIGNED" = "no" ]; then
+    printf profile_pending
+    return
+  fi
+  printf '%s' "$raw_status"
 }
 
 load_manifest() {
@@ -405,7 +499,13 @@ install_podkop_if_needed() {
   fetch_to "$url" "$tmp" || die "podkop_installer_download_failed"
   actual="$(sha256_file "$tmp")"
   [ "$actual" = "$expected" ] || die "podkop_installer_checksum_mismatch"
-  sh "$tmp"
+  log "podkop_luci_ru=${PODKOP_LUCI_RU}"
+  log "podkop_remove_https_dns_proxy=${PODKOP_REMOVE_HTTPS_DNS_PROXY}"
+  if https_dns_proxy_installed; then
+    printf '%s\n%s\n' "$PODKOP_REMOVE_HTTPS_DNS_PROXY" "$PODKOP_LUCI_RU" | sh "$tmp"
+  else
+    printf '%s\n' "$PODKOP_LUCI_RU" | sh "$tmp"
+  fi
   rm -f "$tmp"
   podkop_installed || die "podkop_install_verify_failed"
   log_podkop_state
@@ -420,11 +520,8 @@ collect_enrollment_payload() {
   external_ip="$(fetch_stdout https://api.ipify.org)"
   wan_interface="$(ip route 2>/dev/null | awk '/^default/ {for(i=1;i<=NF;i++) if($i=="dev") print $(i+1); exit}')"
   has_podkop=0
-  podkop_status="podkop_missing"
-  if podkop_installed; then
-    has_podkop=1
-    if podkop_running; then podkop_status="podkop_running"; else podkop_status="podkop_stopped"; fi
-  fi
+  podkop_installed && has_podkop=1
+  podkop_status="$(podkop_status_value)"
   cat <<EOF_PAYLOAD
 enrollment_token=${ENROLLMENT_TOKEN}
 token=${ENROLLMENT_TOKEN}
@@ -514,17 +611,24 @@ EOF_CONFIG
 
 report_install_result() {
   health_out="$1"
-  health_status="$(value_from_text STATUS "$health_out")"
+  raw_health_status="$(value_from_text STATUS "$health_out")"
+  health_status="$(install_stage_status_value "${raw_health_status:-unknown}")"
   sing_box_status="$(value_from_text SING_BOX_STATUS "$health_out")"
   listener_2080="$(value_from_text LISTENER_2080 "$health_out")"
   backend_health="$(value_from_text BACKEND_HEALTH "$health_out")"
+  podkop_status="$(podkop_status_value)"
   [ -n "$health_status" ] || health_status="unknown"
+  [ -n "$raw_health_status" ] || raw_health_status="unknown"
   [ -n "$sing_box_status" ] || sing_box_status="unknown"
   body="router_id=${router_id}
 event=router_install_result
 status=${health_status}
 health_status=${health_status}
-podkop_status=$(podkop_installed && printf podkop_installed || printf podkop_missing)
+raw_health_status=${raw_health_status}
+profile_path_status=${raw_health_status}
+install_stage_status=${health_status}
+profile_assigned=${PROFILE_ASSIGNED}
+podkop_status=${podkop_status}
 podkop_config_present=$(yes_no podkop_config_present)
 podkop_package_installed=$(yes_no podkop_package_installed)
 podkop_init_present=$(yes_no podkop_init_present)
@@ -537,10 +641,18 @@ channel=${CHANNEL}
 inbound_ssh_required=no
 network_firewall_wan_changes=no"
   if have_cmd curl; then
-    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${router_token}" -H 'Content-Type: text/plain' --data-binary "$body" "${PANEL_URL}/api/router/install-result" >/dev/null 2>&1 || true
+    if curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${router_token}" -H 'Content-Type: text/plain' --data-binary "$body" "${PANEL_URL}/api/router/install-result" >/dev/null 2>&1; then
+      INSTALL_RESULT_REPORTED="yes"
+    else
+      INSTALL_RESULT_REPORTED="no"
+    fi
     return
   fi
-  wget -qO- -T 20 --header="Authorization: Bearer ${router_token}" --header='Content-Type: text/plain' --post-data="$body" "${PANEL_URL}/api/router/install-result" >/dev/null 2>&1 || true
+  if wget -qO- -T 20 --header="Authorization: Bearer ${router_token}" --header='Content-Type: text/plain' --post-data="$body" "${PANEL_URL}/api/router/install-result" >/dev/null 2>&1; then
+    INSTALL_RESULT_REPORTED="yes"
+  else
+    INSTALL_RESULT_REPORTED="no"
+  fi
 }
 
 log "status=cgnat_safe_installer"
@@ -548,6 +660,9 @@ log "dry_run=$DRY_RUN"
 log "channel=$CHANNEL"
 log "install_base_url=${INSTALL_BASE_URL}"
 log "panel_url_configured=yes"
+log "podkop_luci_ru=${PODKOP_LUCI_RU}"
+log "podkop_remove_https_dns_proxy=${PODKOP_REMOVE_HTTPS_DNS_PROXY}"
+log "profile_assigned=${PROFILE_ASSIGNED}"
 if [ -n "$ENROLLMENT_TOKEN" ]; then
   log "enrollment_token_present=yes"
 else
@@ -559,6 +674,7 @@ log "network_firewall_wan_changes=no"
 
 check_router_prerequisites
 load_manifest
+backup_stale_sing_box_config_if_needed
 install_podkop_if_needed
 
 if sing_box_present; then
@@ -577,6 +693,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
   log "watchdog_installed=planned"
   log "services_enable_start=planned"
   log "healthcheck_result=not_run"
+  log "install_stage_status=not_run"
   log "install_result_reported=no"
   log "final_status=dry_run_complete"
   exit 0
@@ -594,8 +711,9 @@ install_agent_files
 /etc/init.d/vpn-agent restart >/dev/null 2>&1 || true
 /etc/init.d/vpn-agent-watchdog restart >/dev/null 2>&1 || true
 health_out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
-health_status="$(value_from_text STATUS "$health_out")"
-[ -n "$health_status" ] || health_status="unknown"
+raw_health_status="$(value_from_text STATUS "$health_out")"
+[ -n "$raw_health_status" ] || raw_health_status="unknown"
+health_status="$(install_stage_status_value "$raw_health_status")"
 report_install_result "$health_out"
 
 log "router_registered=yes"
@@ -611,7 +729,10 @@ log "watchdog_installed=yes"
 log "agent_services_enabled=yes"
 log "backend_reachable=${backend_reachable:-unknown}"
 log "healthcheck_result=${health_status}"
-log "install_result_reported=yes"
+log "raw_healthcheck_result=${raw_health_status}"
+log "install_stage_status=${health_status}"
+log "profile_assigned=${PROFILE_ASSIGNED}"
+log "install_result_reported=${INSTALL_RESULT_REPORTED}"
 log "network_firewall_wan_changes=no"
 log "inbound_ssh_required_after_install=no"
 log "final_status=installed_cgnat_safe"
