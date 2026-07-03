@@ -86,7 +86,51 @@ def test_password_reset_request_smtp_disabled_generic_ok(monkeypatch):
     monkeypatch.setattr(main, "smtp_configured", lambda: False)
     response = client.post("/api/auth/password-reset/request", json={"email": "unknown@example.com"})
     assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json()["ok"] is True
     assert response.json()["status"] == "ok"
+    assert response.json()["smtp_configured"] is False
+    assert "admin reset" in response.json()["message"]
+
+
+def test_login_invalid_credentials_json_contract(monkeypatch):
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): None)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    response = client.post("/api/auth/login", json={"email": "admin@example.com", "password": "wrong"})
+    assert response.status_code == 401
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"ok": False, "error": "invalid_credentials", "message": "Неверный логин или пароль"}
+
+
+def test_login_success_json_contract_sets_cookie(monkeypatch):
+    user_id = "00000000-0000-0000-0000-000000000001"
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"id": user_id, "email": "admin@example.com", "role": "admin", "status": "active", "password_hash": "hash"})
+    monkeypatch.setattr(main, "verify_password", lambda _raw, _hashed: True)
+    monkeypatch.setattr(main, "execute", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    response = client.post("/api/auth/login", json={"email": "admin@example.com", "password": "LongEnough123!"})
+    body = response.json()
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/json")
+    assert body["ok"] is True
+    assert body["status"] == "ok"
+    assert body["access_token"]
+    assert body["user"] == {"id": user_id, "email": "admin@example.com", "role": "admin"}
+    assert main.settings.session_cookie_name in response.headers["set-cookie"]
+
+
+def test_auth_malformed_json_uses_json_contract():
+    response = client.post("/api/auth/login", data="{", headers={"Content-Type": "application/json"})
+    assert response.status_code == 400
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"ok": False, "error": "invalid_request", "message": "Некорректный запрос"}
+
+
+def test_password_reset_confirm_error_contract():
+    response = client.post("/api/auth/password-reset/confirm", json={"token": "bad", "new_password": "LongEnough123!", "repeat_password": "Mismatch123!"})
+    assert response.status_code == 400
+    assert response.headers["content-type"].startswith("application/json")
+    assert response.json() == {"ok": False, "error": "password_repeat_mismatch", "message": "Пароли не совпадают"}
 
 
 def test_authenticated_system_status(monkeypatch):

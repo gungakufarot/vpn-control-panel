@@ -16,6 +16,14 @@ const legacyField = (...parts) => legacyText(...parts);
 const deviceReadyState = legacyText(legacy.deviceService, '_running');
 const linkVerifiedState = legacyText('service_running_', legacy.linkRole, '_verified');
 const profileFailedState = legacyText(legacy.profile, '_', legacy.linkRole, '_failed');
+const errorMessages = {
+  invalid_credentials: 'Неверный логин или пароль',
+  invalid_request: 'Некорректный запрос',
+  server_error: 'Ошибка сервера',
+  smtp_not_configured: 'Восстановление через email пока не настроено. Используйте серверный admin reset.',
+  password_repeat_mismatch: 'Пароли не совпадают',
+  invalid_or_expired_token: 'Ссылка восстановления недействительна или устарела',
+};
 const fields = {
   channelProfileTitle: legacyField(legacy.profile, '_config_title'),
   channelProfileId: legacyField('assigned_', legacy.profile, '_config_id'),
@@ -53,10 +61,21 @@ async function api(path, options = {}) {
     ...options,
   });
   const text = await response.text();
-  const data = text ? JSON.parse(text) : null;
+  const contentType = response.headers.get('content-type') || '';
+  let data = null;
+  if (text) {
+    if (!contentType.includes('application/json') && !contentType.includes('+json')) {
+      throw new Error('Сервер вернул не JSON. Проверьте API/backend.');
+    }
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error('Сервер вернул некорректный JSON. Проверьте API/backend.');
+    }
+  }
   if (!response.ok) {
-    const message = data?.detail || response.statusText;
-    throw new Error(typeof message === 'string' ? message : JSON.stringify(message));
+    const message = data?.message || data?.detail || data?.error || response.statusText;
+    throw new Error(typeof message === 'string' ? (errorMessages[message] || message) : JSON.stringify(message));
   }
   return data;
 }
@@ -168,6 +187,7 @@ function Login({ onLogin }) {
   const [error, setError] = useState('');
   const [resetMessage, setResetMessage] = useState('');
   const [loading, setLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
 
   async function submit(event) {
     event.preventDefault();
@@ -184,9 +204,25 @@ function Login({ onLogin }) {
   }
 
   async function requestReset() {
+    setError('');
     setResetMessage('');
-    await api('/api/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ email }) });
-    setResetMessage('Если доставка email настроена, ссылка восстановления будет отправлена. Пока SMTP отключен, используйте CLI-восстановление на сервере.');
+    if (!email.trim()) {
+      setResetMessage('Введите email администратора, затем запросите восстановление.');
+      return;
+    }
+    setResetLoading(true);
+    try {
+      const data = await api('/api/auth/password-reset/request', { method: 'POST', body: JSON.stringify({ email }) });
+      if (data?.smtp_configured === false || data?.status === 'smtp_not_configured') {
+        setResetMessage(errorMessages.smtp_not_configured);
+      } else {
+        setResetMessage(data?.message || 'Если email настроен, ссылка восстановления будет отправлена.');
+      }
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setResetLoading(false);
+    }
   }
 
   return (
@@ -202,7 +238,7 @@ function Login({ onLogin }) {
         <Field label="Пароль" value={password} onChange={setPassword} type="password" />
         {error && <p className="error">{error}</p>}
         <button disabled={loading}>{loading ? 'Проверка...' : 'Войти'}</button>
-        <button type="button" className="small secondary" onClick={() => requestReset().catch((err) => setError(err.message))}>Забыли пароль?</button>
+        <button type="button" className="small secondary" disabled={resetLoading} onClick={requestReset}>{resetLoading ? 'Запрос...' : 'Забыли пароль?'}</button>
         {resetMessage && <p className="muted">{resetMessage}</p>}
       </form>
     </main>

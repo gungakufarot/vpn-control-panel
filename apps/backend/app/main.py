@@ -20,6 +20,8 @@ import psycopg
 import redis
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from psycopg.rows import dict_row
@@ -374,6 +376,41 @@ app.add_middleware(
 )
 
 
+AUTH_MESSAGES = {
+    "invalid_credentials": "Неверный логин или пароль",
+    "invalid_request": "Некорректный запрос",
+    "server_error": "Ошибка сервера",
+    "password_repeat_mismatch": "Пароли не совпадают",
+    "password_policy_failed": "Пароль не соответствует политике безопасности",
+    "invalid_or_expired_token": "Ссылка восстановления недействительна или устарела",
+    "smtp_not_configured": "Восстановление через email пока не настроено. Используйте серверный admin reset.",
+}
+
+
+def auth_json_response(status_code: int, error: str, message: str | None = None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"ok": False, "error": error, "message": message or AUTH_MESSAGES.get(error, AUTH_MESSAGES["server_error"])},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError) -> Response:
+    if request.url.path.startswith("/api/auth/"):
+        return auth_json_response(status.HTTP_400_BAD_REQUEST, "invalid_request")
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.middleware("http")
+async def auth_json_error_middleware(request: Request, call_next: Any) -> Response:
+    try:
+        return await call_next(request)
+    except Exception:
+        if request.url.path.startswith("/api/auth/"):
+            return auth_json_response(status.HTTP_500_INTERNAL_SERVER_ERROR, "server_error")
+        raise
+
+
 class RouterAuditPayload(BaseModel):
     router_id: str | None = None
     hostname: str | None = None
@@ -571,21 +608,25 @@ def system_config(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any
 
 
 @app.post("/api/auth/login")
-def login(request: Request, response: Response, payload: dict[str, str] = Body(...)) -> dict[str, Any]:
+def login(request: Request, payload: dict[str, str] = Body(...)) -> JSONResponse:
     email = (payload.get("email") or "").strip().lower()
     password = payload.get("password") or ""
     row = query_one("select * from users where lower(email) = lower(%s)", (email,))
     if not row or row["status"] != "active" or not verify_password(password, row["password_hash"]):
         audit_log("login_failed", "user", email, {"email": email}, ip_address=request.client.host if request.client else None)
-        raise HTTPException(status_code=401, detail="invalid_credentials")
+        return auth_json_response(status.HTTP_401_UNAUTHORIZED, "invalid_credentials")
     token = py_secrets.token_urlsafe(48)
     execute(
         "insert into user_sessions(user_id, token_hash, expires_at) values (%s, %s, %s)",
         (row["id"], hash_token(token), now_utc() + timedelta(days=7)),
     )
-    set_session_cookie(response, token)
+    login_response = JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={"ok": True, "status": "ok", "access_token": token, "user": {"id": str(row["id"]), "email": row["email"], "role": row["role"]}},
+    )
+    set_session_cookie(login_response, token)
     audit_log("login_success", "user", str(row["id"]), {}, str(row["id"]), request.client.host if request.client else None)
-    return {"status": "ok", "user": {"id": row["id"], "email": row["email"], "role": row["role"]}}
+    return login_response
 
 
 @app.post("/api/auth/logout")
@@ -667,38 +708,46 @@ def change_email_confirm(request: Request, payload: dict[str, Any] = Body(...)) 
 def password_reset_request(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     email = (payload.get("email") or "").strip().lower()
     row = query_one("select id, email from users where lower(email) = lower(%s) and status = 'active'", (email,))
-    if row and smtp_configured():
+    smtp_ready = smtp_configured()
+    if row and smtp_ready:
         token = py_secrets.token_urlsafe(32)
         execute(
             "insert into password_reset_tokens(user_id, token_hash, expires_at, requester_ip) values (%s, %s, %s, %s)",
             (row["id"], hash_token(token), now_utc() + timedelta(minutes=15), request.client.host if request.client else None),
         )
         link = f"{settings.public_panel_url.rstrip('/')}/reset-password?token={token}"
-        send_email(row["email"], "EdgeLink Manager password reset", f"Reset password: {link}")
+        try:
+            send_email(row["email"], "EdgeLink Manager password reset", f"Reset password: {link}")
+        except Exception:
+            audit_log("password_reset_failed", "user", str(row["id"]), {"reason": "email_delivery_failed"}, ip_address=request.client.host if request.client else None)
+            return auth_json_response(status.HTTP_500_INTERNAL_SERVER_ERROR, "server_error")
         audit_log("password_reset_requested", "user", str(row["id"]), {"delivery": "email"}, ip_address=request.client.host if request.client else None)
     elif row:
         audit_log("password_reset_requested", "user", str(row["id"]), {"delivery": "smtp_disabled"}, ip_address=request.client.host if request.client else None)
-    return {"status": "ok", "smtp_configured": smtp_configured()}
+    message = "Если такой администратор есть, ссылка восстановления будет отправлена."
+    if not smtp_ready:
+        message = AUTH_MESSAGES["smtp_not_configured"]
+    return {"ok": True, "status": "ok", "smtp_configured": smtp_ready, "message": message}
 
 
 @app.post("/api/auth/password-reset/confirm")
-def password_reset_confirm(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, str]:
+def password_reset_confirm(request: Request, payload: dict[str, Any] = Body(...)) -> Any:
     token = payload.get("token") or ""
     new_password = payload.get("new_password") or ""
     repeat_password = payload.get("repeat_password") or ""
     if new_password != repeat_password:
-        raise HTTPException(status_code=400, detail="password_repeat_mismatch")
+        return auth_json_response(status.HTTP_400_BAD_REQUEST, "password_repeat_mismatch")
     strength_errors = validate_password_strength(new_password)
     if strength_errors:
-        raise HTTPException(status_code=400, detail={"password_policy": strength_errors})
+        return auth_json_response(status.HTTP_400_BAD_REQUEST, "password_policy_failed")
     row = query_one("select * from password_reset_tokens where token_hash = %s and used_at is null and expires_at > now()", (hash_token(token),))
     if not row:
-        raise HTTPException(status_code=400, detail="invalid_or_expired_token")
+        return auth_json_response(status.HTTP_400_BAD_REQUEST, "invalid_or_expired_token")
     execute("update users set password_hash = %s, updated_at = now() where id = %s", (hash_password(new_password), row["user_id"]))
     execute("update password_reset_tokens set used_at = now() where id = %s", (row["id"],))
     invalidate_user_sessions(str(row["user_id"]))
     audit_log("password_reset_confirmed", "user", str(row["user_id"]), {}, ip_address=request.client.host if request.client else None)
-    return {"status": "ok"}
+    return {"ok": True, "status": "ok", "message": "Пароль изменён"}
 
 
 CLIENT_FIELDS = {"name", "type", "status", "phone", "telegram", "email", "notes"}
