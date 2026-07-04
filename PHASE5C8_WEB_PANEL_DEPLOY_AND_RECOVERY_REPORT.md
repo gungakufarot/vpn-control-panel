@@ -10,7 +10,8 @@
 - Nginx `/api/*` proxy fixed: `yes`
 - Production marker before recovery: `fbeb820`
 - Production marker after auth/password recovery: `856dbfb`
-- Production marker after compact UI/status recovery: `2f18408`
+- Application code deployed for compact UI/status recovery: `2f18408`
+- Later documentation-only syncs may update `.deploy-commit` without rebuilding app containers.
 - Compact UI/status recovery pass: deployed and verified.
 
 ## Pre-Deploy State
