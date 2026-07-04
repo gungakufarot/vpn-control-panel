@@ -113,11 +113,20 @@ Success means the channel appears in the `Каналы` table.
 2. Select the client.
 3. Select the object.
 4. Select the channel.
-5. Choose expiry in hours.
-6. Click `Создать`.
-7. Copy the generated command shown on the page.
+5. Fill router name if useful.
+6. Choose expiry in hours.
+7. Choose mode `Проверка без установки` for first lab checks, or `Реальная установка` only when you are ready to install the agent on the lab OpenWrt router.
+8. Click `Создать`.
+9. Copy the generated command shown on the page.
 
 The command includes a one-time enrollment token. Treat it as a secret. Do not paste it into tickets or chat logs.
+
+The same page shows installer links:
+
+- `openwrt.sh`
+- stable manifest
+- healthcheck script
+- uninstall script
 
 ## Run The Command On OpenWrt
 
@@ -234,6 +243,28 @@ Open `Задачи`.
 Success means command status reaches a completed/success state and the router row shows the updated last task/result.
 
 Failure means the row shows failed/error status or a reason. Do not retry repeatedly; inspect the reason first.
+
+## Backups And Restore
+
+Open `Резервные копии`.
+
+Available from the page:
+
+- View backup readiness and latest snapshot.
+- Create an encrypted backup now.
+- Run a safe restore-test into a temporary database.
+- Save backup display settings and retention targets.
+- View backup history from the database.
+- Copy server-side disaster recovery commands.
+
+The browser does not download raw backup archives because a full system backup contains `.env` and the app master key. Use restic restore on the server with root-only permissions for full extraction.
+
+Full system restore is intentionally not a one-click destructive action in the live panel. Use a clean/new server and the recovery plan shown on the page:
+
+1. Run `scripts/bootstrap-server.sh` on the target server.
+2. Restore the chosen restic snapshot into a root-only directory.
+3. Restore `.env`, `secrets/app_master_key`, deploy config, and database dump.
+4. Start services and verify health/login before any router apply.
 
 ## Health And Incidents
 

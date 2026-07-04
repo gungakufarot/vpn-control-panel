@@ -4,7 +4,9 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets as py_secrets
+import shutil
 import smtplib
 import subprocess
 import time
@@ -13,6 +15,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit, urlunsplit
 
 import bcrypt
 import httpx
@@ -24,6 +27,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
+from psycopg import sql
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -287,6 +291,21 @@ def set_setting(key: str, value: str) -> None:
         "on conflict (key) do update set value = excluded.value, updated_at = now()",
         (key, value),
     )
+
+
+def get_int_setting(key: str, default: int) -> int:
+    value = get_setting(key)
+    try:
+        return int(value) if value not in {None, ""} else default
+    except (TypeError, ValueError):
+        return default
+
+
+def get_bool_setting(key: str, default: bool) -> bool:
+    value = get_setting(key)
+    if value is None:
+        return default
+    return str(value).lower() in {"1", "true", "yes", "on"}
 
 
 def initialize_installation() -> None:
@@ -611,6 +630,25 @@ def system_config(user: dict[str, Any] = Depends(require_user)) -> dict[str, Any
         "master_key_fingerprint": master_key_fingerprint,
         "recovery_mode": recovery_mode,
         "user": {"email": user["email"], "role": user["role"]},
+    }
+
+
+@app.get("/api/system/links")
+def system_links(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    install_base = settings.install_base_url.rstrip("/")
+    return {
+        "panel_url": settings.public_panel_url.rstrip("/"),
+        "api_url": settings.public_api_url.rstrip("/"),
+        "install_base_url": install_base,
+        "openwrt_installer_url": f"{install_base}/openwrt.sh",
+        "openwrt_manifest_stable_url": f"{install_base}/openwrt/stable/manifest.json",
+        "openwrt_manifest_beta_url": f"{install_base}/openwrt/beta/manifest.json",
+        "openwrt_healthcheck_url": f"{install_base}/openwrt/stable/openwrt-healthcheck.sh",
+        "openwrt_uninstall_url": f"{install_base}/openwrt/stable/openwrt-uninstall.sh",
+        "server_bootstrap_script": "scripts/bootstrap-server.sh",
+        "server_restore_script": "scripts/restore-server.sh",
+        "backup_now_script": "scripts/backup-now.sh",
+        "backup_restore_test_script": "scripts/backup-restore-test.sh",
     }
 
 
@@ -2909,6 +2947,9 @@ def create_enrollment_token(request: Request, payload: dict[str, Any] = Body(...
     expires_at = now_utc() + timedelta(hours=int(payload.get("expires_in_hours") or 24))
     router_name = payload.get("router_name") or payload.get("router_display_name") or payload.get("name")
     channel = payload.get("channel") or "stable"
+    install_mode = payload.get("install_mode") or "dry_run"
+    if install_mode not in {"dry_run", "execute"}:
+        raise HTTPException(status_code=400, detail="invalid_install_mode")
     row = execute_one(
         "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, router_name, status, expires_at, max_uses, used_count, created_by, notes) "
         "values (%s, %s, %s, %s, %s, 'pending', %s, 1, 0, %s, %s) returning *",
@@ -2916,20 +2957,29 @@ def create_enrollment_token(request: Request, payload: dict[str, Any] = Body(...
     )
     install_base_url = settings.install_base_url.rstrip("/")
     public_api_url = settings.public_api_url.rstrip("/")
+    mode_flag = "--execute" if install_mode == "execute" else "--dry-run"
     command = (
         f"wget -O /tmp/edgelink-install.sh {install_base_url}/openwrt.sh && "
-        f"sh /tmp/edgelink-install.sh --panel-url {public_api_url} --enrollment-token {token} --channel {channel} --dry-run"
+        f"sh /tmp/edgelink-install.sh --panel-url {public_api_url} --enrollment-token {token} --channel {channel} {mode_flag}"
     )
     audit_log(
         "enrollment_token_created",
         "enrollment_token",
         str(row["id"]),
-        {"expires_at": expires_at.isoformat(), "max_uses": 1, "channel": channel},
+        {"expires_at": expires_at.isoformat(), "max_uses": 1, "channel": channel, "install_mode": install_mode},
         str(user["id"]),
         request.client.host if request.client else None,
     )
     public_row = {key: value for key, value in row.items() if key != "token_hash"}
-    return {**public_row, "token": token, "token_shown_once": True, "command": command, "channel": channel}
+    return {
+        **public_row,
+        "token": token,
+        "token_shown_once": True,
+        "command": command,
+        "channel": channel,
+        "install_mode": install_mode,
+        "links": system_links(user),
+    }
 
 
 @app.get("/api/enrollment-tokens")
@@ -3873,6 +3923,16 @@ def list_backups(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, An
     return query_all("select * from backups order by created_at desc limit 100")
 
 
+@app.get("/api/backups/settings")
+def get_backup_settings(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return backup_settings_response()
+
+
+@app.patch("/api/backups/settings")
+def patch_backup_settings(payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return update_backup_settings(payload)
+
+
 def command_exists(command: str) -> bool:
     return subprocess.run(["sh", "-lc", f"command -v {command} >/dev/null 2>&1"], check=False).returncode == 0
 
@@ -3934,6 +3994,243 @@ def backup_probe_command(args: list[str], timeout_seconds: int, env: dict[str, s
         return subprocess.CompletedProcess(args, 124, "", f"{args[0]} timed out")
     except OSError as exc:
         return subprocess.CompletedProcess(args, 127, "", f"{args[0]} failed: {exc.__class__.__name__}")
+
+
+def backup_settings_response() -> dict[str, Any]:
+    return {
+        "display_name": get_setting("backup.display_name") or "EdgeLink Manager backup",
+        "schedule_enabled": get_bool_setting("backup.schedule_enabled", True),
+        "daily_time_utc": get_setting("backup.daily_time_utc") or "03:20",
+        "retention_keep_daily": get_int_setting("backup.retention_keep_daily", 7),
+        "retention_keep_weekly": get_int_setting("backup.retention_keep_weekly", 4),
+        "retention_keep_monthly": get_int_setting("backup.retention_keep_monthly", 3),
+        "storage_mode": "restic+rclone",
+        "timer_source": "systemd_host_timer",
+        "backup_script": "scripts/backup-now.sh",
+        "restore_test_script": "scripts/backup-restore-test.sh",
+        "restore_script": "scripts/restore-server.sh",
+    }
+
+
+def update_backup_settings(payload: dict[str, Any]) -> dict[str, Any]:
+    fields = {
+        "display_name": "backup.display_name",
+        "schedule_enabled": "backup.schedule_enabled",
+        "daily_time_utc": "backup.daily_time_utc",
+        "retention_keep_daily": "backup.retention_keep_daily",
+        "retention_keep_weekly": "backup.retention_keep_weekly",
+        "retention_keep_monthly": "backup.retention_keep_monthly",
+    }
+    for field, key in fields.items():
+        if field not in payload:
+            continue
+        value = payload[field]
+        if field.startswith("retention_keep"):
+            value = max(1, min(365, int_or_none(value) or 1))
+        if field == "schedule_enabled":
+            value = "true" if bool(value) else "false"
+        if field == "daily_time_utc":
+            value = str(value or "03:20")[:5]
+            if not re.match(r"^\d{2}:\d{2}$", value):
+                raise HTTPException(status_code=400, detail="invalid_daily_time_utc")
+        set_setting(key, str(value))
+    return backup_settings_response()
+
+
+def restic_env() -> dict[str, str]:
+    if not settings.restic_password:
+        raise HTTPException(status_code=400, detail="restic_password_missing")
+    return {**os.environ, "RESTIC_PASSWORD": settings.restic_password}
+
+
+def run_checked(args: list[str], timeout_seconds: int, env: dict[str, str] | None = None, stdout_path: Path | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        if stdout_path:
+            with stdout_path.open("w", encoding="utf-8") as handle:
+                return subprocess.run(args, stdout=handle, stderr=subprocess.PIPE, text=True, timeout=timeout_seconds, env=env, check=False)
+        return subprocess.run(args, capture_output=True, text=True, timeout=timeout_seconds, env=env, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=500, detail=f"command_timeout:{args[0]}") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"command_failed:{args[0]}") from exc
+
+
+def database_url_for_db(database_name: str) -> str:
+    parsed = urlsplit(settings.database_url)
+    return urlunsplit((parsed.scheme, parsed.netloc, f"/{database_name}", parsed.query, parsed.fragment))
+
+
+def admin_database_url() -> str:
+    return database_url_for_db("postgres")
+
+
+def copy_if_exists(source: Path, destination: Path) -> None:
+    if not source.exists():
+        return
+    if source.is_dir():
+        shutil.copytree(source, destination, dirs_exist_ok=True)
+    else:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+
+
+def write_json_status(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(sanitize_value(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def parse_restic_snapshot_id(output: str) -> str:
+    match = re.search(r"snapshot\s+([0-9a-f]+)\s+saved", output or "")
+    return match.group(1) if match else ""
+
+
+def ensure_restic_repository(repository: str, env: dict[str, str]) -> None:
+    unlock = run_checked(["restic", "-r", repository, "unlock"], 120, env=env)
+    if unlock.returncode not in {0, 1}:
+        raise HTTPException(status_code=500, detail="restic_unlock_failed")
+    snapshots = run_checked(["restic", "-r", repository, "snapshots"], 180, env=env)
+    if snapshots.returncode == 0:
+        return
+    init = run_checked(["restic", "-r", repository, "init"], 180, env=env)
+    if init.returncode != 0:
+        raise HTTPException(status_code=500, detail="restic_init_failed")
+
+
+def directory_size(path: Path) -> int:
+    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def create_panel_backup(name: str | None = None) -> dict[str, Any]:
+    repository = configured_backup_repository()
+    if not repository:
+        raise HTTPException(status_code=400, detail="backup_repository_missing")
+    if not command_exists("pg_dump"):
+        raise HTTPException(status_code=500, detail="pg_dump_missing")
+    env = restic_env()
+    stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
+    backup_name = (name or backup_settings_response()["display_name"] or "EdgeLink Manager backup").strip()[:120]
+    workdir = Path("/app/runtime/panel-backups/work") / stamp
+    postgres_dump = workdir / "postgres.sql"
+    backup_id = ""
+    try:
+        workdir.mkdir(parents=True, exist_ok=False)
+        os.chmod(workdir, 0o700)
+        row = execute_one(
+            "insert into backups(backup_type, destination, remote_path, status, file_name, started_at, created_at) "
+            "values ('full', %s, %s, 'running', %s, now(), now()) returning id",
+            (repository, repository, backup_name),
+        )
+        backup_id = str((row or {}).get("id") or "")
+        dump = run_checked(["pg_dump", "--dbname", settings.database_url, "--file", str(postgres_dump)], 300)
+        if dump.returncode != 0:
+            raise HTTPException(status_code=500, detail="pg_dump_failed")
+        project_dir = workdir / "project"
+        copy_if_exists(Path("/app/project/.env"), project_dir / ".env")
+        copy_if_exists(Path("/app/project/deploy"), project_dir / "deploy")
+        copy_if_exists(Path("/app/project/docs"), project_dir / "docs")
+        copy_if_exists(Path("/app/project/scripts"), project_dir / "scripts")
+        copy_if_exists(Path("/app/migrations"), project_dir / "migrations")
+        copy_if_exists(Path("/run/app-secrets/app_master_key"), workdir / "secrets" / "app_master_key")
+        (workdir / "metadata.txt").write_text(
+            f"timestamp={stamp}\napp_version={settings.app_version}\nbackup_name={backup_name}\ninstall_base_url={settings.install_base_url.rstrip('/')}\n",
+            encoding="utf-8",
+        )
+        (workdir / "checksums.txt").write_text(f"{sha256_file(postgres_dump)}  postgres.sql\n", encoding="utf-8")
+        ensure_restic_repository(repository, env)
+        backup = run_checked(["restic", "-r", repository, "backup", str(workdir), "--tag", "edgelink", "--tag", "panel"], 600, env=env)
+        if backup.returncode != 0:
+            raise HTTPException(status_code=500, detail="restic_backup_failed")
+        snapshot_id = parse_restic_snapshot_id((backup.stdout or "") + "\n" + (backup.stderr or ""))
+        checksum = sha256_file(postgres_dump)
+        size = directory_size(workdir)
+        execute(
+            "update backups set status = 'success', checksum = %s, size_bytes = %s, finished_at = now(), file_name = %s where id = %s",
+            (checksum, size, snapshot_id or backup_name, backup_id),
+        )
+        return {"status": "success", "backup_id": backup_id, "snapshot_id": snapshot_id, "name": backup_name, "size_bytes": size}
+    except HTTPException as exc:
+        if backup_id:
+            execute("update backups set status = 'failed', error_message = %s, finished_at = now() where id = %s", (str(exc.detail), backup_id))
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def run_panel_restore_test() -> dict[str, Any]:
+    repository = configured_backup_repository()
+    if not repository:
+        raise HTTPException(status_code=400, detail="backup_repository_missing")
+    if not command_exists("psql"):
+        raise HTTPException(status_code=500, detail="psql_missing")
+    env = restic_env()
+    stamp = now_utc().strftime("%Y%m%dT%H%M%SZ")
+    restore_dir = Path("/app/runtime/backup-restore-tests") / stamp
+    temp_db = f"restore_test_{stamp.lower()}"
+    status_path = Path("/app/runtime/backup-restore-test-status.json")
+    payload: dict[str, Any] = {"status": "failed", "reason": "unknown", "checked_at": now_utc().isoformat(), "restore_dir": str(restore_dir)}
+    temp_created = False
+    try:
+        ensure_restic_repository(repository, env)
+        restore_dir.mkdir(parents=True, exist_ok=False)
+        os.chmod(restore_dir, 0o700)
+        restore = run_checked(["restic", "-r", repository, "restore", "latest", "--target", str(restore_dir)], 600, env=env)
+        if restore.returncode != 0:
+            raise HTTPException(status_code=500, detail="restic_restore_failed")
+        postgres_dump = next(restore_dir.rglob("postgres.sql"), None)
+        env_file = next(restore_dir.rglob("project/.env"), None)
+        master_key = next(restore_dir.rglob("secrets/app_master_key"), None)
+        compose_file = next(restore_dir.rglob("project/deploy/docker-compose.yml"), None)
+        metadata = next(restore_dir.rglob("metadata.txt"), None)
+        checks = {
+            "postgres_dump": bool(postgres_dump),
+            "env_file": bool(env_file),
+            "app_master_key": bool(master_key),
+            "compose_file": bool(compose_file),
+            "metadata": bool(metadata),
+            "temp_db_restore": False,
+        }
+        if not all(value for key, value in checks.items() if key != "temp_db_restore"):
+            payload.update({"status": "file_level_failed", "reason": "required_file_missing", "checks": checks})
+            write_json_status(status_path, payload)
+            return payload
+        with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql.SQL("create database {}").format(sql.Identifier(temp_db)))
+                temp_created = True
+        psql = run_checked(["psql", "--dbname", database_url_for_db(temp_db), "--file", str(postgres_dump)], 300)
+        if psql.returncode != 0:
+            raise HTTPException(status_code=500, detail="temp_db_restore_failed")
+        with psycopg.connect(database_url_for_db(temp_db)) as conn:
+            with conn.cursor() as cur:
+                cur.execute("select count(*) clients from clients")
+                clients_count = cur.fetchone()[0]
+                cur.execute("select count(*) users from users")
+                users_count = cur.fetchone()[0]
+        checks["temp_db_restore"] = True
+        payload.update({"status": "success", "reason": "restore_test_completed", "checks": checks, "counts": {"clients": clients_count, "users": users_count}})
+        write_json_status(status_path, payload)
+        return payload
+    except HTTPException as exc:
+        payload.update({"status": "failed", "reason": str(exc.detail)})
+        write_json_status(status_path, payload)
+        raise
+    finally:
+        if temp_created:
+            try:
+                with psycopg.connect(admin_database_url(), autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(sql.SQL("drop database if exists {}").format(sql.Identifier(temp_db)))
+            except Exception:
+                pass
 
 
 @app.get("/api/backups/status")
@@ -4022,13 +4319,13 @@ def backup_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
 
 
 @app.post("/api/backups/run")
-def backup_run(_: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
-    return {"status": "not_started", "reason": "manual_host_script_required_in_phase2"}
+def backup_run(payload: dict[str, Any] | None = Body(default=None), _: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return create_panel_backup((payload or {}).get("name"))
 
 
 @app.post("/api/backups/test-restore")
-def backup_test_restore(_: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
-    return {"status": "manual_host_script_required", "script": "scripts/backup-restore-test.sh"}
+def backup_test_restore(_: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return run_panel_restore_test()
 
 
 @app.get("/api/audit-logs")

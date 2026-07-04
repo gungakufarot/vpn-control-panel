@@ -41,6 +41,10 @@ services:
     volumes:
       - ./secrets:/run/app-secrets
       - ./runtime:/app/runtime
+      - ./.env:/app/project/.env:ro
+      - ./deploy:/app/project/deploy:ro
+      - ./docs:/app/project/docs:ro
+      - ./scripts:/app/project/scripts:ro
       - /root/.config/rclone:/root/.config/rclone:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).read()"]

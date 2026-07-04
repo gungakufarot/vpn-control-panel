@@ -1106,52 +1106,156 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
   );
 }
 
-function EnrollmentPage({ clients, sites, channels, tokens, reload }) {
-  const [form, setForm] = useState({ client_id: '', site_id: '', internet_channel_id: '', expires_in_hours: 24, notes: '' });
+function EnrollmentPage({ clients, sites, channels, tokens, systemLinks, reload }) {
+  const [form, setForm] = useState({ client_id: '', site_id: '', internet_channel_id: '', router_name: '', expires_in_hours: 24, install_mode: 'dry_run', notes: '' });
   const [command, setCommand] = useState('');
+  const [createdLinks, setCreatedLinks] = useState(null);
   async function create(event) {
     event.preventDefault();
     const data = await api('/api/setup-links', { method: 'POST', body: JSON.stringify(form) });
     setCommand(data.command);
+    setCreatedLinks(data.links || null);
     reload();
   }
+  const links = createdLinks || systemLinks || {};
   return (
-    <section className="split">
-      <form className="panel form" onSubmit={create}>
-        <h2>Создать ссылку подключения</h2>
+    <section className="stack compact-page">
+      <article className="panel readable">
+        <h2>Подключение роутера</h2>
+        <p className="muted">Для лаб-роутера сначала используйте режим `Проверка без установки`. Когда готовы реально ставить агент, выберите `Реальная установка` и запускайте команду только на lab OpenWrt.</p>
+      </article>
+      <form className="panel form horizontal dense-form" onSubmit={create}>
+        <h2>Создать одноразовую команду</h2>
         <SelectField label="Клиент" value={form.client_id} onChange={(client_id) => setForm({ ...form, client_id })} options={clients} />
         <SelectField label="Объект" value={form.site_id} onChange={(site_id) => setForm({ ...form, site_id })} options={sites.filter((site) => !form.client_id || site.client_id === form.client_id)} />
         <SelectField label="Канал" value={form.internet_channel_id} onChange={(internet_channel_id) => setForm({ ...form, internet_channel_id })} options={channels.filter((channel) => !form.site_id || channel.site_id === form.site_id)} />
+        <Field label="Имя роутера" value={form.router_name} onChange={(router_name) => setForm({ ...form, router_name })} placeholder="Lab AX3000T" />
         <Field label="Срок действия, часов" value={form.expires_in_hours} onChange={(expires_in_hours) => setForm({ ...form, expires_in_hours })} type="number" />
+        <SelectField label="Режим" value={form.install_mode} onChange={(install_mode) => setForm({ ...form, install_mode })} options={[{ value: 'dry_run', label: 'Проверка без установки' }, { value: 'execute', label: 'Реальная установка' }]} />
         <button>Создать</button>
-        {command && <code className="command">{command}</code>}
       </form>
+      {command && <article className="panel readable"><h2>Команда для OpenWrt</h2><p className="muted">Команда показана один раз. Не вставляйте её в публичные чаты, внутри одноразовый token.</p><code className="command">{command}</code></article>}
+      <article className="panel readable">
+        <h2>Ссылки установки</h2>
+        <div className="link-grid">
+          <div><span>Installer</span><a href={links.openwrt_installer_url} target="_blank" rel="noreferrer">{links.openwrt_installer_url || 'нет'}</a></div>
+          <div><span>Manifest stable</span><a href={links.openwrt_manifest_stable_url} target="_blank" rel="noreferrer">{links.openwrt_manifest_stable_url || 'нет'}</a></div>
+          <div><span>Healthcheck</span><a href={links.openwrt_healthcheck_url} target="_blank" rel="noreferrer">{links.openwrt_healthcheck_url || 'нет'}</a></div>
+          <div><span>Uninstall</span><a href={links.openwrt_uninstall_url} target="_blank" rel="noreferrer">{links.openwrt_uninstall_url || 'нет'}</a></div>
+        </div>
+      </article>
       <TablePanel title="Ссылки подключения" headers={['Клиент', 'Объект', 'Канал', 'Статус', 'Истекает', 'Использована']} rows={tokens.map((token) => [token.client_name, token.site_name, token.internet_channel_code, <Badge key={token.id}>{token.status}</Badge>, token.expires_at, token.used_at])} />
     </section>
   );
 }
 
-function BackupsPage({ backupStatus }) {
+function BackupsPage({ backupStatus, backups, backupSettings, systemLinks, reload }) {
   const restore = backupStatus?.restore_test || {};
   const backupRemoteConfigured = backupStatus?.backup_remote_configured ?? backupStatus?.gdrive_remote_configured;
+  const [settingsForm, setSettingsForm] = useState({ display_name: '', schedule_enabled: true, daily_time_utc: '03:20', retention_keep_daily: 7, retention_keep_weekly: 4, retention_keep_monthly: 3 });
+  const [backupName, setBackupName] = useState('');
+  const [message, setMessage] = useState('');
+
+  useEffect(() => {
+    if (!backupSettings) return;
+    setSettingsForm({
+      display_name: backupSettings.display_name || '',
+      schedule_enabled: backupSettings.schedule_enabled !== false,
+      daily_time_utc: backupSettings.daily_time_utc || '03:20',
+      retention_keep_daily: backupSettings.retention_keep_daily || 7,
+      retention_keep_weekly: backupSettings.retention_keep_weekly || 4,
+      retention_keep_monthly: backupSettings.retention_keep_monthly || 3,
+    });
+    setBackupName(backupSettings.display_name || '');
+  }, [backupSettings]);
+
+  async function runBackupNow(event) {
+    event.preventDefault();
+    setMessage('Создаю backup. Это может занять до нескольких минут...');
+    const data = await api('/api/backups/run', { method: 'POST', body: JSON.stringify({ name: backupName }) });
+    setMessage(`Backup создан: ${data.snapshot_id || data.backup_id}`);
+    reload();
+  }
+
+  async function runRestoreTest() {
+    setMessage('Запускаю безопасную проверку восстановления во временную БД...');
+    const data = await api('/api/backups/test-restore', { method: 'POST', body: JSON.stringify({}) });
+    setMessage(`Проверка восстановления: ${data.status}`);
+    reload();
+  }
+
+  async function saveBackupSettings(event) {
+    event.preventDefault();
+    await api('/api/backups/settings', { method: 'PATCH', body: JSON.stringify(settingsForm) });
+    setMessage('Настройки бэкапов сохранены');
+    reload();
+  }
+
+  const latestSnapshot = backupStatus?.last_snapshot_id || backups?.find((item) => item.status === 'success')?.file_name || 'latest';
+  const backupCanRun = Boolean(backupStatus?.restic_installed && backupStatus?.restic_password_present && backupRemoteConfigured && backupStatus?.status !== 'backup_destination_not_configured');
   return (
-    <section className="panel readable">
-      <h2>Резервные копии</h2>
-      <div className="status-row"><span>Инструмент копирования установлен</span><Badge tone={backupStatus?.rclone_installed ? 'ok' : 'danger'}>{String(backupStatus?.rclone_installed)}</Badge></div>
-      <div className="status-row"><span>Хранилище настроено</span><Badge tone={backupRemoteConfigured ? 'ok' : 'warn'}>{String(backupRemoteConfigured)}</Badge></div>
-      <div className="status-row"><span>Архиватор установлен</span><Badge tone={backupStatus?.restic_installed ? 'ok' : 'warn'}>{String(backupStatus?.restic_installed)}</Badge></div>
-      <div className="status-row"><span>Ключ архива доступен</span><Badge tone={backupStatus?.restic_password_present ? 'ok' : 'warn'}>{String(backupStatus?.restic_password_present)}</Badge></div>
-      <div className="status-row"><span>Репозиторий инициализирован</span><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{String(backupStatus?.restic_repository_initialized)}</Badge></div>
-      <div className="status-row"><span>Статус</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.status}</Badge></div>
-      <div className="status-row"><span>Последний снимок</span><strong>{backupStatus?.last_snapshot_id || 'none'}</strong></div>
-      <div className="status-row"><span>Последний запуск</span><strong>{backupStatus?.last_backup?.status || 'none'}</strong></div>
-      <div className="status-row"><span>Ежедневный таймер</span><Badge tone={backupStatus?.daily_timer_enabled ? 'ok' : 'warn'}>{backupStatus?.daily_timer_enabled ? 'активен' : 'нет'}</Badge></div>
-      <div className="status-row"><span>Следующий запуск</span><strong>{backupStatus?.daily_timer_next_run || 'unknown'}</strong></div>
-      <div className="status-row"><span>Проверка восстановления</span><Badge tone={restore.status === 'success' ? 'ok' : 'warn'}>{restore.status || 'not_run'}</Badge></div>
-      <div className="status-row"><span>Проверено</span><strong>{restore.checked_at || 'нет'}</strong></div>
-      <div className="status-row"><span>Причина</span><strong>{restore.reason || 'нет'}</strong></div>
-      {backupStatus?.restic_error && <p className="error">restic: {backupStatus.restic_error}</p>}
-      <p className="muted">Проверка восстановления запускается серверным скриптом `scripts/backup-restore-test.sh` и не перезаписывает рабочую базу.</p>
+    <section className="stack compact-page backup-page">
+      {message && <article className="panel notice"><strong>{message}</strong></article>}
+      <article className="panel readable">
+        <p className="eyebrow">Backup & Disaster Recovery</p>
+        <h2>Резервные копии и восстановление</h2>
+        <p className="muted">Backup создаётся encrypted restic snapshot. Полное восстановление всей системы выполняется по recovery-плану на сервере, чтобы не перезаписать живую систему случайной кнопкой.</p>
+      </article>
+      <article className="panel readable">
+        <h2>Статус</h2>
+        <div className="backup-status-grid">
+          <div><span>Общий статус</span><strong>{backupStatus?.status || 'unknown'}</strong><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.status === 'ready' ? 'готово' : 'проверить'}</Badge></div>
+          <div><span>Хранилище</span><strong>{backupRemoteConfigured ? 'Настроено' : 'Не настроено'}</strong><Badge tone={backupRemoteConfigured ? 'ok' : 'warn'}>{backupRemoteConfigured ? 'rclone ok' : 'нет remote'}</Badge></div>
+          <div><span>Restic</span><strong>{backupStatus?.restic_repository_initialized ? 'Repository готов' : 'Repository не готов'}</strong><Badge tone={backupStatus?.restic_repository_initialized ? 'ok' : 'warn'}>{backupStatus?.restic_installed ? 'installed' : 'missing'}</Badge></div>
+          <div><span>Последний snapshot</span><strong>{backupStatus?.last_snapshot_id || 'none'}</strong><small>{backupStatus?.last_snapshot_time || 'нет времени'}</small></div>
+          <div><span>Таймер</span><strong>{backupStatus?.daily_timer_enabled ? 'Активен' : 'Выключен'}</strong><small>{backupStatus?.daily_timer_next_run || backupStatus?.daily_timer_status || 'unknown'}</small></div>
+          <div><span>Restore-test</span><strong>{restore.status || 'not_run'}</strong><small>{restore.checked_at || restore.reason || 'нет'}</small></div>
+        </div>
+        {backupStatus?.restic_error && <p className="error">restic: {backupStatus.restic_error}</p>}
+      </article>
+      <div className="settings-grid readable">
+        <form className="panel form" onSubmit={runBackupNow}>
+          <h2>Создать backup сейчас</h2>
+          <Field label="Имя backup" value={backupName} onChange={setBackupName} placeholder={backupSettings?.display_name || 'EdgeLink Manager backup'} />
+          <button disabled={!backupCanRun}>Создать encrypted backup</button>
+          <p className="muted">В snapshot попадут DB dump, `.env`, deploy/scripts/docs, migrations и app master key. Секреты не показываются в UI.</p>
+        </form>
+        <article className="panel form">
+          <h2>Проверить восстановление</h2>
+          <p className="muted">Безопасный тест восстанавливает последний snapshot во временную директорию и временную БД. Рабочая база не перезаписывается.</p>
+          <button onClick={runRestoreTest} disabled={!backupStatus?.restic_repository_initialized}>Запустить restore-test</button>
+          <div className="status-row"><span>Последняя проверка</span><strong>{restore.checked_at || 'нет'}</strong></div>
+          <div className="status-row"><span>Причина</span><strong>{restore.reason || 'нет'}</strong></div>
+        </article>
+      </div>
+      <form className="panel form horizontal dense-form readable" onSubmit={saveBackupSettings}>
+        <h2>Настройки backup</h2>
+        <Field label="Название" value={settingsForm.display_name} onChange={(display_name) => setSettingsForm({ ...settingsForm, display_name })} />
+        <SelectField label="Периодичность" value={settingsForm.schedule_enabled ? 'daily' : 'disabled'} onChange={(value) => setSettingsForm({ ...settingsForm, schedule_enabled: value === 'daily' })} options={[{ value: 'daily', label: 'Ежедневно' }, { value: 'disabled', label: 'Выключено' }]} />
+        <Field label="Время UTC" value={settingsForm.daily_time_utc} onChange={(daily_time_utc) => setSettingsForm({ ...settingsForm, daily_time_utc })} placeholder="03:20" />
+        <Field label="Хранить daily" value={settingsForm.retention_keep_daily} onChange={(retention_keep_daily) => setSettingsForm({ ...settingsForm, retention_keep_daily })} type="number" />
+        <Field label="Хранить weekly" value={settingsForm.retention_keep_weekly} onChange={(retention_keep_weekly) => setSettingsForm({ ...settingsForm, retention_keep_weekly })} type="number" />
+        <Field label="Хранить monthly" value={settingsForm.retention_keep_monthly} onChange={(retention_keep_monthly) => setSettingsForm({ ...settingsForm, retention_keep_monthly })} type="number" />
+        <button>Сохранить настройки</button>
+        <p className="muted">Фактический host timer управляется systemd. Эти настройки сохраняются в панели и используются для имени/политики; изменение systemd timer выполняется серверным обслуживанием.</p>
+      </form>
+      <article className="panel table-panel readable">
+        <h2>История backup</h2>
+        <table className="compact-table"><thead><tr><th>Имя/snapshot</th><th>Статус</th><th>Размер</th><th>Создан</th><th>Завершён</th><th>Ошибка</th></tr></thead><tbody>
+          {(backups || []).map((backup) => <tr key={backup.id}><td>{backup.file_name || backup.id}</td><td><StatusBadge status={backup.status} /></td><td>{backup.size_bytes || 'нет'}</td><td>{backup.created_at}</td><td>{backup.finished_at || 'нет'}</td><td>{backup.error_message || ''}</td></tr>)}
+        </tbody></table>
+      </article>
+      <article className="panel readable">
+        <h2>Восстановление всей системы</h2>
+        <p className="muted">Опасное восстановление не запускается из живой панели. Правильный путь: новый/чистый сервер, доступ к restic repository, `.env`, rclone config и master key из encrypted snapshot.</p>
+        <div className="link-grid">
+          <div><span>Bootstrap server</span><code className="command">cd /opt/vpn-control-panel && {systemLinks?.server_bootstrap_script || 'scripts/bootstrap-server.sh'}</code></div>
+          <div><span>Restore guide</span><code className="command">cd /opt/vpn-control-panel && {systemLinks?.server_restore_script || 'scripts/restore-server.sh'}</code></div>
+          <div><span>Restore latest snapshot</span><code className="command">RESTIC_PASSWORD='***' restic -r '&lt;repository from .env&gt;' restore {latestSnapshot} --target /root/edgelink-restore</code></div>
+          <div><span>Restore-test</span><code className="command">cd /opt/vpn-control-panel && {systemLinks?.backup_restore_test_script || 'scripts/backup-restore-test.sh'}</code></div>
+        </div>
+        <p className="muted">Скачивание raw backup через браузер не включено намеренно: внутри есть `.env` и master key. Для выгрузки используйте restic restore на сервере с root-only правами.</p>
+      </article>
     </section>
   );
 }
@@ -1289,12 +1393,12 @@ function App() {
   const [pageFilter, setPageFilter] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [data, setData] = useState({ clients: [], sites: [], channels: [], routers: [], accounts: [], profiles: [], tokens: [], logs: [], tasks: [], incidents: [], status: null, backupStatus: null });
+  const [data, setData] = useState({ clients: [], sites: [], channels: [], routers: [], accounts: [], profiles: [], tokens: [], logs: [], tasks: [], incidents: [], backups: [], backupSettings: null, systemLinks: null, status: null, backupStatus: null });
 
   async function loadAll() {
     setError('');
     const status = await api('/api/system/status');
-    const [clients, sites, channels, routers, accounts, profiles, tokens, backupStatus, logs, tasks, incidents] = await Promise.all([
+    const [clients, sites, channels, routers, accounts, profiles, tokens, backupStatus, backups, backupSettings, systemLinks, logs, tasks, incidents] = await Promise.all([
       api('/api/clients'),
       api('/api/sites'),
       api('/api/channels'),
@@ -1303,11 +1407,14 @@ function App() {
       api('/api/access-profiles'),
       api('/api/setup-links'),
       api('/api/backups/status'),
+      api('/api/backups'),
+      api('/api/backups/settings'),
+      api('/api/system/links'),
       api('/api/audit-logs'),
       api('/api/tasks'),
       api('/api/incidents'),
     ]);
-    setData({ clients, sites, channels, routers, accounts, profiles, tokens, backupStatus, logs, tasks, incidents, status });
+    setData({ clients, sites, channels, routers, accounts, profiles, tokens, backupStatus, backups, backupSettings, systemLinks, logs, tasks, incidents, status });
   }
 
   useEffect(() => {
@@ -1371,8 +1478,8 @@ function App() {
         {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} routers={data.routers} filter={pageFilter} reload={loadAll} />}
         {page === 'tasks' && <TasksPage tasks={data.tasks} />}
         {page === 'incidents' && <IncidentsPage incidents={data.incidents} filter={pageFilter} reload={loadAll} />}
-        {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} reload={loadAll} />}
-        {page === 'backups' && <BackupsPage backupStatus={data.backupStatus} />}
+        {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} systemLinks={data.systemLinks} reload={loadAll} />}
+        {page === 'backups' && <BackupsPage backupStatus={data.backupStatus} backups={data.backups} backupSettings={data.backupSettings} systemLinks={data.systemLinks} reload={loadAll} />}
         {page === 'logs' && <LogsPage logs={data.logs} />}
         {page === 'settings' && <SettingsPage status={data.status} user={user} reload={loadAll} onEmailChanged={() => setUser(null)} />}
       </main>
