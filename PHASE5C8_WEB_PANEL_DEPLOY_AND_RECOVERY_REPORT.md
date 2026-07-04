@@ -10,7 +10,8 @@
 - Nginx `/api/*` proxy fixed: `yes`
 - Production marker before recovery: `fbeb820`
 - Production marker after auth/password recovery: `856dbfb`
-- Compact UI/status recovery pass: locally validated; production deploy pending in this report revision.
+- Production marker after compact UI/status recovery: `2f18408`
+- Compact UI/status recovery pass: deployed and verified.
 
 ## Pre-Deploy State
 
@@ -36,7 +37,13 @@ Pre password-policy deploy snapshot:
 /opt/vpn-control-panel/deploy-backups/password-policy-predeploy-20260704T161232Z.tar.gz
 ```
 
-Both snapshots excluded `.env`, `secrets/`, `runtime/`, and deploy backup contents.
+Pre compact UI/status deploy snapshot:
+
+```text
+/opt/vpn-control-panel/deploy-backups/compact-ui-predeploy-20260704T181152Z.tar.gz
+```
+
+All snapshots excluded `.env`, `secrets/`, `runtime/`, and deploy backup contents.
 
 ## Deployment
 
@@ -206,7 +213,17 @@ Neutral API aliases added or completed for UI actions:
 - `PATCH /api/channels/{channel_id}`
 - `DELETE /api/channels/{channel_id}`
 
-Production deploy status for this compact/status pass: pending until final deploy verification is completed.
+Production deploy status for this compact/status pass: completed.
+
+Production router status verification after deploy:
+
+```text
+287f951d-dd0e-4de9-8d30-9871e9380164 raw=waiting_config effective=offline seconds_since_seen=75025
+6ae7ac37-3547-4d3f-89f4-1e6c4777d3f5 raw=waiting_config effective=offline seconds_since_seen=93060
+eea7432f-634e-4411-99bb-af433d35f8aa raw=podkop_running effective=podkop_running seconds_since_seen=14
+```
+
+The lab router reported by the operator as disconnected is no longer shown as active/ready; it resolves to `offline` from stale `last_seen_at`.
 
 ## Production Safety Readback
 
@@ -221,6 +238,13 @@ open_incident_count=0
 ```
 
 After deploy/password-policy checks:
+
+```text
+active_command_count=0
+open_incident_count=0
+```
+
+After compact UI/status deploy:
 
 ```text
 active_command_count=0
@@ -247,6 +271,14 @@ Post-deploy Compose state:
 - `redis`: healthy
 - `caddy`: running
 
+Post compact UI/status deploy Compose state:
+
+- `backend`: healthy
+- `frontend`: running
+- `postgres`: healthy
+- `redis`: healthy
+- `caddy`: running
+
 Frontend nginx validation:
 
 ```text
@@ -257,6 +289,20 @@ Backend public health:
 
 ```text
 https://api.ulukman.top/health -> {"status":"ok"}
+```
+
+Panel root after compact UI/status deploy:
+
+```text
+https://panel.ulukman.top/ -> 200 text/html
+```
+
+Auth JSON checks after compact UI/status deploy:
+
+```text
+POST https://panel.ulukman.top/api/auth/login invalid credentials -> 401 application/json
+POST https://api.ulukman.top/api/auth/login invalid credentials -> 401 application/json
+POST https://panel.ulukman.top/api/auth/login malformed JSON -> 400 application/json
 ```
 
 ## Tests And Scans
