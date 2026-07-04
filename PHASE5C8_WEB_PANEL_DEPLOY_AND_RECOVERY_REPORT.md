@@ -195,6 +195,9 @@ The follow-up UI pass addresses operator feedback after auth recovery:
 - Main tables are denser with narrower sidebar/content spacing.
 - Create forms for populated sections are collapsible under `Новый ...` / `Ручной профиль доступа`.
 - `ЛК админа` is visible from the sidebar and top bar.
+- Top-right account entry is now a profile button that opens `ЛК админа`.
+- `ЛК админа` status text was rewritten to show positive/clear states instead of inverted labels such as `нет, доступен`.
+- Email change confirmation now uses a 6-digit code sent to the new email address and confirmed inside `ЛК админа`.
 - Clients, objects, channels, devices, provider accounts, and access profiles show visible row actions.
 - Row actions include `Редактировать`, `Пауза`, `Возобновить`, and safe `Удалить` where supported.
 - Deletes are soft/status-based: clients become `blocked`; sites/channels/devices/profiles become `disabled`; access profiles are unassigned before disable.
@@ -367,4 +370,4 @@ Preferred rollback snapshot for the latest password-policy-only change:
 
 ## Final Recommendation
 
-Use the panel normally for password reset and manual lab UI testing. Rotate the Google App Password because one value was exposed in chat. Implement the requested 6-digit email-change confirmation as the next focused web-panel security task.
+Use the panel normally for password reset, 6-digit email-change confirmation, and manual lab UI testing. Rotate the Google App Password because one value was exposed in chat.

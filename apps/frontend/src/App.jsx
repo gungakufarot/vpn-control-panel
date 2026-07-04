@@ -24,6 +24,10 @@ const errorMessages = {
   password_repeat_mismatch: 'Пароли не совпадают',
   password_policy_failed: 'Пароль должен быть минимум 8 символов: латиница, одна заглавная, одна строчная и один спецсимвол.',
   invalid_or_expired_token: 'Ссылка восстановления недействительна или устарела',
+  invalid_or_expired_code: 'Код недействителен или устарел',
+  code_required: 'Введите 6-значный код',
+  current_password_invalid: 'Текущий пароль неверный',
+  new_email_invalid: 'Введите корректный новый email',
 };
 const passwordPolicyText = 'Минимум 8 символов: латиница, одна заглавная, одна строчная и один спецсимвол.';
 const fields = {
@@ -204,6 +208,10 @@ function formatAge(timestamp) {
 function stopClick(event, action) {
   event.stopPropagation();
   action();
+}
+
+function userInitial(email) {
+  return (email || '?').trim().charAt(0).toUpperCase() || '?';
 }
 
 function decisionMessage(decision) {
@@ -1171,15 +1179,20 @@ function IncidentsPage({ incidents, filter, reload }) {
   );
 }
 
-function SettingsPage({ status, user, reload }) {
+function SettingsPage({ status, user, reload, onEmailChanged }) {
   const [passwordForm, setPasswordForm] = useState({ current_password: '', new_password: '', repeat_password: '' });
   const [emailForm, setEmailForm] = useState({ current_password: '', new_email: '' });
+  const [emailCode, setEmailCode] = useState('');
+  const [pendingEmail, setPendingEmail] = useState('');
   const [message, setMessage] = useState('');
+  const smtpReady = Boolean(status?.smtp?.configured);
+  const resetReady = Boolean(status?.smtp?.password_reset_email_available);
+  const emailChangeReady = Boolean(status?.smtp?.email_change_confirmation_available);
 
   async function changePassword(event) {
     event.preventDefault();
-    const data = await api('/api/account/change-password', { method: 'POST', body: JSON.stringify(passwordForm) });
-    setMessage(`Пароль изменён: ${data.session_policy}`);
+    await api('/api/account/change-password', { method: 'POST', body: JSON.stringify(passwordForm) });
+    setMessage('Пароль изменён. Текущая сессия сохранена, остальные сессии завершены.');
     setPasswordForm({ current_password: '', new_password: '', repeat_password: '' });
   }
 
@@ -1187,37 +1200,72 @@ function SettingsPage({ status, user, reload }) {
     event.preventDefault();
     const data = await api('/api/account/change-email/request', { method: 'POST', body: JSON.stringify(emailForm) });
     setMessage(data.message || `Статус смены email: ${data.status}`);
+    if (data.status === 'code_sent') {
+      setPendingEmail(data.new_email || emailForm.new_email);
+      setEmailCode('');
+    }
     setEmailForm({ current_password: '', new_email: '' });
     reload();
   }
 
+  async function confirmEmailChange(event) {
+    event.preventDefault();
+    const data = await api('/api/account/change-email/confirm', { method: 'POST', body: JSON.stringify({ code: emailCode }) });
+    setMessage(data.message || 'Email изменён. Войдите заново с новым email.');
+    setEmailCode('');
+    setPendingEmail('');
+    window.setTimeout(() => onEmailChanged(), 1200);
+  }
+
   return (
-    <section className="stack">
+    <section className="stack settings-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
-      <article className="panel readable">
-        <h2>ЛК админа</h2>
-        <p className="muted">Здесь меняются пароль администратора и email. Подтверждение смены email зависит от SMTP.</p>
-        <div className="status-row"><span>Текущий администратор</span><strong>{user.email}</strong></div>
-        <div className="status-row"><span>SMTP не настроен</span><Badge tone={status?.smtp?.configured ? 'ok' : 'warn'}>{status?.smtp?.configured ? 'нет, настроен' : 'да'}</Badge></div>
-        <div className="status-row"><span>Сброс по email недоступен</span><Badge tone={status?.smtp?.password_reset_email_available ? 'ok' : 'warn'}>{status?.smtp?.password_reset_email_available ? 'нет, доступен' : 'да'}</Badge></div>
-        <div className="status-row"><span>Подтверждение смены email</span><Badge tone={status?.smtp?.email_change_confirmation_available ? 'ok' : 'warn'}>{status?.smtp?.email_change_confirmation_available ? 'доступно' : 'недоступно'}</Badge></div>
-        {!status?.smtp?.configured && <p className="muted">Используйте серверный CLI reset: docker compose exec backend python -m app.cli reset-admin-password --email admin@example.com</p>}
+      <article className="panel account-hero readable">
+        <div>
+          <p className="eyebrow">Профиль администратора</p>
+          <h2>ЛК админа</h2>
+          <p className="muted">Здесь меняются пароль и email администратора. Смена email подтверждается 6-значным кодом, который отправляется на новый адрес.</p>
+        </div>
+        <div className="profile-card">
+          <span className="profile-avatar large">{userInitial(user.email)}</span>
+          <div><small>Текущий email</small><strong>{user.email}</strong></div>
+        </div>
       </article>
-      <form className="panel form readable" onSubmit={changePassword}>
-        <h2>Сменить пароль</h2>
-        <Field label="Текущий пароль" type="password" value={passwordForm.current_password} onChange={(current_password) => setPasswordForm({ ...passwordForm, current_password })} />
-        <Field label="Новый пароль" type="password" value={passwordForm.new_password} onChange={(new_password) => setPasswordForm({ ...passwordForm, new_password })} />
-        <Field label="Повторите новый пароль" type="password" value={passwordForm.repeat_password} onChange={(repeat_password) => setPasswordForm({ ...passwordForm, repeat_password })} />
-        <p className="muted">{passwordPolicyText}</p>
-        <button>Сменить пароль</button>
-      </form>
-      <form className="panel form readable" onSubmit={requestEmailChange}>
-        <h2>Сменить email</h2>
-        <Field label="Текущий пароль" type="password" value={emailForm.current_password} onChange={(current_password) => setEmailForm({ ...emailForm, current_password })} />
-        <Field label="Новый email" type="email" value={emailForm.new_email} onChange={(new_email) => setEmailForm({ ...emailForm, new_email })} />
-        <button>Запросить смену email</button>
-        {!status?.smtp?.configured && <p className="muted">Подтверждение по email пока не настроено. Используйте серверную CLI-команду.</p>}
-      </form>
+      <article className="panel readable">
+        <h2>Статус безопасности</h2>
+        <div className="account-status-grid">
+          <div><span>SMTP почта</span><strong>{smtpReady ? 'Настроена' : 'Не настроена'}</strong><Badge tone={smtpReady ? 'ok' : 'warn'}>{smtpReady ? 'готово' : 'требует настройки'}</Badge></div>
+          <div><span>Сброс пароля</span><strong>{resetReady ? 'Доступен по email' : 'Недоступен по email'}</strong><Badge tone={resetReady ? 'ok' : 'warn'}>{resetReady ? 'доступен' : 'недоступен'}</Badge></div>
+          <div><span>Смена email</span><strong>{emailChangeReady ? 'Код из 6 цифр' : 'Код недоступен'}</strong><Badge tone={emailChangeReady ? 'ok' : 'warn'}>{emailChangeReady ? 'подтверждение кодом' : 'SMTP выключен'}</Badge></div>
+        </div>
+        {!smtpReady && <p className="muted">Для email-сброса и подтверждения смены email нужно настроить SMTP на сервере.</p>}
+      </article>
+      <div className="settings-grid readable">
+        <form className="panel form" onSubmit={changePassword}>
+          <h2>Сменить пароль</h2>
+          <Field label="Текущий пароль" type="password" value={passwordForm.current_password} onChange={(current_password) => setPasswordForm({ ...passwordForm, current_password })} />
+          <Field label="Новый пароль" type="password" value={passwordForm.new_password} onChange={(new_password) => setPasswordForm({ ...passwordForm, new_password })} />
+          <Field label="Повторите новый пароль" type="password" value={passwordForm.repeat_password} onChange={(repeat_password) => setPasswordForm({ ...passwordForm, repeat_password })} />
+          <p className="muted">{passwordPolicyText}</p>
+          <button>Сменить пароль</button>
+        </form>
+        <article className="panel form">
+          <h2>Сменить email</h2>
+          <p className="muted">Шаг 1: отправьте код на новый email. Шаг 2: введите 6 цифр из письма здесь же.</p>
+          <form className="form" onSubmit={requestEmailChange}>
+            <Field label="Текущий пароль" type="password" value={emailForm.current_password} onChange={(current_password) => setEmailForm({ ...emailForm, current_password })} />
+            <Field label="Новый email" type="email" value={emailForm.new_email} onChange={(new_email) => setEmailForm({ ...emailForm, new_email })} />
+            <button disabled={!emailChangeReady}>Отправить 6-значный код</button>
+          </form>
+          {pendingEmail && <form className="form code-confirm-box" onSubmit={confirmEmailChange}>
+            <strong>Код отправлен на {pendingEmail}</strong>
+            <Field label="Код подтверждения" value={emailCode} onChange={(code) => setEmailCode(code.replace(/\D/g, '').slice(0, 6))} placeholder="000000" />
+            <button disabled={emailCode.length !== 6}>Подтвердить смену email</button>
+            <p className="muted">После подтверждения текущая сессия завершится. Войдите заново с новым email.</p>
+          </form>}
+          {!emailChangeReady && <p className="muted">Смена email через код недоступна, потому что SMTP не настроен.</p>}
+        </article>
+      </div>
     </section>
   );
 }
@@ -1304,7 +1352,14 @@ function App() {
       <main className="content">
         <header className="topbar">
           <div><p className="eyebrow">EdgeLink Manager</p><h1>{navItems.find(([key]) => key === page)?.[1]}</h1></div>
-          <div className="userbox"><span>{user.email}</span><button className="small secondary" onClick={() => switchPage('settings')}>ЛК админа</button><button className="small" onClick={() => loadAll().catch((err) => setError(err.message))}>Обновить</button><button className="small" onClick={logout}>Выйти</button></div>
+          <div className="userbox">
+            <button className="profile-button" onClick={() => switchPage('settings')} title="Открыть ЛК админа">
+              <span className="profile-avatar">{userInitial(user.email)}</span>
+              <span className="profile-label"><strong>Профиль</strong><small>{user.email}</small></span>
+            </button>
+            <button className="small" onClick={() => loadAll().catch((err) => setError(err.message))}>Обновить</button>
+            <button className="small" onClick={logout}>Выйти</button>
+          </div>
         </header>
         {error && <p className="error">{error}</p>}
         {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} onNavigate={navigateWithFilter} />}
@@ -1319,7 +1374,7 @@ function App() {
         {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} reload={loadAll} />}
         {page === 'backups' && <BackupsPage backupStatus={data.backupStatus} />}
         {page === 'logs' && <LogsPage logs={data.logs} />}
-        {page === 'settings' && <SettingsPage status={data.status} user={user} reload={loadAll} />}
+        {page === 'settings' && <SettingsPage status={data.status} user={user} reload={loadAll} onEmailChanged={() => setUser(null)} />}
       </main>
     </div>
   );

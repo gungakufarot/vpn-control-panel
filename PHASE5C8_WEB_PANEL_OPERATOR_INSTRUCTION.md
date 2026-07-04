@@ -173,15 +173,23 @@ Visible actions are available for clients, objects, channels, devices, provider 
 
 ## Admin Account
 
-Open `ЛК админа` from the sidebar or the top bar.
+Open `ЛК админа` from the sidebar, or click the profile button in the top-right corner.
 
 Use it to:
 
 - Change the admin password.
-- Request admin email change.
+- Change the admin email with a 6-digit confirmation code.
 - Check whether SMTP/password reset is available.
 
-The requested 6-digit email-change confirmation flow is not implemented yet. Current email-change behavior depends on the existing SMTP confirmation path.
+Email change flow:
+
+1. Open `ЛК админа`.
+2. In `Сменить email`, enter the current password and the new email.
+3. Click `Отправить 6-значный код`.
+4. Open the email with subject `EdgeLink Manager email confirmation code` on the new address.
+5. Enter the 6-digit code in `Код подтверждения`.
+6. Click `Подтвердить смену email`.
+7. After confirmation, sign in again with the new email.
 
 ## Watch Router Status
 
@@ -248,4 +256,4 @@ For a lab-only test:
 
 Email password reset is working through Gmail SMTP. If the SMTP App Password was pasted into chat or any log, revoke it in Google Account security settings, create a new App Password, update `/opt/vpn-control-panel/.env`, and restart backend.
 
-The requested 6-digit code flow for confirming email address changes is not implemented in this deploy. Current password reset by email is operational.
+Email address changes are confirmed with a 6-digit code sent to the new email. Password reset by email is operational.

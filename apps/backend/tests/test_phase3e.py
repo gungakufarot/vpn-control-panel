@@ -177,6 +177,57 @@ def test_change_email_request_smtp_disabled_deterministic(monkeypatch):
     assert response.json()["status"] == "smtp_not_configured"
 
 
+def test_change_email_request_sends_six_digit_code(monkeypatch):
+    user_id = "00000000-0000-0000-0000-000000000001"
+    app.dependency_overrides[main.require_user] = lambda: {"id": user_id, "email": "admin@example.com", "role": "admin"}
+    sent = {}
+    executed = []
+    monkeypatch.setattr(main, "query_one", lambda _sql, _params=(): {"id": user_id, "email": "admin@example.com", "password_hash": "hash"})
+    monkeypatch.setattr(main, "verify_password", lambda _raw, _hashed: True)
+    monkeypatch.setattr(main, "smtp_configured", lambda: True)
+    monkeypatch.setattr(main.py_secrets, "randbelow", lambda _limit: 12345)
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, tuple(params))))
+    monkeypatch.setattr(main, "send_email", lambda to_email, subject, body: sent.update({"to": to_email, "subject": subject, "body": body}))
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    try:
+        response = client.post("/api/account/change-email/request", json={"current_password": "LongEnough123!", "new_email": "new@example.com"})
+    finally:
+        app.dependency_overrides.clear()
+    body = response.json()
+    assert response.status_code == 200
+    assert body["status"] == "code_sent"
+    assert body["new_email"] == "new@example.com"
+    assert sent["to"] == "new@example.com"
+    assert "012345" in sent["body"]
+    assert "change-email?token" not in sent["body"]
+    assert any(main.email_change_code_hash(user_id, "012345") in params for _sql, params in executed)
+
+
+def test_change_email_confirm_uses_authenticated_six_digit_code(monkeypatch):
+    user_id = "00000000-0000-0000-0000-000000000001"
+    token_id = "00000000-0000-0000-0000-000000000002"
+    app.dependency_overrides[main.require_user] = lambda: {"id": user_id, "email": "admin@example.com", "role": "admin"}
+    executed = []
+
+    def fake_query_one(sql, params=()):
+        assert "email_change_tokens" in sql
+        assert tuple(params) == (user_id, main.email_change_code_hash(user_id, "123456"))
+        return {"id": token_id, "user_id": user_id, "new_email": "new@example.com"}
+
+    monkeypatch.setattr(main, "query_one", fake_query_one)
+    monkeypatch.setattr(main, "execute", lambda sql, params=(): executed.append((sql, tuple(params))))
+    monkeypatch.setattr(main, "invalidate_user_sessions", lambda changed_user_id: executed.append(("invalidate", (changed_user_id,))))
+    monkeypatch.setattr(main, "audit_log", lambda *args, **kwargs: None)
+    try:
+        response = client.post("/api/account/change-email/confirm", json={"code": "123456"})
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+    assert ("invalidate", (user_id,)) in executed
+    assert any("update users set email" in sql for sql, _params in executed)
+
+
 def test_public_export_dry_run():
     root = Path(__file__).resolve().parents[3]
     result = subprocess.run([str(root / "scripts/public-export.sh"), "--dry-run"], cwd=root, capture_output=True, text=True, timeout=120)

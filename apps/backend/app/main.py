@@ -82,6 +82,10 @@ def hash_token(raw: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def email_change_code_hash(user_id: str, code: str) -> str:
+    return hash_token(f"email-change:{user_id}:{code}")
+
+
 def hash_password(raw: str) -> str:
     return bcrypt.hashpw(raw.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
@@ -590,6 +594,7 @@ def system_status(request: Request, _user: dict[str, Any] = Depends(require_user
             "configured": smtp_configured(),
             "password_reset_email_available": smtp_configured(),
             "email_change_confirmation_available": smtp_configured(),
+            "email_change_confirmation_mode": "six_digit_code" if smtp_configured() else "unavailable",
         },
         "counts": counts,
         "client_host": request.client.host if request.client else None,
@@ -682,28 +687,39 @@ def change_email_request(request: Request, payload: dict[str, Any] = Body(...), 
     if not smtp_configured():
         audit_log("account_email_change_failed", "user", str(user["id"]), {"reason": "smtp_not_configured"}, str(user["id"]), request.client.host if request.client else None)
         return {"status": "smtp_not_configured", "message": "Подтверждение по email пока не настроено. Используйте серверную CLI-команду."}
-    token = py_secrets.token_urlsafe(32)
+    code = f"{py_secrets.randbelow(1_000_000):06d}"
+    execute("delete from email_change_tokens where user_id = %s", (user["id"],))
     execute(
         "insert into email_change_tokens(user_id, new_email, token_hash, expires_at) values (%s, %s, %s, %s)",
-        (user["id"], new_email, hash_token(token), now_utc() + timedelta(minutes=15)),
+        (user["id"], new_email, email_change_code_hash(str(user["id"]), code), now_utc() + timedelta(minutes=15)),
     )
-    link = f"{settings.public_panel_url.rstrip('/')}/change-email?token={token}"
-    send_email(new_email, "EdgeLink Manager email confirmation", f"Confirm email change: {link}")
+    send_email(
+        new_email,
+        "EdgeLink Manager email confirmation code",
+        "Код подтверждения смены email: "
+        f"{code}\n\nКод действует 15 минут. Если вы не запрашивали смену email, просто игнорируйте это письмо.",
+    )
     audit_log("account_email_change_requested", "user", str(user["id"]), {"new_email": new_email}, str(user["id"]), request.client.host if request.client else None)
-    return {"status": "confirmation_sent"}
+    return {"status": "code_sent", "new_email": new_email, "message": "Код подтверждения отправлен на новый email."}
 
 
 @app.post("/api/account/change-email/confirm")
-def change_email_confirm(request: Request, payload: dict[str, Any] = Body(...)) -> dict[str, str]:
-    token = payload.get("token") or ""
-    row = query_one("select * from email_change_tokens where token_hash = %s and used_at is null and expires_at > now()", (hash_token(token),))
+def change_email_confirm(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    code = "".join(ch for ch in str(payload.get("code") or "") if ch.isdigit())
+    if len(code) != 6:
+        raise HTTPException(status_code=400, detail="code_required")
+    row = query_one(
+        "select * from email_change_tokens where user_id = %s and token_hash = %s and used_at is null and expires_at > now()",
+        (user["id"], email_change_code_hash(str(user["id"]), code)),
+    )
     if not row:
-        raise HTTPException(status_code=400, detail="invalid_or_expired_token")
+        audit_log("account_email_change_failed", "user", str(user["id"]), {"reason": "invalid_or_expired_code"}, str(user["id"]), request.client.host if request.client else None)
+        raise HTTPException(status_code=400, detail="invalid_or_expired_code")
     execute("update users set email = %s, updated_at = now() where id = %s", (row["new_email"], row["user_id"]))
     execute("update email_change_tokens set used_at = now() where id = %s", (row["id"],))
     invalidate_user_sessions(str(row["user_id"]))
     audit_log("account_email_changed", "user", str(row["user_id"]), {"new_email": row["new_email"]}, ip_address=request.client.host if request.client else None)
-    return {"status": "ok"}
+    return {"status": "ok", "email": row["new_email"], "message": "Email изменён. Войдите заново с новым email."}
 
 
 @app.post("/api/auth/password-reset/request")
