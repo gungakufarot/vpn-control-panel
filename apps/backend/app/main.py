@@ -139,15 +139,17 @@ def smtp_configured() -> bool:
 
 def validate_password_strength(password: str) -> list[str]:
     errors: list[str] = []
-    if len(password or "") < 12:
-        errors.append("min_length_12")
-    classes = 0
-    classes += any(ch.islower() for ch in password)
-    classes += any(ch.isupper() for ch in password)
-    classes += any(ch.isdigit() for ch in password)
-    classes += any(not ch.isalnum() for ch in password)
-    if classes < 3:
-        errors.append("need_3_character_classes")
+    password = password or ""
+    if len(password) < 8:
+        errors.append("min_length_8")
+    if any(ord(ch) < 33 or ord(ch) > 126 for ch in password):
+        errors.append("latin_ascii_only")
+    if not any("a" <= ch <= "z" for ch in password):
+        errors.append("need_lower_latin")
+    if not any("A" <= ch <= "Z" for ch in password):
+        errors.append("need_upper_latin")
+    if not any(33 <= ord(ch) <= 126 and not ch.isalnum() for ch in password):
+        errors.append("need_special_character")
     return errors
 
 
@@ -381,7 +383,7 @@ AUTH_MESSAGES = {
     "invalid_request": "Некорректный запрос",
     "server_error": "Ошибка сервера",
     "password_repeat_mismatch": "Пароли не совпадают",
-    "password_policy_failed": "Пароль не соответствует политике безопасности",
+    "password_policy_failed": "Пароль должен быть минимум 8 символов: латиница, одна заглавная, одна строчная и один спецсимвол.",
     "invalid_or_expired_token": "Ссылка восстановления недействительна или устарела",
     "smtp_not_configured": "Восстановление через email пока не настроено. Используйте серверный admin reset.",
 }
@@ -659,7 +661,7 @@ def change_password(request: Request, payload: dict[str, Any] = Body(...), user:
     strength_errors = validate_password_strength(new_password)
     if strength_errors:
         audit_log("account_password_change_failed", "user", str(user["id"]), {"reason": "password_policy", "errors": strength_errors}, str(user["id"]), request.client.host if request.client else None)
-        raise HTTPException(status_code=400, detail={"password_policy": strength_errors})
+        raise HTTPException(status_code=400, detail={"password_policy": strength_errors, "message": AUTH_MESSAGES["password_policy_failed"]})
     execute("update users set password_hash = %s, updated_at = now() where id = %s", (hash_password(new_password), user["id"]))
     current_token = request.cookies.get(settings.session_cookie_name)
     invalidate_user_sessions(str(user["id"]), keep_token=current_token)

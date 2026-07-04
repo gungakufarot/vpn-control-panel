@@ -1,0 +1,281 @@
+# Phase 5C.8 Web Panel Deploy And Recovery Report
+
+## Status
+
+- Result: `PASS_WITH_CAVEATS`
+- Branch: `UI-control-panel-ulukman`
+- Runtime deployed from local safe tree based on `74affc2` plus operator-flow navigation and password-policy updates.
+- Frontend deployed: `yes`
+- Backend deployed: `yes`
+- Nginx `/api/*` proxy fixed: `yes`
+- Production marker before recovery: `fbeb820`
+- Production marker update: after final commit/push.
+
+## Pre-Deploy State
+
+- Production path confirmed: `/opt/vpn-control-panel`
+- Current marker before deploy: `fbeb820`
+- Public health before deploy: `{"status":"ok"}`
+- Public version before deploy: `{"name":"edgelink-manager","version":"0.5.1-observation"}`
+- Frontend `/api/auth/login` before fix returned nginx HTML instead of backend JSON.
+- Backend image before deploy: `vpn-control-panel-backend`, image id `4eb038252b7e`
+- Frontend image before deploy: `vpn-control-panel-frontend`, image id `bfb08bc1d492`
+
+## Backups
+
+Pre web/auth deploy snapshot:
+
+```text
+/opt/vpn-control-panel/deploy-backups/web-auth-predeploy-20260703T215224Z.tar.gz
+```
+
+Pre password-policy deploy snapshot:
+
+```text
+/opt/vpn-control-panel/deploy-backups/password-policy-predeploy-20260704T161232Z.tar.gz
+```
+
+Both snapshots excluded `.env`, `secrets/`, `runtime/`, and deploy backup contents.
+
+## Deployment
+
+Source was copied to `/opt/vpn-control-panel` with these excluded paths:
+
+- `.git/`
+- `.env`
+- `secrets/`
+- `runtime/`
+- `deploy-backups/`
+- frontend `node_modules/` and `dist/`
+
+Services rebuilt/recreated:
+
+- `backend`
+- `frontend`
+
+Services not rebuilt/recreated:
+
+- `postgres`
+- `redis`
+- `caddy`
+
+## Auth Recovery
+
+Root cause fixed:
+
+- `panel.ulukman.top` same-origin `/api/*` now reaches backend through frontend nginx proxy.
+- Frontend no longer blindly parses non-JSON responses.
+- Invalid login now returns JSON and Russian message.
+
+Verified production curl checks:
+
+```text
+POST https://panel.ulukman.top/api/auth/login
+status=401
+content-type=application/json
+body={"ok":false,"error":"invalid_credentials","message":"Неверный логин или пароль"}
+```
+
+```text
+POST https://api.ulukman.top/api/auth/login
+status=401
+content-type=application/json
+body={"ok":false,"error":"invalid_credentials","message":"Неверный логин или пароль"}
+```
+
+```text
+POST https://panel.ulukman.top/api/auth/login malformed JSON
+status=400
+content-type=application/json
+body={"ok":false,"error":"invalid_request","message":"Некорректный запрос"}
+```
+
+Panel root:
+
+```text
+GET https://panel.ulukman.top/
+status=200
+content-type=text/html
+```
+
+## SMTP Password Reset
+
+SMTP is configured and password reset email delivery works.
+
+Verified production reset request:
+
+```text
+POST https://panel.ulukman.top/api/auth/password-reset/request
+status=200
+content-type=application/json
+body={"ok":true,"status":"ok","smtp_configured":true,"message":"Если такой администратор есть, ссылка восстановления будет отправлена."}
+```
+
+The operator confirmed receipt of the Gmail reset email.
+
+Security caveat: one Google App Password was pasted into chat during setup. It should be revoked and replaced in Google Account security settings, then updated in `/opt/vpn-control-panel/.env` and backend restarted. The value is not stored in git or this report.
+
+## Password Policy
+
+Password policy updated to operator requirement:
+
+- Minimum 8 characters.
+- Latin/ASCII characters only.
+- At least one uppercase Latin letter.
+- At least one lowercase Latin letter.
+- At least one special character.
+- Digits allowed but not required.
+
+Production checks with fake reset token:
+
+```text
+Password! -> invalid_or_expired_token
+```
+
+This proves the password passes policy and reaches token validation.
+
+```text
+Password1 -> password_policy_failed
+```
+
+This proves a password without a special character is rejected.
+
+```text
+ПарольAa! -> password_policy_failed
+```
+
+This proves non-Latin characters are rejected.
+
+## Admin Access Recovery
+
+- Admin email: `ulukm132@gmail.com`
+- Server-side admin reset performed: `yes`
+- Password printed in chat/report: `no`
+- Password hash printed: `no`
+- Temporary password storage: `/root/edgelink-admin-temp-password.txt`
+- Temporary password file mode: `600`
+- Login verification after reset: HTTP `200`
+
+Manual reset command:
+
+```bash
+docker compose --project-directory /opt/vpn-control-panel -f /opt/vpn-control-panel/deploy/docker-compose.yml exec backend python -m app.cli reset-admin-password --email ulukm132@gmail.com
+```
+
+## Manual UI Test Readiness
+
+- Create client: `yes`
+- Create site/object: `yes`
+- Create channel: `yes`
+- Generate install command: `yes`, reachable from sidebar as `Подключение`
+- Add router through enrollment: `yes`
+- Show router online/last_seen: `yes`
+- Add VPN/profile URL from web panel: `yes`
+- Store URL encrypted/masked: `yes`
+- Bind channel/profile/router: `yes`
+- Manual apply button for one router: `yes`, safety-gated
+- Command status visible: `yes`, `Задачи`
+- Health status visible: `yes`, `Устройства` and `Инциденты`
+
+The main UI readiness gap found during recovery was that the enrollment/setup-link page existed but was not reachable from the sidebar. Added sidebar navigation item `Подключение`.
+
+## Production Safety Readback
+
+Before deploy:
+
+```text
+router_count=3
+router_status=podkop_running:1
+router_status=waiting_config:2
+active_command_count=0
+open_incident_count=0
+```
+
+After deploy/password-policy checks:
+
+```text
+active_command_count=0
+open_incident_count=0
+```
+
+Production router SSH/touch: `no`
+
+Production apply queued: `no`
+
+Provider refresh/PATCH: `no`
+
+Scheduled refresh/mass push: `no`
+
+Phase 5D: `no`
+
+## Runtime Health
+
+Post-deploy Compose state:
+
+- `backend`: healthy
+- `frontend`: running
+- `postgres`: healthy
+- `redis`: healthy
+- `caddy`: running
+
+Frontend nginx validation:
+
+```text
+nginx: configuration file /etc/nginx/nginx.conf test is successful
+```
+
+Backend public health:
+
+```text
+https://api.ulukman.top/health -> {"status":"ok"}
+```
+
+## Tests And Scans
+
+Local frontend build:
+
+```text
+npm run build -> PASS
+```
+
+Frontend Docker build and nginx config test:
+
+```text
+docker build apps/frontend && nginx -t -> PASS
+```
+
+Backend targeted auth/password tests:
+
+```text
+6 passed, 1 warning
+```
+
+Public export/secret scan to run before final commit:
+
+```text
+scripts/public-export.sh --dry-run
+```
+
+## Rollback Plan
+
+If frontend/backend recovery must be rolled back:
+
+1. Restore files from the relevant snapshot under `/opt/vpn-control-panel/deploy-backups/`.
+2. Rebuild/recreate backend and frontend:
+
+```bash
+docker compose --project-directory /opt/vpn-control-panel -f /opt/vpn-control-panel/deploy/docker-compose.yml build backend frontend
+docker compose --project-directory /opt/vpn-control-panel -f /opt/vpn-control-panel/deploy/docker-compose.yml up -d --no-deps backend frontend
+```
+
+3. Verify backend health and panel login route.
+
+Preferred rollback snapshot for the latest password-policy-only change:
+
+```text
+/opt/vpn-control-panel/deploy-backups/password-policy-predeploy-20260704T161232Z.tar.gz
+```
+
+## Final Recommendation
+
+Use the panel normally for password reset and manual lab UI testing. Rotate the Google App Password because one value was exposed in chat. Implement the requested 6-digit email-change confirmation as the next focused web-panel security task.

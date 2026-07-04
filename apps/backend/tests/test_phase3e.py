@@ -47,8 +47,12 @@ def test_secret_masking_for_access_url():
 
 
 def test_password_policy():
-    assert "min_length_12" in validate_password_strength("Short1!")
-    assert validate_password_strength("LongEnough123!") == []
+    assert "min_length_8" in validate_password_strength("Aa!")
+    assert "need_special_character" in validate_password_strength("Password1")
+    assert "need_lower_latin" in validate_password_strength("PASSWORD!")
+    assert "need_upper_latin" in validate_password_strength("password!")
+    assert "latin_ascii_only" in validate_password_strength("ПарольAa!")
+    assert validate_password_strength("Password!") == []
 
 
 def test_cli_reset_parser():

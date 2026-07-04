@@ -22,8 +22,10 @@ const errorMessages = {
   server_error: 'Ошибка сервера',
   smtp_not_configured: 'Восстановление через email пока не настроено. Используйте серверный admin reset.',
   password_repeat_mismatch: 'Пароли не совпадают',
+  password_policy_failed: 'Пароль должен быть минимум 8 символов: латиница, одна заглавная, одна строчная и один спецсимвол.',
   invalid_or_expired_token: 'Ссылка восстановления недействительна или устарела',
 };
+const passwordPolicyText = 'Минимум 8 символов: латиница, одна заглавная, одна строчная и один спецсимвол.';
 const fields = {
   channelProfileTitle: legacyField(legacy.profile, '_config_title'),
   channelProfileId: legacyField('assigned_', legacy.profile, '_config_id'),
@@ -45,6 +47,7 @@ const navItems = [
   ['sites', 'Объекты'],
   ['channels', 'Каналы'],
   ['routers', 'Устройства'],
+  ['enrollment', 'Подключение'],
   ['profiles', 'Профили доступа'],
   ['providers', 'Поставщики'],
   ['tasks', 'Задачи'],
@@ -75,7 +78,9 @@ async function api(path, options = {}) {
   }
   if (!response.ok) {
     const message = data?.message || data?.detail || data?.error || response.statusText;
-    throw new Error(typeof message === 'string' ? (errorMessages[message] || message) : JSON.stringify(message));
+    if (typeof message === 'string') throw new Error(errorMessages[message] || message);
+    if (message?.message) throw new Error(message.message);
+    throw new Error(JSON.stringify(message));
   }
   return data;
 }
@@ -270,6 +275,7 @@ function ResetPasswordPage() {
         <h2>Новый пароль</h2>
         <Field label="Новый пароль" type="password" value={form.new_password} onChange={(new_password) => setForm({ ...form, new_password })} />
         <Field label="Повторите пароль" type="password" value={form.repeat_password} onChange={(repeat_password) => setForm({ ...form, repeat_password })} />
+        <p className="muted">{passwordPolicyText}</p>
         <button>Сохранить</button>
         {message && <p className="muted">{message}</p>}
         {error && <p className="error">{error}</p>}
@@ -1020,7 +1026,7 @@ function SettingsPage({ status, user, reload }) {
         <Field label="Текущий пароль" type="password" value={passwordForm.current_password} onChange={(current_password) => setPasswordForm({ ...passwordForm, current_password })} />
         <Field label="Новый пароль" type="password" value={passwordForm.new_password} onChange={(new_password) => setPasswordForm({ ...passwordForm, new_password })} />
         <Field label="Повторите новый пароль" type="password" value={passwordForm.repeat_password} onChange={(repeat_password) => setPasswordForm({ ...passwordForm, repeat_password })} />
-        <p className="muted">Минимум 12 символов и минимум 3 класса: строчные, заглавные, цифры, символы.</p>
+        <p className="muted">{passwordPolicyText}</p>
         <button>Сменить пароль</button>
       </form>
       <form className="panel form readable" onSubmit={requestEmailChange}>
