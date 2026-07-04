@@ -11,8 +11,10 @@
 - Production marker before recovery: `fbeb820`
 - Production marker after auth/password recovery: `856dbfb`
 - Application code deployed for compact UI/status recovery: `2f18408`
+- Application code deployed for backup/recovery/install-links controls: `ce8eb30`
 - Later documentation-only syncs may update `.deploy-commit` without rebuilding app containers.
 - Compact UI/status recovery pass: deployed and verified.
+- Backup/recovery/install-links pass: deployed and verified.
 
 ## Pre-Deploy State
 
@@ -42,6 +44,12 @@ Pre compact UI/status deploy snapshot:
 
 ```text
 /opt/vpn-control-panel/deploy-backups/compact-ui-predeploy-20260704T181152Z.tar.gz
+```
+
+Pre backup/recovery/install-links deploy snapshot:
+
+```text
+/opt/vpn-control-panel/deploy-backups/backup-recovery-predeploy-20260704T201049Z.tar.gz
 ```
 
 All snapshots excluded `.env`, `secrets/`, `runtime/`, and deploy backup contents.
@@ -229,6 +237,70 @@ eea7432f-634e-4411-99bb-af433d35f8aa raw=podkop_running effective=podkop_running
 
 The lab router reported by the operator as disconnected is no longer shown as active/ready; it resolves to `offline` from stale `last_seen_at`.
 
+## Backup Recovery And Install Links Pass
+
+The follow-up backup/recovery/install-links pass deployed commit `ce8eb30` and added web-panel controls for operator-managed recovery readiness:
+
+- Backend image now includes `postgresql-client` for `pg_dump` and `psql` inside safe backup/restore-test flows.
+- Backend container now has read-only mounts for project `.env`, `deploy/`, `docs/`, and `scripts/` so encrypted backups include recovery-critical assets.
+- `GET /api/system/links` returns panel/API/install URLs and operator recovery script references.
+- `GET /api/backups/settings` and `PATCH /api/backups/settings` expose backup display/schedule/retention settings.
+- `POST /api/backups/run` creates a full encrypted restic snapshot from DB dump plus recovery assets.
+- `POST /api/backups/test-restore` restores the latest snapshot into a temporary DB and validates required files.
+- Router setup link generation now supports explicit `dry_run` and `execute` modes.
+- The `Подключение` page now shows installer links and defaults to dry-run command generation.
+- The `Резервные копии` page now shows backup readiness, settings, history, safe backup/run actions, restore-test, and server-side recovery commands.
+- Browser raw backup download remains intentionally unavailable because full backups include `.env` and the app master key.
+- Full destructive restore remains a server-side guided recovery path, not a one-click live-panel action.
+
+Production deployment steps completed:
+
+```text
+rsync source to /opt/vpn-control-panel with secret/runtime exclusions -> PASS
+docker compose build backend frontend -> PASS
+docker compose up -d --no-deps backend frontend -> PASS
+```
+
+Production verification after deploy:
+
+```text
+backend=healthy
+frontend=running
+postgres=healthy
+redis=healthy
+caddy=running
+GET https://api.ulukman.top/health -> 200 application/json
+GET https://panel.ulukman.top/ -> 200 text/html
+POST https://api.ulukman.top/api/auth/login invalid credentials -> 401 application/json
+POST https://panel.ulukman.top/api/auth/login invalid credentials -> 401 application/json
+frontend nginx -t -> PASS
+```
+
+Protected endpoint verification used a temporary admin session created inside the backend container and deleted immediately after checks. No token, generated installer command, password, `.env`, or raw secret value was printed.
+
+```text
+GET /api/system/links -> PASS
+GET /api/backups/settings -> PASS
+GET /api/backups/status -> status=ready, restic_installed=True, remote_configured=True, repo_initialized=True
+POST /api/setup-links dry_run -> PASS, generated --dry-run, smoke token revoked
+POST /api/setup-links execute -> PASS, generated --execute, smoke token revoked
+POST /api/backups/run -> status=success, encrypted snapshot created
+POST /api/backups/test-restore -> status=success
+GET /api/backups/status after run -> status=ready, last_snapshot_id_present=true, restore_test_status=success
+GET /api/backups -> latest_status=success, latest_size_bytes_present=true, latest_file_name_present=true
+```
+
+The restore-test validates these latest-snapshot checks:
+
+```text
+postgres_dump=true
+env_file=true
+app_master_key=true
+compose_file=true
+metadata=true
+temp_db_restore=true
+```
+
 ## Production Safety Readback
 
 Before deploy:
@@ -249,6 +321,13 @@ open_incident_count=0
 ```
 
 After compact UI/status deploy:
+
+```text
+active_command_count=0
+open_incident_count=0
+```
+
+After backup/recovery/install-links deploy:
 
 ```text
 active_command_count=0
@@ -342,6 +421,19 @@ git diff --check -> PASS
 scripts/public-export.sh --dry-run -> secret_hits=0, scan_status=passed
 ```
 
+Backup/recovery/install-links local validation:
+
+```text
+npm run build -> PASS
+python3 -m py_compile app/main.py -> PASS
+git diff --check -> PASS
+scripts/public-export.sh --dry-run -> secret_hits=0, scan_status=passed
+docker build apps/backend -> PASS
+docker build apps/frontend -> PASS
+docker run frontend nginx -t -> PASS
+docker run backend python -m pytest -q -> 83 passed, 4 skipped, 6 warnings
+```
+
 Public export/secret scan:
 
 ```text
@@ -368,6 +460,12 @@ Preferred rollback snapshot for the latest password-policy-only change:
 /opt/vpn-control-panel/deploy-backups/password-policy-predeploy-20260704T161232Z.tar.gz
 ```
 
+Preferred rollback snapshot for the latest backup/recovery/install-links change:
+
+```text
+/opt/vpn-control-panel/deploy-backups/backup-recovery-predeploy-20260704T201049Z.tar.gz
+```
+
 ## Final Recommendation
 
-Use the panel normally for password reset, 6-digit email-change confirmation, and manual lab UI testing. Rotate the Google App Password because one value was exposed in chat.
+Use the panel normally for password reset, 6-digit email-change confirmation, backup/restore-test operations, setup-link generation, and manual lab UI testing. Rotate the Google App Password because one value was exposed in chat. Keep production router apply, provider refresh/PATCH, and Phase 5D disabled unless explicitly approved.
