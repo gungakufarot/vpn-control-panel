@@ -2648,11 +2648,16 @@ def list_routers(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, An
     return query_all(
         "select r.*, c.name client_name, s.name site_name, ic.id internet_channel_id, ic.code internet_channel_code, "
         "vc.id assigned_vpn_config_id, vc.title assigned_vpn_config_title, vc.connection_url_masked assigned_vpn_config_masked, "
-        "vc.config_version assigned_config_version "
+        "vc.config_version assigned_config_version, "
+        "case "
+        "when r.status in ('disabled', 'paused', 'blocked') then r.status "
+        "when r.last_seen_at is not null and r.last_seen_at < now() - interval '5 minutes' then 'offline' "
+        "else coalesce(r.status, 'unknown') end effective_status, "
+        "case when r.last_seen_at is null then null else floor(extract(epoch from (now() - r.last_seen_at)))::integer end seconds_since_seen "
         "from routers r "
         "left join clients c on c.id = r.client_id "
         "left join sites s on s.id = r.site_id "
-        "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true "
+        "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
         "left join internet_channels ic on ic.id = rcb.internet_channel_id "
         "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
         "order by r.created_at desc"
@@ -2670,6 +2675,19 @@ def get_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dic
 @app.patch("/api/routers/{router_id}")
 def patch_router(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     return update_row("routers", router_id, allowed_fields(payload, ROUTER_FIELDS))
+
+
+@app.delete("/api/routers/{router_id}")
+def delete_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("update router_channel_bindings set status = 'disabled', updated_at = now() where router_id = %s", (router_id,))
+            cur.execute("update routers set status = 'disabled', updated_at = now() where id = %s returning *", (router_id,))
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="not_found")
+        conn.commit()
+    return row
 
 
 @app.post("/api/routers/{router_id}/bind-channel")
@@ -3809,6 +3827,22 @@ def unassign_vpn_config(config_id: str, _: dict[str, Any] = Depends(require_user
     return {"status": "ok"}
 
 
+@app.delete("/api/vpn-configs/{config_id}")
+def delete_vpn_config(config_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("update internet_channels set assigned_vpn_config_id = null, updated_at = now() where assigned_vpn_config_id = %s", (config_id,))
+            cur.execute(
+                "update vpn_configs set assigned_internet_channel_id = null, status = 'disabled', updated_at = now() where id = %s returning *",
+                (config_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="not_found")
+        conn.commit()
+    return row
+
+
 @app.post("/api/vpn-configs/{config_id}/reveal")
 def reveal_vpn_config(request: Request, config_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, str]:
     row = query_one("select connection_url_secret_id, connection_url_masked from vpn_configs where id = %s", (config_id,))
@@ -4001,6 +4035,16 @@ def assign_access_profile(request: Request, config_id: str, payload: dict[str, A
     return assign_vpn_config(request, config_id, payload, user)
 
 
+@app.patch("/api/access-profiles/{config_id}")
+def patch_access_profile(config_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return patch_vpn_config(config_id, payload, user)
+
+
+@app.delete("/api/access-profiles/{config_id}")
+def delete_access_profile(config_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return delete_vpn_config(config_id, user)
+
+
 @app.get("/api/providers/accounts")
 def list_provider_accounts(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return list_stealthsurf_accounts(user)
@@ -4009,6 +4053,16 @@ def list_provider_accounts(user: dict[str, Any] = Depends(require_user)) -> list
 @app.post("/api/providers/accounts")
 def create_provider_account(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     return create_stealthsurf_account(request, payload, user)
+
+
+@app.patch("/api/providers/accounts/{account_id}")
+def patch_provider_account(account_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return patch_stealthsurf_account(account_id, payload, user)
+
+
+@app.delete("/api/providers/accounts/{account_id}")
+def delete_provider_account(account_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return delete_stealthsurf_account(account_id, user)
 
 
 @app.post("/api/providers/accounts/{account_id}/test")
@@ -4029,6 +4083,16 @@ def list_provider_locations(user: dict[str, Any] = Depends(require_user)) -> lis
 @app.get("/api/devices")
 def list_devices(user: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return list_routers(user)
+
+
+@app.patch("/api/devices/{router_id}")
+def patch_device(router_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return patch_router(router_id, payload, user)
+
+
+@app.delete("/api/devices/{router_id}")
+def delete_device(router_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return delete_router(router_id, user)
 
 
 @app.get("/api/devices/{router_id}/apply-readiness")
@@ -4069,6 +4133,16 @@ def list_neutral_channels(user: dict[str, Any] = Depends(require_user)) -> list[
 @app.post("/api/channels")
 def create_neutral_channel(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     return create_channel(request, payload, user)
+
+
+@app.patch("/api/channels/{channel_id}")
+def patch_neutral_channel(channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return patch_channel(channel_id, payload, user)
+
+
+@app.delete("/api/channels/{channel_id}")
+def delete_neutral_channel(channel_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return delete_channel(channel_id, user)
 
 
 @app.post("/api/channels/{channel_id}/assign-access-profile")

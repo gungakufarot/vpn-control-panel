@@ -54,7 +54,7 @@ const navItems = [
   ['incidents', 'Инциденты'],
   ['backups', 'Резервные копии'],
   ['logs', 'Журнал'],
-  ['settings', 'Настройки'],
+  ['settings', 'ЛК админа'],
 ];
 
 async function api(path, options = {}) {
@@ -160,10 +160,50 @@ function Badge({ children, tone = 'neutral' }) {
 }
 
 function statusTone(status) {
-  if (['ok', 'ready', 'active', 'success', 'success_verified', 'healthcheck_success', 'failed_rolled_back', 'completed', 'resolved'].includes(status)) return 'ok';
-  if (['error', 'failed', 'rollback_failed', profileFailedState, 'profile_path_failed', 'wan_down', 'backend_unreachable', 'mixed_listener_missing', 'offline', 'open'].includes(status)) return 'danger';
-  if (['warning', 'acknowledged', 'ignored', 'queued', 'running'].includes(status)) return 'warn';
+  if (['ok', 'ready', 'active', 'success', 'success_verified', 'healthcheck_success', 'failed_rolled_back', 'completed', 'resolved', deviceReadyState].includes(status)) return 'ok';
+  if (['error', 'failed', 'rollback_failed', profileFailedState, 'profile_path_failed', 'wan_down', 'backend_unreachable', 'mixed_listener_missing', 'offline', 'blocked', 'disabled', 'open'].includes(status)) return 'danger';
+  if (['warning', 'acknowledged', 'ignored', 'queued', 'running', 'paused', 'waiting_config'].includes(status)) return 'warn';
   return 'neutral';
+}
+
+const statusLabels = {
+  active: 'активен',
+  blocked: 'заблокирован',
+  disabled: 'удалён',
+  paused: 'пауза',
+  offline: 'нет связи',
+  waiting_config: 'ожидает конфигурацию',
+  [deviceReadyState]: 'готово',
+  success_verified: 'успешно проверено',
+  healthcheck_success: 'проверка успешна',
+};
+
+function displayStatus(status) {
+  return statusLabels[status] || neutralText(status) || 'unknown';
+}
+
+function StatusBadge({ status }) {
+  return <Badge tone={statusTone(status)}>{displayStatus(status)}</Badge>;
+}
+
+function routerEffectiveStatus(router) {
+  return router?.effective_status || router?.status || router?.[fields.serviceStatus] || 'unknown';
+}
+
+function formatAge(timestamp) {
+  if (!timestamp) return 'нет';
+  const parsed = Date.parse(timestamp);
+  if (!Number.isFinite(parsed)) return timestamp;
+  const seconds = Math.max(0, Math.floor((Date.now() - parsed) / 1000));
+  if (seconds < 60) return `${seconds} сек назад`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} мин назад`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} ч назад`;
+  return `${Math.floor(seconds / 86400)} дн назад`;
+}
+
+function stopClick(event, action) {
+  event.stopPropagation();
+  action();
 }
 
 function decisionMessage(decision) {
@@ -287,8 +327,8 @@ function ResetPasswordPage() {
 function Dashboard({ backupStatus, channels, routers, profiles, incidents, onNavigate }) {
   const channelsOk = channels.filter((channel) => ['active', 'ok'].includes(channel.status)).length;
   const channelsError = channels.filter((channel) => ['error', 'offline', 'disabled'].includes(channel.status)).length;
-  const onlineRouters = routers.filter((router) => ['online', 'active', 'waiting_config', deviceReadyState].includes(router.status)).length;
-  const offlineRouters = routers.filter((router) => ['offline', 'error'].includes(router.status)).length;
+  const onlineRouters = routers.filter((router) => ['online', 'active', 'waiting_config', deviceReadyState].includes(routerEffectiveStatus(router))).length;
+  const offlineRouters = routers.filter((router) => ['offline', 'error', 'disabled'].includes(routerEffectiveStatus(router))).length;
   const attentionProfiles = profiles.filter((profile) => profile.synced_external_change || ['expired', 'error'].includes(profile.status)).length;
   const openIncidents = incidents.filter((incident) => incident.status === 'open').length;
   const lastBackup = backupStatus?.last_snapshot_id || backupStatus?.last_backup?.status || backupStatus?.status || 'нет';
@@ -327,6 +367,7 @@ function Dashboard({ backupStatus, channels, routers, profiles, incidents, onNav
 
 function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
   const [form, setForm] = useState({ name: '', type: 'unknown', status: 'active', phone: '', telegram: '', email: '', notes: '' });
+  const [message, setMessage] = useState('');
 
   async function create(event) {
     event.preventDefault();
@@ -335,21 +376,45 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
     reload();
   }
 
+  async function updateClient(client, updates, label = 'Клиент обновлён') {
+    await api(`/api/clients/${client.id}`, { method: 'PATCH', body: JSON.stringify(updates) });
+    setMessage(label);
+    reload();
+  }
+
+  async function editClient(client) {
+    const name = window.prompt('Имя клиента', client.name || '');
+    if (name === null) return;
+    const status = window.prompt('Статус: active, paused, blocked', client.status || 'active');
+    if (status === null) return;
+    await updateClient(client, { name, status });
+  }
+
+  async function removeClient(client) {
+    if (!window.confirm(`Удалить клиента из активного списка?\n${client.name}`)) return;
+    await api(`/api/clients/${client.id}`, { method: 'DELETE' });
+    setMessage('Клиент заблокирован');
+    reload();
+  }
+
   return (
-    <section className="split">
-      <form className="panel form" onSubmit={create}>
-        <h2>Новый клиент</h2>
-        <Field label="Имя" value={form.name} onChange={(name) => setForm({ ...form, name })} />
-        <SelectField label="Тип" value={form.type} onChange={(type) => setForm({ ...form, type })} options={[{ value: 'person', label: 'person' }, { value: 'organization', label: 'organization' }, { value: 'unknown', label: 'unknown' }]} />
-        <Field label="Телефон" value={form.phone} onChange={(phone) => setForm({ ...form, phone })} />
-        <Field label="Telegram" value={form.telegram} onChange={(telegram) => setForm({ ...form, telegram })} />
-        <Field label="Email" value={form.email} onChange={(email) => setForm({ ...form, email })} />
-        <button>Создать</button>
-      </form>
+    <section className="stack compact-page">
+      {message && <article className="panel notice"><strong>{message}</strong></article>}
+      <details className="panel compact-create" open={clients.length === 0}>
+        <summary>Новый клиент</summary>
+        <form className="form horizontal dense-form" onSubmit={create}>
+          <Field label="Имя" value={form.name} onChange={(name) => setForm({ ...form, name })} />
+          <SelectField label="Тип" value={form.type} onChange={(type) => setForm({ ...form, type })} options={[{ value: 'person', label: 'person' }, { value: 'organization', label: 'organization' }, { value: 'unknown', label: 'unknown' }]} />
+          <Field label="Телефон" value={form.phone} onChange={(phone) => setForm({ ...form, phone })} />
+          <Field label="Telegram" value={form.telegram} onChange={(telegram) => setForm({ ...form, telegram })} />
+          <Field label="Email" value={form.email} onChange={(email) => setForm({ ...form, email })} />
+          <button>Создать</button>
+        </form>
+      </details>
       <article className="panel table-panel">
         <h2>Клиенты</h2>
-        <table><thead><tr><th>Имя</th><th>Статус</th><th>Объекты</th><th>Каналы</th><th>Устройства</th></tr></thead><tbody>
-          {clients.map((client) => <tr key={client.id}><td>{client.name}</td><td><Badge tone="ok">{client.status}</Badge></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td></tr>)}
+        <table className="compact-table"><thead><tr><th>Имя</th><th>Контакты</th><th>Статус</th><th>Объекты</th><th>Каналы</th><th>Устройства</th><th>Действия</th></tr></thead><tbody>
+          {clients.map((client) => <tr key={client.id}><td><strong>{client.name}</strong><br /><small>{client.type}</small></td><td><small>{client.phone || 'тел. нет'}<br />{client.telegram || 'tg нет'}<br />{client.email || 'email нет'}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={() => editClient(client)}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused'} onClick={() => updateClient(client, { status: 'paused' }, 'Клиент на паузе')}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={() => updateClient(client, { status: 'active' }, 'Клиент активен')}>Возобновить</button><button className="small danger" onClick={() => removeClient(client)}>Удалить</button></td></tr>)}
         </tbody></table>
       </article>
       <article className="panel wide hierarchy-panel">
@@ -392,6 +457,7 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
 
 function SitesPage({ clients, sites, reload }) {
   const [form, setForm] = useState({ client_id: '', name: '', type: 'home', city: '', address_note: '', status: 'active' });
+  const [message, setMessage] = useState('');
 
   async function create(event) {
     event.preventDefault();
@@ -400,18 +466,44 @@ function SitesPage({ clients, sites, reload }) {
     reload();
   }
 
+  async function updateSite(site, updates, label = 'Объект обновлён') {
+    await api(`/api/sites/${site.id}`, { method: 'PATCH', body: JSON.stringify(updates) });
+    setMessage(label);
+    reload();
+  }
+
+  async function editSite(site) {
+    const name = window.prompt('Название объекта', site.name || '');
+    if (name === null) return;
+    const city = window.prompt('Город', site.city || '');
+    if (city === null) return;
+    const status = window.prompt('Статус: active, paused, disabled', site.status || 'active');
+    if (status === null) return;
+    await updateSite(site, { name, city, status });
+  }
+
+  async function removeSite(site) {
+    if (!window.confirm(`Удалить объект из активного списка?\n${site.name}`)) return;
+    await api(`/api/sites/${site.id}`, { method: 'DELETE' });
+    setMessage('Объект выключен');
+    reload();
+  }
+
   return (
-    <section className="split">
-      <form className="panel form" onSubmit={create}>
-        <h2>Новый объект</h2>
-        <SelectField label="Клиент" value={form.client_id} onChange={(client_id) => setForm({ ...form, client_id })} options={clients} />
-        <Field label="Название" value={form.name} onChange={(name) => setForm({ ...form, name })} />
-        <SelectField label="Тип" value={form.type} onChange={(type) => setForm({ ...form, type })} options={['home', 'office', 'branch', 'warehouse', 'other'].map((value) => ({ value, label: value }))} />
-        <Field label="Город" value={form.city} onChange={(city) => setForm({ ...form, city })} />
-        <Field label="Адрес/заметка" value={form.address_note} onChange={(address_note) => setForm({ ...form, address_note })} />
-        <button disabled={!form.client_id}>Создать</button>
-      </form>
-      <TablePanel title="Объекты" headers={['Название', 'Клиент', 'Тип', 'Город', 'Статус']} rows={sites.map((site) => [site.name, site.client_name, site.type, site.city, <Badge key={site.id}>{site.status}</Badge>])} />
+    <section className="stack compact-page">
+      {message && <article className="panel notice"><strong>{message}</strong></article>}
+      <details className="panel compact-create" open={sites.length === 0}>
+        <summary>Новый объект</summary>
+        <form className="form horizontal dense-form" onSubmit={create}>
+          <SelectField label="Клиент" value={form.client_id} onChange={(client_id) => setForm({ ...form, client_id })} options={clients} />
+          <Field label="Название" value={form.name} onChange={(name) => setForm({ ...form, name })} />
+          <SelectField label="Тип" value={form.type} onChange={(type) => setForm({ ...form, type })} options={['home', 'office', 'branch', 'warehouse', 'other'].map((value) => ({ value, label: value }))} />
+          <Field label="Город" value={form.city} onChange={(city) => setForm({ ...form, city })} />
+          <Field label="Адрес/заметка" value={form.address_note} onChange={(address_note) => setForm({ ...form, address_note })} />
+          <button disabled={!form.client_id}>Создать</button>
+        </form>
+      </details>
+      <article className="panel table-panel"><h2>Объекты</h2><table className="compact-table"><thead><tr><th>Название</th><th>Клиент</th><th>Тип</th><th>Город</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{sites.map((site) => <tr key={site.id}><td><strong>{site.name}</strong><br /><small>{site.address_note || ''}</small></td><td>{site.client_name}</td><td>{site.type}</td><td>{site.city || 'нет'}</td><td><StatusBadge status={site.status} /></td><td className="row-actions"><button className="small" onClick={() => editSite(site)}>Редактировать</button><button className="small secondary" disabled={site.status === 'paused'} onClick={() => updateSite(site, { status: 'paused' }, 'Объект на паузе')}>Пауза</button><button className="small secondary" disabled={site.status === 'active'} onClick={() => updateSite(site, { status: 'active' }, 'Объект активен')}>Возобновить</button><button className="small danger" onClick={() => removeSite(site)}>Удалить</button></td></tr>)}</tbody></table></article>
     </section>
   );
 }
@@ -516,7 +608,7 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
 
   return (
     <article className="panel detail-panel">
-      <div className="detail-header"><div><p className="eyebrow">Канал</p><h2>{channel.code}</h2></div><Badge tone={statusTone(channel.status)}>{channel.status}</Badge></div>
+      <div className="detail-header"><div><p className="eyebrow">Канал</p><h2>{channel.code}</h2></div><StatusBadge status={channel.status} /></div>
       <div className="detail-grid">
         <div><span>Клиент</span><strong>{channel.client_name || 'не указан'}</strong></div>
         <div><span>Объект</span><strong>{channel.site_name || 'не указан'}</strong></div>
@@ -539,7 +631,7 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         {readiness.length > 0 && <small className="muted">Недоступно: {disabledReason}</small>}
       </div>
       <div className="mini-columns">
-        <div><h3>Устройства</h3>{channelRouters.map((router) => <p key={router.id}>{router.name || router.hostname} <Badge tone={statusTone(router.status)}>{router.status}</Badge></p>)}</div>
+        <div><h3>Устройства</h3>{channelRouters.map((router) => <p key={router.id}>{router.name || router.hostname} <StatusBadge status={routerEffectiveStatus(router)} /></p>)}</div>
         <div><h3>Инциденты</h3>{channelIncidents.slice(0, 5).map((incident) => <p key={incident.id}>{incident.title} <Badge tone={statusTone(incident.status)}>{incident.status}</Badge></p>)}{channelIncidents.length === 0 && <p className="muted">Нет инцидентов</p>}</div>
       </div>
       <section className="automation-card">
@@ -604,6 +696,29 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
     reload();
   }
 
+  async function updateChannel(channel, updates, label = 'Канал обновлён') {
+    await api(`/api/channels/${channel.id}`, { method: 'PATCH', body: JSON.stringify(updates) });
+    setMessage(label);
+    reload();
+  }
+
+  async function editChannel(channel) {
+    const code = window.prompt('Код канала', channel.code || '');
+    if (code === null) return;
+    const provider_name = window.prompt('Поставщик', channel.provider_name || '');
+    if (provider_name === null) return;
+    const status = window.prompt('Статус: active, paused, disabled, error', channel.status || 'active');
+    if (status === null) return;
+    await updateChannel(channel, { code, provider_name, status });
+  }
+
+  async function removeChannel(channel) {
+    if (!window.confirm(`Удалить канал из активного списка?\n${channel.code}`)) return;
+    await api(`/api/channels/${channel.id}`, { method: 'DELETE' });
+    setMessage('Канал выключен');
+    reload();
+  }
+
   async function assign(channelId, configId) {
     await api(`/api/channels/${channelId}/assign-access-profile`, { method: 'POST', body: JSON.stringify({ access_profile_id: configId }) });
     reload();
@@ -623,25 +738,28 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
   }
 
   return (
-    <section className="stack">
+    <section className="stack compact-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
-      <form className="panel form horizontal" onSubmit={create}>
-        <h2>Новый канал</h2>
-        <SelectField label="Клиент" value={form.client_id} onChange={(client_id) => setForm({ ...form, client_id })} options={clients} />
-        <SelectField label="Объект" value={form.site_id} onChange={(site_id) => setForm({ ...form, site_id })} options={sites.filter((site) => !form.client_id || site.client_id === form.client_id)} />
-        <Field label="Code" value={form.code} onChange={(code) => setForm({ ...form, code })} placeholder="home-wan1" />
-        <Field label="Поставщик" value={form.provider_name} onChange={(provider_name) => setForm({ ...form, provider_name })} />
-        <Field label="Метка линии" value={form.wan_label} onChange={(wan_label) => setForm({ ...form, wan_label })} />
-        <button>Создать</button>
-      </form>
+      <details className="panel compact-create" open={channels.length === 0}>
+        <summary>Новый канал</summary>
+        <form className="form horizontal dense-form" onSubmit={create}>
+          <SelectField label="Клиент" value={form.client_id} onChange={(client_id) => setForm({ ...form, client_id })} options={clients} />
+          <SelectField label="Объект" value={form.site_id} onChange={(site_id) => setForm({ ...form, site_id })} options={sites.filter((site) => !form.client_id || site.client_id === form.client_id)} />
+          <Field label="Code" value={form.code} onChange={(code) => setForm({ ...form, code })} placeholder="home-wan1" />
+          <Field label="Поставщик" value={form.provider_name} onChange={(provider_name) => setForm({ ...form, provider_name })} />
+          <Field label="Метка линии" value={form.wan_label} onChange={(wan_label) => setForm({ ...form, wan_label })} />
+          <button>Создать</button>
+        </form>
+      </details>
       <article className="panel table-panel">
         <h2>Каналы</h2>
-        <table><thead><tr><th>Код</th><th>Клиент</th><th>Объект</th><th>Поставщик</th><th>Внешний IP</th><th>Профиль доступа</th><th>Устройства</th><th>Статус</th><th>Назначить</th></tr></thead><tbody>
+        <table className="compact-table"><thead><tr><th>Код</th><th>Клиент</th><th>Объект</th><th>Поставщик</th><th>Внешний IP</th><th>Профиль доступа</th><th>Устр.</th><th>Статус</th><th>Назначить</th><th>Действия</th></tr></thead><tbody>
           {visibleChannels.map((channel) => (
             <tr key={channel.id} onClick={() => setSelectedChannelId(channel.id)} className={selectedChannel?.id === channel.id ? 'selected-row' : ''}>
               <td>{channel.code}</td><td>{channel.client_name}</td><td>{channel.site_name}</td><td>{channel.provider_name}</td><td>{channel.current_external_ip}</td>
-              <td>{channel[fields.channelProfileTitle] || <Badge tone="warn">не назначен</Badge>}</td><td>{channel.routers_count}</td><td><Badge>{channel.status}</Badge></td>
-              <td><select defaultValue="" onChange={(event) => event.target.value && assign(channel.id, event.target.value)}><option value="">Назначить</option>{profiles.filter((config) => !config.assigned_internet_channel_id || config.assigned_internet_channel_id === channel.id).map((config) => <option key={config.id} value={config.id}>{config.title}</option>)}</select></td>
+              <td>{channel[fields.channelProfileTitle] || <Badge tone="warn">не назначен</Badge>}</td><td>{channel.routers_count}</td><td><StatusBadge status={channel.status} /></td>
+              <td><select defaultValue="" onClick={(event) => event.stopPropagation()} onChange={(event) => event.target.value && assign(channel.id, event.target.value)}><option value="">Назначить</option>{profiles.filter((config) => !config.assigned_internet_channel_id || config.assigned_internet_channel_id === channel.id).map((config) => <option key={config.id} value={config.id}>{config.title}</option>)}</select></td>
+              <td className="row-actions"><button className="small" onClick={(event) => stopClick(event, () => editChannel(channel))}>Редактировать</button><button className="small secondary" disabled={channel.status === 'paused'} onClick={(event) => stopClick(event, () => updateChannel(channel, { status: 'paused' }, 'Канал на паузе'))}>Пауза</button><button className="small secondary" disabled={channel.status === 'active'} onClick={(event) => stopClick(event, () => updateChannel(channel, { status: 'active' }, 'Канал активен'))}>Возобновить</button><button className="small danger" onClick={(event) => stopClick(event, () => removeChannel(channel))}>Удалить</button></td>
             </tr>
           ))}
         </tbody></table>
@@ -657,7 +775,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
               <td>{router[fields.assignedProfileTitle] || <Badge tone="warn">не назначен</Badge>}</td>
               <td>{router.applied_config_version || 'нет'}</td>
               <td>{router.assigned_config_version || 'нет'}</td>
-              <td><Badge tone={['success_verified', linkVerifiedState, 'healthcheck_success'].includes(router.last_healthcheck_status) ? 'ok' : 'warn'}>{router.last_healthcheck_status || 'нет'}</Badge></td>
+              <td><StatusBadge status={routerEffectiveStatus(router)} /><br /><small>{formatAge(router.last_seen_at)}</small></td>
               <td><Badge tone={['success_verified', linkVerifiedState].includes(router.last_apply_status) ? 'ok' : 'warn'}>{router.last_apply_status || 'нет'}</Badge></td>
             </tr>
           ))}
@@ -669,7 +787,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
 
 function routerApplyReasons(router, backupStatus) {
   const reasons = [];
-  if (router.status !== deviceReadyState) reasons.push('device_status_not_ready');
+  if (routerEffectiveStatus(router) !== deviceReadyState) reasons.push('device_status_not_ready');
   if (router[fields.serviceStatus] !== deviceReadyState) reasons.push('service_status_not_ready');
   if (router[fields.serviceField] !== legacyText(legacy.deviceService, '.main.', legacy.linkRole, '_string')) reasons.push('profile_field_not_confirmed');
   if (Number(router[fields.linkPort] || 0) !== 2080) reasons.push('profile_port_not_confirmed');
@@ -710,10 +828,10 @@ function DeviceDetail({ router, tasks, incidents }) {
   const lastDecision = router.watchdog_last_decision && Object.keys(router.watchdog_last_decision).length ? router.watchdog_last_decision : lastIncident?.dry_run_decision;
   return (
     <article className="panel detail-panel">
-      <div className="detail-header"><div><p className="eyebrow">Устройство</p><h2>{router.name || router.hostname}</h2></div><Badge tone={statusTone(router.status)}>{router.status}</Badge></div>
+      <div className="detail-header"><div><p className="eyebrow">Устройство</p><h2>{router.name || router.hostname}</h2></div><StatusBadge status={routerEffectiveStatus(router)} /></div>
       <div className="detail-grid">
-        <div><span>Статус</span><strong>{neutralText(router.status || router[fields.serviceStatus] || 'unknown')}</strong></div>
-        <div><span>Последняя связь</span><strong>{router.last_seen_at || 'нет'}</strong></div>
+        <div><span>Статус</span><strong>{displayStatus(routerEffectiveStatus(router))}</strong></div>
+        <div><span>Последняя связь</span><strong>{formatAge(router.last_seen_at)}</strong></div>
         <div><span>Текущий внешний IP</span><strong>{router.direct_ip || router.current_external_ip || 'неизвестно'}</strong></div>
         <div><span>Последняя команда</span><strong>{neutralText(deviceTasks[0]?.result_status || deviceTasks[0]?.status || router.last_apply_status || 'нет')}</strong></div>
         <div><span>Последняя проверка</span><strong>{neutralText(router.last_healthcheck_status || 'нет')}</strong></div>
@@ -746,8 +864,9 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
   const [selectedRouterId, setSelectedRouterId] = useState('');
 
   const visibleRouters = routers.filter((router) => {
-    if (filter?.status === 'online') return ['online', 'active', 'waiting_config', deviceReadyState].includes(router.status);
-    if (filter?.status === 'offline') return ['offline', 'error'].includes(router.status);
+    const effective = routerEffectiveStatus(router);
+    if (filter?.status === 'online') return ['online', 'active', 'waiting_config', deviceReadyState].includes(effective);
+    if (filter?.status === 'offline') return ['offline', 'error', 'disabled'].includes(effective);
     return true;
   });
   const selectedRouter = routers.find((router) => router.id === selectedRouterId) || visibleRouters[0];
@@ -756,6 +875,27 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
     setMessage('');
     const data = await api(path, { method: 'POST', body: JSON.stringify(body) });
     setMessage(`Задача создана: ${neutralText(data.command_type || data.task?.command_type || 'готово')}`);
+    reload();
+  }
+
+  async function updateRouter(router, updates, label = 'Устройство обновлено') {
+    await api(`/api/devices/${router.id}`, { method: 'PATCH', body: JSON.stringify(updates) });
+    setMessage(label);
+    reload();
+  }
+
+  async function editRouter(router) {
+    const name = window.prompt('Название устройства', router.name || router.hostname || '');
+    if (name === null) return;
+    const status = window.prompt('Статус: active, paused, disabled, waiting_config', router.status || 'active');
+    if (status === null) return;
+    await updateRouter(router, { name, status });
+  }
+
+  async function removeRouter(router) {
+    if (!window.confirm(`Удалить устройство из активного списка?\n${router.name || router.hostname}`)) return;
+    await api(`/api/devices/${router.id}`, { method: 'DELETE' });
+    setMessage('Устройство выключено');
     reload();
   }
 
@@ -784,36 +924,40 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
   }
 
   return (
-    <section className="stack">
+    <section className="stack compact-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
       <article className="panel"><button onClick={createMockDevice}>Создать тестовое устройство</button></article>
       <article className="panel table-panel">
         <h2>Устройства</h2>
-        <table><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Последняя связь</th><th>Внешний IP</th><th>Проверка</th><th>Задача</th><th>Backup</th><th>Профиль</th><th>Действия</th></tr></thead><tbody>
+        <table className="compact-table"><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Последняя связь</th><th>Внешний IP</th><th>Проверка</th><th>Задача</th><th>Профиль</th><th>Действия</th></tr></thead><tbody>
           {visibleRouters.map((router) => {
             const reasons = routerApplyReasons(router, backupStatus);
             const disabled = reasons.length > 0;
+            const effectiveStatus = routerEffectiveStatus(router);
             return (
               <tr key={router.id} onClick={() => setSelectedRouterId(router.id)} className={selectedRouter?.id === router.id ? 'selected-row' : ''}>
                 <td>{router.name || router.hostname}<br /><small>{router.model}</small></td>
                 <td>{router.internet_channel_code || <Badge tone="warn">не назначен</Badge>}</td>
-                <td><Badge tone={statusTone(router.status)}>{router.status || router[fields.serviceStatus]}</Badge></td>
-                <td>{router.last_seen_at || 'нет'}</td>
+                <td><StatusBadge status={effectiveStatus} /><br /><small>БД: {displayStatus(router.status || 'unknown')}</small></td>
+                <td>{formatAge(router.last_seen_at)}<br /><small>{router.last_seen_at || ''}</small></td>
                 <td>{router.direct_ip || router.current_external_ip}</td>
                 <td>{neutralText(router.last_healthcheck_status || 'нет')}<br /><small>{router.last_healthcheck_at || ''}</small></td>
                 <td>{neutralText(router.last_apply_status || 'нет')}<br /><small>версия {router.applied_config_version || 'нет'}</small></td>
-                <td><small>{router.last_backup_path || 'нет'}</small></td>
                 <td>{router[fields.assignedProfileTitle] || <Badge tone="warn">не назначен</Badge>}<br /><small>{neutralText(router[fields.assignedProfileMask] || '')}</small></td>
                 <td>
-                  <button className="small" onClick={() => action(router, `/api/devices/${router.id}/commands/run-healthcheck`)}>Проверить связь</button>
-                  <button className="small" onClick={() => action(router, `/api/devices/${router.id}/commands/audit`)}>Диагностика</button>
-                  <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={() => action(router, `/api/devices/${router.id}/commands/rollback-test`)}>Тест rollback</button>
-                  <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={() => pushConfig(router)}>Отправить профиль</button>
-                  {router.is_mock && <button className="small" onClick={() => mockAction(router, 'health/success')}>Симулировать норму</button>}
-                  {router.is_mock && <button className="small" onClick={() => mockAction(router, 'health/fail')}>Симулировать ошибку связи</button>}
-                  {router.is_mock && <button className="small" onClick={() => mockAction(router, 'apply/success')}>Симулировать успешную отправку профиля</button>}
-                  {router.is_mock && <button className="small" onClick={() => mockAction(router, 'rollback/success')}>Симулировать rollback</button>}
-                  {router.is_mock && <button className="small" onClick={() => mockAction(router, 'incident/link-down')}>Симулировать инцидент</button>}
+                  <button className="small" onClick={(event) => stopClick(event, () => editRouter(router))}>Редактировать</button>
+                  <button className="small secondary" disabled={router.status === 'paused'} onClick={(event) => stopClick(event, () => updateRouter(router, { status: 'paused' }, 'Устройство на паузе'))}>Пауза</button>
+                  <button className="small secondary" disabled={router.status === 'active'} onClick={(event) => stopClick(event, () => updateRouter(router, { status: 'active' }, 'Устройство активно'))}>Возобновить</button>
+                  <button className="small danger" onClick={(event) => stopClick(event, () => removeRouter(router))}>Удалить</button>
+                  <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/run-healthcheck`))}>Проверить связь</button>
+                  <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/audit`))}>Диагностика</button>
+                  <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/rollback-test`))}>Тест rollback</button>
+                  <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => pushConfig(router))}>Отправить профиль</button>
+                  {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'health/success'))}>Симулировать норму</button>}
+                  {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'health/fail'))}>Симулировать ошибку связи</button>}
+                  {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'apply/success'))}>Симулировать успешную отправку профиля</button>}
+                  {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'rollback/success'))}>Симулировать rollback</button>}
+                  {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'incident/link-down'))}>Симулировать инцидент</button>}
                   {disabled && <small className="muted">Недоступно: {reasons.map(reasonText).join(', ')}</small>}
                 </td>
               </tr>
@@ -841,23 +985,40 @@ function ProvidersPage({ clients, accounts, reload }) {
     setResult(neutralText(JSON.stringify(data)));
     reload();
   }
+  async function editAccount(account) {
+    const label = window.prompt('Название поставщика', account.label || '');
+    if (label === null) return;
+    const api_base_url = window.prompt('Адрес API', account.api_base_url || '');
+    if (api_base_url === null) return;
+    await api(`/api/providers/accounts/${account.id}`, { method: 'PATCH', body: JSON.stringify({ label, api_base_url }) });
+    setResult('Поставщик обновлён');
+    reload();
+  }
+  async function removeAccount(account) {
+    if (!window.confirm(`Отключить поставщика?\n${account.label}`)) return;
+    await api(`/api/providers/accounts/${account.id}`, { method: 'DELETE' });
+    setResult('Поставщик отключён');
+    reload();
+  }
 
   return (
-    <section className="split">
-      <form className="panel form" onSubmit={create}>
-        <h2>Добавить поставщика</h2>
-        <Field label="Название" value={form.label} onChange={(label) => setForm({ ...form, label })} />
-        <SelectField label="Тип владельца" value={form.owner_type} onChange={(owner_type) => setForm({ ...form, owner_type })} options={[{ value: 'my_account', label: 'my_account' }, { value: 'client_account', label: 'client_account' }]} />
-        <SelectField label="Клиент" value={form.owner_client_id} onChange={(owner_client_id) => setForm({ ...form, owner_client_id })} options={clients} placeholder="Без клиента" />
-        <Field label="Адрес API" value={form.api_base_url} onChange={(api_base_url) => setForm({ ...form, api_base_url })} />
-        <Field label="Ключ API" value={form.api_key} onChange={(api_key) => setForm({ ...form, api_key })} type="password" />
-        <button>Сохранить</button>
-        {result && <pre>{result}</pre>}
-      </form>
+    <section className="stack compact-page">
+      {result && <article className="panel notice"><strong>{result}</strong></article>}
+      <details className="panel compact-create" open={accounts.length === 0}>
+        <summary>Добавить поставщика</summary>
+        <form className="form horizontal dense-form" onSubmit={create}>
+          <Field label="Название" value={form.label} onChange={(label) => setForm({ ...form, label })} />
+          <SelectField label="Тип владельца" value={form.owner_type} onChange={(owner_type) => setForm({ ...form, owner_type })} options={[{ value: 'my_account', label: 'my_account' }, { value: 'client_account', label: 'client_account' }]} />
+          <SelectField label="Клиент" value={form.owner_client_id} onChange={(owner_client_id) => setForm({ ...form, owner_client_id })} options={clients} placeholder="Без клиента" />
+          <Field label="Адрес API" value={form.api_base_url} onChange={(api_base_url) => setForm({ ...form, api_base_url })} />
+          <Field label="Ключ API" value={form.api_key} onChange={(api_key) => setForm({ ...form, api_key })} type="password" />
+          <button>Сохранить</button>
+        </form>
+      </details>
       <article className="panel table-panel">
         <h2>Поставщики</h2>
         <table><thead><tr><th>Название</th><th>Владелец</th><th>Статус</th><th>Последняя синхронизация</th><th>Ключ</th><th>Действия</th></tr></thead><tbody>
-          {accounts.map((account) => <tr key={account.id}><td>{account.label}</td><td>{account.owner_type}</td><td><Badge tone={account.api_status === 'ok' ? 'ok' : account.api_status === 'error' ? 'danger' : 'neutral'}>{account.api_status}</Badge></td><td>{account.last_sync_at}</td><td>{account.api_key_masked}</td><td><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/test`)}>Проверить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/sync`)}>Синхронизировать</button></td></tr>)}
+          {accounts.map((account) => <tr key={account.id}><td>{account.label}</td><td>{account.owner_type}</td><td><StatusBadge status={account.api_status} /></td><td>{account.last_sync_at || 'нет'}</td><td>{account.api_key_masked}</td><td className="row-actions"><button className="small" onClick={() => editAccount(account)}>Редактировать</button><button className="small danger" onClick={() => removeAccount(account)}>Удалить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/test`)}>Проверить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/sync`)}>Синхронизировать</button></td></tr>)}
         </tbody></table>
       </article>
     </section>
@@ -877,6 +1038,24 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
     setManual({ title: '', protocol: 'profile', connection_url: '' });
     reload();
   }
+  async function updateProfile(profile, updates, label = 'Профиль обновлён') {
+    await api(`/api/access-profiles/${profile.id}`, { method: 'PATCH', body: JSON.stringify(updates) });
+    setMessage(label);
+    reload();
+  }
+  async function editProfile(profile) {
+    const title = window.prompt('Название профиля', profile.title || '');
+    if (title === null) return;
+    const status = window.prompt('Статус: free, assigned, paused, disabled', profile.status || 'free');
+    if (status === null) return;
+    await updateProfile(profile, { title, status });
+  }
+  async function removeProfile(profile) {
+    if (!window.confirm(`Отключить профиль и убрать назначение с каналов?\n${profile.title}`)) return;
+    await api(`/api/access-profiles/${profile.id}`, { method: 'DELETE' });
+    setMessage('Профиль отключён');
+    reload();
+  }
   async function refreshProfile(profile, mode) {
     const channel = channels.find((item) => item.id === profile.assigned_internet_channel_id || item[fields.channelProfileId] === profile.id);
     const devices = routers.filter((router) => router.internet_channel_id === channel?.id);
@@ -894,22 +1073,24 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
     reload();
   }
   return (
-    <section className="stack">
+    <section className="stack compact-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
-      <form className="panel form horizontal" onSubmit={createManual}>
-        <h2>Ручной профиль доступа</h2>
-        <Field label="Название" value={manual.title} onChange={(title) => setManual({ ...manual, title })} />
-        <Field label="Тип" value={manual.protocol} onChange={(protocol) => setManual({ ...manual, protocol })} />
-        <Field label="Ссылка профиля" value={manual.connection_url} onChange={(connection_url) => setManual({ ...manual, connection_url })} type="password" />
-        <button>Создать зашифрованный профиль</button>
-      </form>
+      <details className="panel compact-create" open={profiles.length === 0}>
+        <summary>Ручной профиль доступа</summary>
+        <form className="form horizontal dense-form" onSubmit={createManual}>
+          <Field label="Название" value={manual.title} onChange={(title) => setManual({ ...manual, title })} />
+          <Field label="Тип" value={manual.protocol} onChange={(protocol) => setManual({ ...manual, protocol })} />
+          <Field label="Ссылка профиля" value={manual.connection_url} onChange={(connection_url) => setManual({ ...manual, connection_url })} type="password" />
+          <button>Создать зашифрованный профиль</button>
+        </form>
+      </details>
       <article className="panel table-panel">
         <h2>Профили доступа</h2>
-        <table><thead><tr><th>Название</th><th>Источник</th><th>ID</th><th>Версия</th><th>Тип</th><th>Локация</th><th>Сервер</th><th>Срок</th><th>Последнее обновление</th><th>Канал</th><th>Статус</th><th>Ссылка</th><th>Внешнее изменение</th><th>Действия</th></tr></thead><tbody>
+        <table className="compact-table"><thead><tr><th>Название</th><th>Источник</th><th>Версия</th><th>Тип</th><th>Обновление</th><th>Канал</th><th>Статус</th><th>Ссылка</th><th>Действия</th></tr></thead><tbody>
           {visibleProfiles.map((config) => {
             const channel = channels.find((item) => item.id === config.assigned_internet_channel_id || item[fields.channelProfileId] === config.id);
             const devices = routers.filter((router) => router.internet_channel_id === channel?.id);
-            return <tr key={config.id}><td>{config.title}</td><td>{config.source_type}</td><td>{config[fields.providerProfileId]}</td><td>{config.config_version}</td><td>{config.protocol}</td><td>{config.location_id}</td><td>{config.server_id}</td><td>{config.expires_at}</td><td>{config.last_refreshed_at || config.last_synced_at || 'нет'}</td><td>{config.assigned_channel_code}</td><td><Badge tone={statusTone(config.status)}>{config.status}</Badge></td><td>{neutralText(config.connection_url_masked)}</td><td>{config.synced_external_change ? <Badge tone="warn">обновлён после отключения старой автоматизации</Badge> : <Badge>нет</Badge>}</td><td><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => refreshProfile(config, 'refresh_only')}>Обновить профиль</button><button className="small" disabled={!devices[0]} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button><button className="small" disabled title="будет доступно позже">Отправить всем</button></td></tr>;
+            return <tr key={config.id}><td><strong>{config.title}</strong><br /><small>{config[fields.providerProfileId] || ''}</small></td><td>{config.source_type}</td><td>{config.config_version}</td><td>{config.protocol}</td><td><small>{config.last_refreshed_at || config.last_synced_at || 'нет'}<br />{config.synced_external_change ? 'есть внешнее изменение' : ''}</small></td><td>{config.assigned_channel_code || 'не назначен'}</td><td><StatusBadge status={config.status} /></td><td>{neutralText(config.connection_url_masked)}</td><td className="row-actions"><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small secondary" disabled={config.status === 'paused'} onClick={() => updateProfile(config, { status: 'paused' }, 'Профиль на паузе')}>Пауза</button><button className="small secondary" disabled={config.status === 'assigned' || config.status === 'free'} onClick={() => updateProfile(config, { status: config.assigned_channel_code ? 'assigned' : 'free' }, 'Профиль активен')}>Возобновить</button><button className="small danger" onClick={() => removeProfile(config)}>Удалить</button><button className="small" onClick={() => refreshProfile(config, 'refresh_only')}>Обновить профиль</button><button className="small" disabled={!devices[0]} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button></td></tr>;
           })}
         </tbody></table>
       </article>
@@ -1014,7 +1195,8 @@ function SettingsPage({ status, user, reload }) {
     <section className="stack">
       {message && <article className="panel"><strong>{message}</strong></article>}
       <article className="panel readable">
-        <h2>Настройки безопасности</h2>
+        <h2>ЛК админа</h2>
+        <p className="muted">Здесь меняются пароль администратора и email. Подтверждение смены email зависит от SMTP.</p>
         <div className="status-row"><span>Текущий администратор</span><strong>{user.email}</strong></div>
         <div className="status-row"><span>SMTP не настроен</span><Badge tone={status?.smtp?.configured ? 'ok' : 'warn'}>{status?.smtp?.configured ? 'нет, настроен' : 'да'}</Badge></div>
         <div className="status-row"><span>Сброс по email недоступен</span><Badge tone={status?.smtp?.password_reset_email_available ? 'ok' : 'warn'}>{status?.smtp?.password_reset_email_available ? 'нет, доступен' : 'да'}</Badge></div>
@@ -1122,7 +1304,7 @@ function App() {
       <main className="content">
         <header className="topbar">
           <div><p className="eyebrow">EdgeLink Manager</p><h1>{navItems.find(([key]) => key === page)?.[1]}</h1></div>
-          <div className="userbox"><span>{user.email}</span><button className="small" onClick={() => loadAll().catch((err) => setError(err.message))}>Обновить</button><button className="small" onClick={logout}>Выйти</button></div>
+          <div className="userbox"><span>{user.email}</span><button className="small secondary" onClick={() => switchPage('settings')}>ЛК админа</button><button className="small" onClick={() => loadAll().catch((err) => setError(err.message))}>Обновить</button><button className="small" onClick={logout}>Выйти</button></div>
         </header>
         {error && <p className="error">{error}</p>}
         {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} onNavigate={navigateWithFilter} />}

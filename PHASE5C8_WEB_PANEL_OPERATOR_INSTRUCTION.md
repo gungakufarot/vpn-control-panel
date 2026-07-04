@@ -75,32 +75,35 @@ ssh root@185.244.163.242 'rm -f /root/edgelink-admin-temp-password.txt'
 ## Create A Client
 
 1. Open `Клиенты`.
-2. Fill `Имя`.
-3. Select `Тип`.
-4. Optionally fill phone, Telegram, and email.
-5. Click `Создать`.
+2. If the create form is collapsed, open `Новый клиент`.
+3. Fill `Имя`.
+4. Select `Тип`.
+5. Optionally fill phone, Telegram, and email.
+6. Click `Создать`.
 
 Success means the client appears in the `Клиенты` table.
 
 ## Create A Site/Object
 
 1. Open `Объекты`.
-2. Select the client.
-3. Fill `Название`.
-4. Select object type.
-5. Fill city and address/note if needed.
-6. Click `Создать`.
+2. If the create form is collapsed, open `Новый объект`.
+3. Select the client.
+4. Fill `Название`.
+5. Select object type.
+6. Fill city and address/note if needed.
+7. Click `Создать`.
 
 Success means the object appears in the `Объекты` table.
 
 ## Create A Channel
 
 1. Open `Каналы`.
-2. Select the client.
-3. Select the object.
-4. Fill `Code`, for example `lab-wan1`.
-5. Fill provider and line label if needed.
-6. Click `Создать`.
+2. If the create form is collapsed, open `Новый канал`.
+3. Select the client.
+4. Select the object.
+5. Fill `Code`, for example `lab-wan1`.
+6. Fill provider and line label if needed.
+7. Click `Создать`.
 
 Success means the channel appears in the `Каналы` table.
 
@@ -132,10 +135,11 @@ Do not run the generated command on a production router unless explicitly approv
 ## Add A VPN/Profile URL
 
 1. Open `Профили доступа`.
-2. Fill `Название`.
-3. Keep or set `Тип`.
-4. Paste the profile URL into `Ссылка профиля`.
-5. Click `Создать зашифрованный профиль`.
+2. If the create form is collapsed, open `Ручной профиль доступа`.
+3. Fill `Название`.
+4. Keep or set `Тип`.
+5. Paste the profile URL into `Ссылка профиля`.
+6. Click `Создать зашифрованный профиль`.
 
 Success means the profile appears in the table with a masked URL. The raw URL should not be shown after saving.
 
@@ -154,6 +158,31 @@ Option B from `Профили доступа`:
 
 Success means the channel row shows the assigned profile.
 
+## Edit, Pause, Resume, Delete
+
+The main lists are compact and show row actions directly in the table.
+
+Available row actions:
+
+- `Редактировать`: quick edit for the most important fields.
+- `Пауза`: marks the row paused where supported.
+- `Возобновить`: returns the row to an active/free/assigned state where supported.
+- `Удалить`: safe soft-delete/status change, not destructive hard deletion.
+
+Visible actions are available for clients, objects, channels, devices, provider accounts, and access profiles. Deleted devices and profiles are disabled/unassigned so history stays available.
+
+## Admin Account
+
+Open `ЛК админа` from the sidebar or the top bar.
+
+Use it to:
+
+- Change the admin password.
+- Request admin email change.
+- Check whether SMTP/password reset is available.
+
+The requested 6-digit email-change confirmation flow is not implemented yet. Current email-change behavior depends on the existing SMTP confirmation path.
+
 ## Watch Router Status
 
 Open `Устройства`.
@@ -168,6 +197,12 @@ Useful fields:
 
 Success means the router is visible and `Последняя связь` updates.
 
+Status display notes:
+
+- If the router has not reported in more than 5 minutes, the panel shows `нет связи` even if the stored database status is still active.
+- `БД:` shows the raw stored status for comparison.
+- Manual apply/readiness uses the effective visible status, so stale/offline devices are not treated as ready.
+
 ## Manual Apply Button
 
 Open `Устройства` and use `Отправить профиль` only for the intended lab router after readiness checks pass.
@@ -175,6 +210,7 @@ Open `Устройства` and use `Отправить профиль` only for
 The button remains disabled when safety gates are not satisfied. Common blockers:
 
 - Router is not ready.
+- Router has stale `Последняя связь` and is shown as `нет связи`.
 - Channel is not assigned.
 - Profile is not assigned.
 - Encrypted URL is missing.

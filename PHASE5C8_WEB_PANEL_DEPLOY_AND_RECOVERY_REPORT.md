@@ -9,7 +9,8 @@
 - Backend deployed: `yes`
 - Nginx `/api/*` proxy fixed: `yes`
 - Production marker before recovery: `fbeb820`
-- Production marker update: after final commit/push.
+- Production marker after auth/password recovery: `856dbfb`
+- Compact UI/status recovery pass: locally validated; production deploy pending in this report revision.
 
 ## Pre-Deploy State
 
@@ -179,6 +180,34 @@ docker compose --project-directory /opt/vpn-control-panel -f /opt/vpn-control-pa
 
 The main UI readiness gap found during recovery was that the enrollment/setup-link page existed but was not reachable from the sidebar. Added sidebar navigation item `Подключение`.
 
+## Compact UI And Status Pass
+
+The follow-up UI pass addresses operator feedback after auth recovery:
+
+- Main tables are denser with narrower sidebar/content spacing.
+- Create forms for populated sections are collapsible under `Новый ...` / `Ручной профиль доступа`.
+- `ЛК админа` is visible from the sidebar and top bar.
+- Clients, objects, channels, devices, provider accounts, and access profiles show visible row actions.
+- Row actions include `Редактировать`, `Пауза`, `Возобновить`, and safe `Удалить` where supported.
+- Deletes are soft/status-based: clients become `blocked`; sites/channels/devices/profiles become `disabled`; access profiles are unassigned before disable.
+- Router/device list now shows an effective visible status and the raw DB status as `БД:`.
+- Routers with stale `last_seen_at` older than 5 minutes show `нет связи` / `offline` even if raw DB status is still active.
+- Router lists ignore disabled channel bindings when showing the primary assigned channel.
+- Frontend manual-apply readiness uses the same effective router status, so stale/offline devices are not presented as ready.
+
+Neutral API aliases added or completed for UI actions:
+
+- `PATCH /api/access-profiles/{config_id}`
+- `DELETE /api/access-profiles/{config_id}`
+- `PATCH /api/providers/accounts/{account_id}`
+- `DELETE /api/providers/accounts/{account_id}`
+- `PATCH /api/devices/{router_id}`
+- `DELETE /api/devices/{router_id}`
+- `PATCH /api/channels/{channel_id}`
+- `DELETE /api/channels/{channel_id}`
+
+Production deploy status for this compact/status pass: pending until final deploy verification is completed.
+
 ## Production Safety Readback
 
 Before deploy:
@@ -250,7 +279,20 @@ Backend targeted auth/password tests:
 6 passed, 1 warning
 ```
 
-Public export/secret scan to run before final commit:
+Compact UI/status local validation:
+
+```text
+npm run build -> PASS
+docker build apps/frontend -> PASS
+docker run frontend nginx -t -> PASS
+docker build apps/backend -> PASS
+python3 -m py_compile app/main.py -> PASS
+docker run backend python -m pytest -q -> 81 passed, 4 skipped, 6 warnings
+git diff --check -> PASS
+scripts/public-export.sh --dry-run -> secret_hits=0, scan_status=passed
+```
+
+Public export/secret scan:
 
 ```text
 scripts/public-export.sh --dry-run
