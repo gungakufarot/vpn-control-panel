@@ -597,6 +597,51 @@ def normalize_client_data(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def hard_delete_router_scope(cur: Any, where_sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    router_scope = f"select id from routers where {where_sql}"
+    cur.execute(f"delete from enrollment_tokens where router_id in ({router_scope})", params)
+    cur.execute(f"delete from commands where router_id in ({router_scope})", params)
+    cur.execute(f"delete from automation_locks where router_id in ({router_scope})", params)
+    cur.execute(f"delete from automation_counter_resets where router_id in ({router_scope})", params)
+    cur.execute(f"delete from automation_actions where router_id in ({router_scope})", params)
+    cur.execute(f"delete from automation_decisions where router_id in ({router_scope})", params)
+    cur.execute(f"delete from incidents where router_id in ({router_scope})", params)
+    cur.execute(f"delete from router_channel_bindings where router_id in ({router_scope})", params)
+    cur.execute(f"delete from routers where {where_sql} returning *", params)
+    return list(cur.fetchall())
+
+
+def hard_delete_channel_scope(cur: Any, where_sql: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+    channel_scope = f"select id from internet_channels where {where_sql}"
+    cur.execute(
+        f"update vpn_configs set assigned_internet_channel_id = null, "
+        f"status = case when status = 'assigned' then 'free' else status end, updated_at = now() "
+        f"where assigned_internet_channel_id in ({channel_scope})",
+        params,
+    )
+    cur.execute(f"delete from enrollment_tokens where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from commands where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from automation_locks where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from automation_counter_resets where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from automation_actions where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from automation_decisions where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from incidents where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from router_channel_bindings where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from channel_automation_policies where internet_channel_id in ({channel_scope})", params)
+    cur.execute(f"delete from internet_channels where {where_sql} returning *", params)
+    return list(cur.fetchall())
+
+
+def build_enrollment_command(token: str, install_mode: str, channel: str = "stable") -> str:
+    install_base_url = settings.install_base_url.rstrip("/")
+    public_api_url = settings.public_api_url.rstrip("/")
+    mode_flag = "--execute" if install_mode == "execute" else "--dry-run"
+    return (
+        f"wget -O /tmp/edgelink-install.sh {install_base_url}/openwrt.sh && "
+        f"sh /tmp/edgelink-install.sh --panel-url {public_api_url} --enrollment-token {token} --channel {channel} {mode_flag}"
+    )
+
+
 def create_secret(secret_type: str, raw_value: str) -> dict[str, Any]:
     encrypted = encrypt_secret(raw_value)
     masked = mask_secret(raw_value)
@@ -2490,6 +2535,107 @@ def create_client(request: Request, payload: dict[str, Any] = Body(...), user: d
     return row
 
 
+@app.post("/api/clients/onboarding")
+def create_client_onboarding(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    client_payload = payload.get("client") if isinstance(payload.get("client"), dict) else payload
+    site_payload = payload.get("site") if isinstance(payload.get("site"), dict) else {}
+    channel_payload = payload.get("channel") if isinstance(payload.get("channel"), dict) else {}
+    router_payload = payload.get("router") if isinstance(payload.get("router"), dict) else {}
+    client_data = normalize_client_data(allowed_fields(client_payload, CLIENT_FIELDS))
+    if not client_data.get("name"):
+        raise HTTPException(status_code=400, detail="name_required")
+    site_name = str(site_payload.get("name") or site_payload.get("address_note") or "Основной объект").strip()
+    router_name = str(router_payload.get("name") or router_payload.get("router_name") or "OpenWrt").strip()
+    if not site_name:
+        raise HTTPException(status_code=400, detail="site_name_required")
+    if not router_name:
+        raise HTTPException(status_code=400, detail="router_name_required")
+    client_data.setdefault("status", "waiting_config")
+    site_data = allowed_fields(site_payload, SITE_FIELDS - {"client_id"})
+    site_data["name"] = site_name
+    site_data.setdefault("type", "office")
+    site_data.setdefault("status", "active")
+    channel_data = allowed_fields(channel_payload, CHANNEL_FIELDS - {"client_id", "site_id"})
+    if not channel_data.get("code"):
+        channel_data["code"] = f"wan-{py_secrets.token_hex(3)}"
+    channel_data.setdefault("label", channel_data["code"])
+    channel_data.setdefault("name", channel_data.get("label") or channel_data["code"])
+    channel_data.setdefault("status", "active")
+    router_data = allowed_fields(router_payload, ROUTER_FIELDS - {"client_id", "site_id"})
+    router_data["name"] = router_name
+    router_data.setdefault("status", "waiting_config")
+    router_data.setdefault("podkop_status", "unknown")
+    install_mode = payload.get("install_mode") or "execute"
+    if install_mode not in {"dry_run", "execute"}:
+        raise HTTPException(status_code=400, detail="invalid_install_mode")
+    token = py_secrets.token_urlsafe(32)
+    expires_at = now_utc() + timedelta(minutes=15)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            client_columns = list(client_data.keys())
+            cur.execute(
+                f"insert into clients({', '.join(client_columns)}) values ({', '.join(['%s'] * len(client_columns))}) returning *",
+                [client_data[column] for column in client_columns],
+            )
+            client = cur.fetchone()
+            if not client:
+                raise HTTPException(status_code=500, detail="client_create_failed")
+            contacts: list[dict[str, Any]] = []
+            for contact in normalize_client_contacts(client_payload.get("contacts")):
+                cur.execute(
+                    "insert into client_contacts(client_id, label, value, sort_order) values (%s, %s, %s, %s) returning *",
+                    (client["id"], contact["label"], contact["value"], contact["sort_order"]),
+                )
+                contact_row = cur.fetchone()
+                if contact_row:
+                    contacts.append(contact_row)
+            site_data["client_id"] = client["id"]
+            site_columns = list(site_data.keys())
+            cur.execute(
+                f"insert into sites({', '.join(site_columns)}) values ({', '.join(['%s'] * len(site_columns))}) returning *",
+                [site_data[column] for column in site_columns],
+            )
+            site = cur.fetchone()
+            if not site:
+                raise HTTPException(status_code=500, detail="site_create_failed")
+            channel_data["client_id"] = client["id"]
+            channel_data["site_id"] = site["id"]
+            channel_columns = list(channel_data.keys())
+            cur.execute(
+                f"insert into internet_channels({', '.join(channel_columns)}) values ({', '.join(['%s'] * len(channel_columns))}) returning *",
+                [channel_data[column] for column in channel_columns],
+            )
+            channel = cur.fetchone()
+            if not channel:
+                raise HTTPException(status_code=500, detail="channel_create_failed")
+            router_data["client_id"] = client["id"]
+            router_data["site_id"] = site["id"]
+            router_columns = list(router_data.keys())
+            cur.execute(
+                f"insert into routers({', '.join(router_columns)}) values ({', '.join(['%s'] * len(router_columns))}) returning *",
+                [router_data[column] for column in router_columns],
+            )
+            router = cur.fetchone()
+            if not router:
+                raise HTTPException(status_code=500, detail="router_create_failed")
+            cur.execute(
+                "insert into router_channel_bindings(router_id, internet_channel_id, is_primary, priority, status) values (%s, %s, true, 100, 'active')",
+                (router["id"], channel["id"]),
+            )
+            cur.execute(
+                "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, router_id, router_name, status, expires_at, max_uses, used_count, created_by, notes) "
+                "values (%s, %s, %s, %s, %s, %s, 'pending', %s, 1, 0, %s, %s) returning *",
+                (hash_token(token), client["id"], site["id"], channel["id"], router["id"], router["name"], expires_at, str(user["id"]), payload.get("notes")),
+            )
+            token_row = cur.fetchone()
+        conn.commit()
+    client["contacts"] = contacts
+    command = build_enrollment_command(token, install_mode, str(payload.get("installer_channel") or "stable"))
+    audit_log("client_onboarding_created", "client", str(client["id"]), {"site_id": str(site["id"]), "channel_id": str(channel["id"]), "router_id": str(router["id"]), "setup_link_id": str(token_row["id"] if token_row else "")}, str(user["id"]), request.client.host if request.client else None)
+    public_token = {key: value for key, value in (token_row or {}).items() if key != "token_hash"}
+    return {"client": client, "site": site, "channel": channel, "router": router, "setup_link": {**public_token, "token_shown_once": True, "command": command, "install_mode": install_mode}}
+
+
 @app.get("/api/clients/{client_id}")
 def get_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     row = query_one("select * from clients where id = %s", (client_id,))
@@ -2517,31 +2663,15 @@ def delete_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> 
             cur.execute("select * from clients where id = %s", (client_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="not_found")
+            hard_delete_router_scope(cur, "client_id = %s or site_id in (select id from sites where client_id = %s)", (client_id, client_id))
+            hard_delete_channel_scope(cur, "client_id = %s or site_id in (select id from sites where client_id = %s)", (client_id, client_id))
             cur.execute(
-                "update enrollment_tokens set status = 'revoked' where client_id = %s "
-                "or site_id in (select id from sites where client_id = %s) "
-                "or internet_channel_id in (select id from internet_channels where client_id = %s or site_id in (select id from sites where client_id = %s))",
-                (client_id, client_id, client_id, client_id),
-            )
-            cur.execute(
-                "update router_channel_bindings set status = 'disabled', updated_at = now() where router_id in (select id from routers where client_id = %s) "
-                "or internet_channel_id in (select id from internet_channels where client_id = %s or site_id in (select id from sites where client_id = %s))",
-                (client_id, client_id, client_id),
-            )
-            cur.execute(
-                "update vpn_configs set assigned_internet_channel_id = null, status = case when status = 'assigned' then 'free' else status end, updated_at = now() "
-                "where assigned_internet_channel_id in (select id from internet_channels where client_id = %s or site_id in (select id from sites where client_id = %s))",
+                "delete from enrollment_tokens where client_id = %s or site_id in (select id from sites where client_id = %s)",
                 (client_id, client_id),
             )
-            cur.execute(
-                "update internet_channels set assigned_vpn_config_id = null, status = 'disabled', updated_at = now() "
-                "where client_id = %s or site_id in (select id from sites where client_id = %s)",
-                (client_id, client_id),
-            )
-            cur.execute("update routers set status = 'disabled', updated_at = now() where client_id = %s", (client_id,))
-            cur.execute("update sites set status = 'disabled', updated_at = now() where client_id = %s", (client_id,))
-            cur.execute("update stealthsurf_accounts set api_status = 'disabled', updated_at = now() where owner_client_id = %s", (client_id,))
-            cur.execute("update clients set status = 'disabled', updated_at = now() where id = %s returning *", (client_id,))
+            cur.execute("update stealthsurf_accounts set owner_client_id = null, updated_at = now() where owner_client_id = %s", (client_id,))
+            cur.execute("delete from sites where client_id = %s", (client_id,))
+            cur.execute("delete from clients where id = %s returning *", (client_id,))
             row = cur.fetchone()
         conn.commit()
     return row
@@ -2590,20 +2720,10 @@ def delete_site(site_id: str, _: dict[str, Any] = Depends(require_user)) -> dict
             cur.execute("select * from sites where id = %s", (site_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="not_found")
-            cur.execute("update enrollment_tokens set status = 'revoked' where site_id = %s or internet_channel_id in (select id from internet_channels where site_id = %s)", (site_id, site_id))
-            cur.execute(
-                "update router_channel_bindings set status = 'disabled', updated_at = now() where router_id in (select id from routers where site_id = %s) "
-                "or internet_channel_id in (select id from internet_channels where site_id = %s)",
-                (site_id, site_id),
-            )
-            cur.execute(
-                "update vpn_configs set assigned_internet_channel_id = null, status = case when status = 'assigned' then 'free' else status end, updated_at = now() "
-                "where assigned_internet_channel_id in (select id from internet_channels where site_id = %s)",
-                (site_id,),
-            )
-            cur.execute("update internet_channels set assigned_vpn_config_id = null, status = 'disabled', updated_at = now() where site_id = %s", (site_id,))
-            cur.execute("update routers set status = 'disabled', updated_at = now() where site_id = %s", (site_id,))
-            cur.execute("update sites set status = 'disabled', updated_at = now() where id = %s returning *", (site_id,))
+            hard_delete_router_scope(cur, "site_id = %s", (site_id,))
+            hard_delete_channel_scope(cur, "site_id = %s", (site_id,))
+            cur.execute("delete from enrollment_tokens where site_id = %s", (site_id,))
+            cur.execute("delete from sites where id = %s returning *", (site_id,))
             row = cur.fetchone()
         conn.commit()
     return row
@@ -2637,6 +2757,15 @@ def list_channels(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, A
 @app.post("/api/internet-channels")
 def create_channel(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     data = allowed_fields(payload, CHANNEL_FIELDS)
+    if data.get("site_id"):
+        site = query_one("select id, client_id from sites where id = %s", (data["site_id"],))
+        if not site:
+            raise HTTPException(status_code=404, detail="site_not_found")
+        if data.get("client_id") and str(data["client_id"]) != str(site["client_id"]):
+            raise HTTPException(status_code=400, detail="site_client_mismatch")
+        data["client_id"] = site["client_id"]
+    elif not data.get("client_id"):
+        raise HTTPException(status_code=400, detail="client_id_required")
     if not data.get("code"):
         data["code"] = f"wan-{py_secrets.token_hex(3)}"
     if not data.get("label"):
@@ -2657,7 +2786,7 @@ def get_channel(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> d
 
 @app.patch("/api/internet-channels/{channel_id}")
 def patch_channel(channel_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("internet_channels", channel_id, allowed_fields(payload, CHANNEL_FIELDS))
+    return update_row("internet_channels", channel_id, allowed_fields(payload, CHANNEL_FIELDS - {"client_id", "site_id"}))
 
 
 @app.delete("/api/internet-channels/{channel_id}")
@@ -2667,15 +2796,11 @@ def delete_channel(channel_id: str, _: dict[str, Any] = Depends(require_user)) -
             cur.execute("select * from internet_channels where id = %s", (channel_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="not_found")
-            cur.execute("update enrollment_tokens set status = 'revoked' where internet_channel_id = %s", (channel_id,))
-            cur.execute("update router_channel_bindings set status = 'disabled', updated_at = now() where internet_channel_id = %s", (channel_id,))
-            cur.execute(
-                "update vpn_configs set assigned_internet_channel_id = null, status = case when status = 'assigned' then 'free' else status end, updated_at = now() where assigned_internet_channel_id = %s",
-                (channel_id,),
-            )
-            cur.execute("update internet_channels set assigned_vpn_config_id = null, status = 'disabled', updated_at = now() where id = %s returning *", (channel_id,))
-            row = cur.fetchone()
+            rows = hard_delete_channel_scope(cur, "id = %s", (channel_id,))
+            row = rows[0] if rows else None
         conn.commit()
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
     return row
 
 
@@ -2863,21 +2988,59 @@ def get_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dic
 
 @app.patch("/api/routers/{router_id}")
 def patch_router(router_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("routers", router_id, allowed_fields(payload, ROUTER_FIELDS))
+    return update_row("routers", router_id, allowed_fields(payload, ROUTER_FIELDS - {"client_id", "site_id"}))
 
 
 @app.delete("/api/routers/{router_id}")
 def delete_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("update enrollment_tokens set status = 'revoked' where router_id = %s", (router_id,))
-            cur.execute("update router_channel_bindings set status = 'disabled', updated_at = now() where router_id = %s", (router_id,))
-            cur.execute("update routers set status = 'disabled', updated_at = now() where id = %s returning *", (router_id,))
-            row = cur.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="not_found")
+            rows = hard_delete_router_scope(cur, "id = %s", (router_id,))
+            row = rows[0] if rows else None
         conn.commit()
+    if not row:
+        raise HTTPException(status_code=404, detail="not_found")
     return row
+
+
+@app.post("/api/routers/{router_id}/setup-link")
+def create_router_setup_link(request: Request, router_id: str, payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    router = query_one(
+        "select r.id, r.client_id, r.site_id, r.name, r.hostname, rcb.internet_channel_id "
+        "from routers r left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
+        "where r.id = %s order by rcb.priority asc limit 1",
+        (router_id,),
+    )
+    if not router:
+        raise HTTPException(status_code=404, detail="router_not_found")
+    body = {
+        **payload,
+        "router_id": router_id,
+        "client_id": payload.get("client_id") or router.get("client_id"),
+        "site_id": payload.get("site_id") or router.get("site_id"),
+        "internet_channel_id": payload.get("internet_channel_id") or router.get("internet_channel_id"),
+        "router_name": payload.get("router_name") or router.get("name") or router.get("hostname"),
+        "expires_in_minutes": payload.get("expires_in_minutes") or 15,
+        "install_mode": payload.get("install_mode") or "execute",
+    }
+    return create_enrollment_token(request, body, user)
+
+
+@app.get("/api/routers/{router_id}/setup-link/status")
+def router_setup_link_status(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    router = query_one("select id, status, last_seen_at from routers where id = %s", (router_id,))
+    if not router:
+        raise HTTPException(status_code=404, detail="router_not_found")
+    token = query_one(
+        "select id, status, expires_at, used_at, created_at from enrollment_tokens where router_id = %s order by created_at desc limit 1",
+        (router_id,),
+    )
+    return {"router": router, "setup_link": token, "connected": bool(router.get("last_seen_at")) and router.get("status") not in {"new", "waiting_config"}}
+
+
+@app.post("/api/routers/{router_id}/setup-link/refresh")
+def refresh_router_setup_link(request: Request, router_id: str, payload: dict[str, Any] = Body(default={}), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return create_router_setup_link(request, router_id, {**payload, "expires_in_minutes": payload.get("expires_in_minutes") or 15}, user)
 
 
 @app.post("/api/routers/{router_id}/bind-channel")
@@ -3080,24 +3243,28 @@ def router_next_command(request: Request) -> PlainTextResponse:
 @app.post("/api/enrollment-tokens")
 def create_enrollment_token(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     token = py_secrets.token_urlsafe(32)
-    expires_at = now_utc() + timedelta(hours=int(payload.get("expires_in_hours") or 24))
+    if payload.get("expires_in_minutes"):
+        expires_at = now_utc() + timedelta(minutes=max(1, int(payload.get("expires_in_minutes") or 15)))
+    else:
+        expires_at = now_utc() + timedelta(hours=float(payload.get("expires_in_hours") or 24))
     router_name = payload.get("router_name") or payload.get("router_display_name") or payload.get("name")
     channel = payload.get("channel") or "stable"
     install_mode = payload.get("install_mode") or "dry_run"
     if install_mode not in {"dry_run", "execute"}:
         raise HTTPException(status_code=400, detail="invalid_install_mode")
+    router_id = payload.get("router_id")
+    if router_id:
+        router = query_one("select id, client_id, site_id, name from routers where id = %s", (router_id,))
+        if not router:
+            raise HTTPException(status_code=404, detail="router_not_found")
+        execute("update enrollment_tokens set status = 'revoked' where router_id = %s and status in ('pending', 'active')", (router_id,))
+        router_name = router_name or router.get("name")
     row = execute_one(
-        "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, router_name, status, expires_at, max_uses, used_count, created_by, notes) "
-        "values (%s, %s, %s, %s, %s, 'pending', %s, 1, 0, %s, %s) returning *",
-        (hash_token(token), payload.get("client_id"), payload.get("site_id"), payload.get("internet_channel_id"), router_name, expires_at, str(user["id"]), payload.get("notes")),
+        "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, router_id, router_name, status, expires_at, max_uses, used_count, created_by, notes) "
+        "values (%s, %s, %s, %s, %s, %s, 'pending', %s, 1, 0, %s, %s) returning *",
+        (hash_token(token), payload.get("client_id"), payload.get("site_id"), payload.get("internet_channel_id"), router_id, router_name, expires_at, str(user["id"]), payload.get("notes")),
     )
-    install_base_url = settings.install_base_url.rstrip("/")
-    public_api_url = settings.public_api_url.rstrip("/")
-    mode_flag = "--execute" if install_mode == "execute" else "--dry-run"
-    command = (
-        f"wget -O /tmp/edgelink-install.sh {install_base_url}/openwrt.sh && "
-        f"sh /tmp/edgelink-install.sh --panel-url {public_api_url} --enrollment-token {token} --channel {channel} {mode_flag}"
-    )
+    command = build_enrollment_command(token, install_mode, channel)
     audit_log(
         "enrollment_token_created",
         "enrollment_token",
@@ -3279,7 +3446,20 @@ async def router_enroll(request: Request) -> dict[str, Any]:
         "current_wan_interface": payload.get("wan_interface"),
         "last_seen_at": now_utc(),
     }
-    router = insert_row("routers", {k: v for k, v in data.items() if v is not None})
+    if token_row.get("router_id"):
+        update_data = {k: v for k, v in data.items() if v is not None}
+        columns = list(update_data.keys())
+        assignments = ", ".join([f"{column} = %s" for column in columns])
+        router = execute_one(
+            f"update routers set {assignments}, updated_at = now() where id = %s returning *",
+            [update_data[column] for column in columns] + [token_row["router_id"]],
+        )
+        if not router:
+            record_enrollment_failure(token)
+            audit_log("router_enrollment_rejected", "enrollment_token", str(token_row["id"]), {"reason": "router_not_found"})
+            raise HTTPException(status_code=404, detail="router_not_found")
+    else:
+        router = insert_row("routers", {k: v for k, v in data.items() if v is not None})
     if token_row.get("internet_channel_id"):
         execute(
             "insert into router_channel_bindings(router_id, internet_channel_id, wan_interface, is_primary, priority, status) "

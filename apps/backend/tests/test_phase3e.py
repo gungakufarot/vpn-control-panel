@@ -46,6 +46,38 @@ def test_secret_masking_for_access_url():
     assert "example-secret" not in masked
 
 
+def test_hard_delete_helpers_use_delete_not_soft_status():
+    class Cursor:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, sql, params=()):
+            self.statements.append(sql.lower())
+
+        def fetchall(self):
+            return [{"id": "00000000-0000-0000-0000-000000000001"}]
+
+    cursor = Cursor()
+    main.hard_delete_router_scope(cursor, "id = %s", ("00000000-0000-0000-0000-000000000001",))
+    main.hard_delete_channel_scope(cursor, "id = %s", ("00000000-0000-0000-0000-000000000002",))
+    sql = " ".join(cursor.statements)
+    assert "delete from routers" in sql
+    assert "delete from internet_channels" in sql
+    assert "update routers set status" not in sql
+    assert "update internet_channels set assigned_vpn_config_id = null, status = 'disabled'" not in sql
+
+
+def test_build_enrollment_command_is_single_openwrt_line(monkeypatch):
+    monkeypatch.setattr(main.settings, "install_base_url", "https://install.example")
+    monkeypatch.setattr(main.settings, "public_api_url", "https://api.example")
+    command = main.build_enrollment_command("token-value", "execute", "stable")
+    assert "\n" not in command
+    assert command.startswith("wget -O /tmp/edgelink-install.sh https://install.example/openwrt.sh && sh /tmp/edgelink-install.sh")
+    assert "--panel-url https://api.example" in command
+    assert "--enrollment-token token-value" in command
+    assert "--execute" in command
+
+
 def test_password_policy():
     assert "min_length_8" in validate_password_strength("Aa!")
     assert "need_special_character" in validate_password_strength("Password1")
