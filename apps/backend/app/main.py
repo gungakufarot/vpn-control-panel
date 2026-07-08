@@ -3066,7 +3066,9 @@ def list_enrollment_tokens(_: dict[str, Any] = Depends(require_user)) -> list[di
 
 @app.delete("/api/enrollment-tokens/{token_id}")
 def revoke_enrollment_token(token_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
-    execute("update enrollment_tokens set status = 'revoked' where id = %s", (token_id,))
+    row = execute_one("update enrollment_tokens set status = 'revoked' where id = %s returning id", (token_id,))
+    if not row:
+        raise HTTPException(status_code=404, detail="setup_link_not_found")
     return {"status": "ok"}
 
 
@@ -4562,6 +4564,11 @@ def create_setup_link(request: Request, payload: dict[str, Any] = Body(...), use
     return create_enrollment_token(request, payload, user)
 
 
+@app.delete("/api/setup-links/{token_id}")
+def delete_setup_link(token_id: str, user: dict[str, Any] = Depends(require_user)) -> dict[str, str]:
+    return revoke_enrollment_token(token_id, user)
+
+
 @app.get("/api/tasks")
 def list_tasks(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     return query_all(
@@ -4570,8 +4577,27 @@ def list_tasks(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]
         "left join routers r on r.id = cmd.router_id "
         "left join internet_channels ic on ic.id = cmd.internet_channel_id "
         "left join clients c on c.id = ic.client_id "
+        "where cmd.deleted_at is null "
         "order by cmd.created_at desc limit 200"
     )
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(request: Request, task_id: str, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    current = query_one("select id, status from commands where id = %s and deleted_at is null", (task_id,))
+    if not current:
+        raise HTTPException(status_code=404, detail="task_not_found")
+    if current["status"] == "queued":
+        row = execute_one(
+            "update commands set status = 'cancelled', result_status = 'cancelled_by_user', "
+            "error_message = coalesce(error_message, 'cancelled_by_user'), finished_at = coalesce(finished_at, now()), "
+            "completed_at = coalesce(completed_at, now()), deleted_at = now(), updated_at = now() where id = %s returning *",
+            (task_id,),
+        )
+    else:
+        row = execute_one("update commands set deleted_at = now(), updated_at = now() where id = %s returning *", (task_id,))
+    audit_log("task_deleted", "command", task_id, {"previous_status": current["status"], "queued_cancelled": current["status"] == "queued"}, str(user["id"]), request.client.host if request.client else None)
+    return row or {"status": "ok"}
 
 
 @app.get("/api/incidents")
