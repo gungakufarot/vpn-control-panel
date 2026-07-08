@@ -107,6 +107,10 @@ th { color: var(--muted); font-size: 0.78rem; text-transform: uppercase; letter-
 .badge.danger { color: var(--danger); border-color: rgba(255,107,107,0.4); }
 .status-row { display: flex; justify-content: space-between; gap: 18px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .alerts { display: flex; flex-wrap: wrap; gap: 10px; }
+.client-status-list { display: grid; gap: 10px; }
+.client-status-row { display: flex; justify-content: space-between; gap: 14px; align-items: flex-start; padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,0.04); }
+.client-status-row div { display: grid; gap: 4px; min-width: 0; }
+.client-status-row strong, .client-status-row small { overflow-wrap: anywhere; }
 .selected-row { background: rgba(115, 247, 200, 0.08); }
 .detail-panel { display: grid; gap: 16px; }
 .detail-header { display: flex; justify-content: space-between; gap: 16px; align-items: start; }

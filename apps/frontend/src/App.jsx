@@ -199,6 +199,10 @@ function isArchivedRouter(router) {
   return ['disabled', 'blocked'].includes(router?.status) || ['disabled', 'blocked'].includes(routerEffectiveStatus(router));
 }
 
+function isRouterOnline(router) {
+  return ['online', 'active', deviceReadyState].includes(routerEffectiveStatus(router));
+}
+
 function formatAge(timestamp) {
   if (!timestamp) return 'нет';
   const parsed = Date.parse(timestamp);
@@ -208,6 +212,13 @@ function formatAge(timestamp) {
   if (seconds < 3600) return `${Math.floor(seconds / 60)} мин назад`;
   if (seconds < 86400) return `${Math.floor(seconds / 3600)} ч назад`;
   return `${Math.floor(seconds / 86400)} дн назад`;
+}
+
+function formatDateTime(timestamp) {
+  if (!timestamp) return 'не было';
+  const parsed = Date.parse(timestamp);
+  if (!Number.isFinite(parsed)) return timestamp;
+  return new Date(parsed).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
 }
 
 function stopClick(event, action) {
@@ -337,41 +348,88 @@ function ResetPasswordPage() {
   );
 }
 
-function Dashboard({ backupStatus, channels, routers, profiles, incidents, onNavigate }) {
-  const channelsOk = channels.filter((channel) => ['active', 'ok'].includes(channel.status)).length;
-  const channelsError = channels.filter((channel) => ['error', 'offline', 'disabled'].includes(channel.status)).length;
-  const onlineRouters = routers.filter((router) => ['online', 'active', 'waiting_config', deviceReadyState].includes(routerEffectiveStatus(router))).length;
-  const offlineRouters = routers.filter((router) => ['offline', 'error', 'disabled'].includes(routerEffectiveStatus(router))).length;
+function Dashboard({ backupStatus, clients, channels, routers, profiles, incidents, onNavigate }) {
+  const activeClients = clients.filter((client) => !['blocked', 'disabled'].includes(client.status));
+  const clientSummaries = activeClients.map((client) => {
+    const clientRouters = routers.filter((router) => router.client_id === client.id && !isArchivedRouter(router));
+    const online = clientRouters.filter(isRouterOnline);
+    const offline = clientRouters.filter((router) => !isRouterOnline(router));
+    const lastOfflineSeen = offline.map((router) => router.last_seen_at).filter(Boolean).sort().at(-1);
+    let status = 'waiting';
+    if (clientRouters.length > 0 && online.length === clientRouters.length) status = 'online';
+    else if (online.length > 0 && offline.length > 0) status = 'partial';
+    else if (clientRouters.length > 0 && offline.length === clientRouters.length) status = offline.every((router) => !router.last_seen_at) ? 'waiting' : 'offline';
+    return { client, routers: clientRouters, online, offline, lastOfflineSeen, status };
+  });
+  const onlineClients = clientSummaries.filter((item) => item.status === 'online');
+  const offlineClients = clientSummaries.filter((item) => item.status === 'offline');
+  const partialClients = clientSummaries.filter((item) => item.status === 'partial');
+  const waitingClients = clientSummaries.filter((item) => item.status === 'waiting');
+  const offlineRouters = routers.filter((router) => !isArchivedRouter(router) && !isRouterOnline(router)).length;
   const attentionProfiles = profiles.filter((profile) => profile.synced_external_change || ['expired', 'error'].includes(profile.status)).length;
   const openIncidents = incidents.filter((incident) => incident.status === 'open').length;
-  const lastBackup = backupStatus?.last_snapshot_id || backupStatus?.last_backup?.status || backupStatus?.status || 'нет';
+
+  function clientStatusTone(status) {
+    if (status === 'online') return 'ok';
+    if (status === 'partial') return 'warn';
+    if (status === 'offline') return 'danger';
+    return 'neutral';
+  }
+
+  function clientStatusText(status) {
+    if (status === 'online') return 'онлайн';
+    if (status === 'partial') return 'частично онлайн';
+    if (status === 'offline') return 'оффлайн';
+    return 'ожидает подключения';
+  }
+
+  function ClientSummaryRow({ summary }) {
+    const offlineNames = summary.offline.map((router) => router.name || router.hostname || router.id).slice(0, 4).join(', ');
+    return (
+      <div className="client-status-row">
+        <div>
+          <strong>{summary.client.name}</strong>
+          <small>{summary.online.length} онлайн / {summary.offline.length} оффлайн / всего {summary.routers.length}</small>
+          {summary.offline.length > 0 && <small>Оффлайн: {offlineNames || 'нет данных'}</small>}
+          {summary.status !== 'online' && <small>Последняя связь оффлайн-роутера: {formatDateTime(summary.lastOfflineSeen)}</small>}
+        </div>
+        <Badge tone={clientStatusTone(summary.status)}>{clientStatusText(summary.status)}</Badge>
+      </div>
+    );
+  }
 
   return (
     <section className="page-grid">
-      <StatCard label="Каналы в норме" value={channelsOk} tone="ok" onClick={() => onNavigate('channels', { status: 'ok' })} />
-      <StatCard label="Каналы с ошибками" value={channelsError} tone={channelsError ? 'danger' : 'neutral'} onClick={() => onNavigate('channels', { status: 'error' })} />
-      <StatCard label="Устройства онлайн" value={onlineRouters} tone="ok" onClick={() => onNavigate('routers', { status: 'online' })} />
-      <StatCard label="Устройства без связи" value={offlineRouters} tone={offlineRouters ? 'danger' : 'neutral'} onClick={() => onNavigate('routers', { status: 'offline' })} />
-      <StatCard label="Профили требуют внимания" value={attentionProfiles} tone={attentionProfiles ? 'warn' : 'neutral'} onClick={() => onNavigate('profiles', { status: 'attention' })} />
-      <StatCard label="Последняя резервная копия" value={lastBackup} detail={backupStatus?.last_snapshot_time || ''} tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'} onClick={() => onNavigate('backups')} />
-      <StatCard label="Последние инциденты" value={openIncidents} tone={openIncidents ? 'danger' : 'neutral'} onClick={() => onNavigate('incidents', { status: 'open' })} />
+      <StatCard label="Общее кол-во клиентов" value={activeClients.length} detail={`ожидают подключения: ${waitingClients.length}`} tone="neutral" onClick={() => onNavigate('clients')} />
+      <StatCard label="Онлайн" value={onlineClients.length} detail="все роутеры на связи" tone="ok" onClick={() => onNavigate('clients')} />
+      <StatCard label="Оффлайн" value={offlineClients.length + waitingClients.length} detail={`без связи: ${offlineClients.length}, ждут: ${waitingClients.length}`} tone={offlineClients.length || waitingClients.length ? 'danger' : 'neutral'} onClick={() => onNavigate('routers', { status: 'offline' })} />
+      <StatCard label="Частично онлайн" value={partialClients.length} detail="часть роутеров без связи" tone={partialClients.length ? 'warn' : 'neutral'} onClick={() => onNavigate('clients')} />
+
+      <article className="panel wide">
+        <h2>Клиенты по связи</h2>
+        <div className="client-status-list">
+          {clientSummaries.map((summary) => <ClientSummaryRow key={summary.client.id} summary={summary} />)}
+          {clientSummaries.length === 0 && <p className="muted">Активных клиентов пока нет.</p>}
+        </div>
+      </article>
 
       <article className="panel wide">
         <h2>Системный статус</h2>
         <div className="status-row"><span>Последняя резервная копия</span><Badge tone={backupStatus?.status === 'ready' ? 'ok' : 'warn'}>{backupStatus?.last_snapshot_id || backupStatus?.status}</Badge></div>
         <div className="status-row"><span>Планировщик резервных копий</span><Badge tone={backupStatus?.daily_timer_enabled ? 'ok' : 'warn'}>{backupStatus?.daily_timer_enabled ? 'активен' : 'выключен'}</Badge></div>
         <div className="status-row"><span>Проверка восстановления</span><Badge tone={backupStatus?.restore_test_status === 'success' ? 'ok' : 'warn'}>{backupStatus?.restore_test_status || 'not_run'}</Badge></div>
+        <div className="status-row"><span>Профили требуют внимания</span><Badge tone={attentionProfiles ? 'warn' : 'ok'}>{attentionProfiles}</Badge></div>
+        <div className="status-row"><span>Открытые инциденты</span><Badge tone={openIncidents ? 'danger' : 'ok'}>{openIncidents}</Badge></div>
       </article>
 
       <article className="panel wide">
         <h2>Критические предупреждения</h2>
         <div className="alerts">
           {backupStatus?.status !== 'ready' && <Badge tone="warn">Резервные копии требуют проверки</Badge>}
-          {channelsError > 0 && <Badge tone="danger">Есть ошибки каналов</Badge>}
           {offlineRouters > 0 && <Badge tone="warn">Есть устройства без связи</Badge>}
           {attentionProfiles > 0 && <Badge tone="warn">Есть профили с изменениями</Badge>}
           {openIncidents > 0 && <Badge tone="danger">Есть открытые инциденты</Badge>}
-          {backupStatus?.status === 'ready' && channelsError === 0 && offlineRouters === 0 && attentionProfiles === 0 && openIncidents === 0 && <Badge tone="ok">Нет критических предупреждений</Badge>}
+          {backupStatus?.status === 'ready' && offlineRouters === 0 && attentionProfiles === 0 && openIncidents === 0 && <Badge tone="ok">Нет критических предупреждений</Badge>}
         </div>
       </article>
     </section>
@@ -1560,7 +1618,7 @@ function App() {
           </div>
         </header>
         {error && <p className="error">{error}</p>}
-        {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} onNavigate={navigateWithFilter} />}
+        {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} clients={data.clients} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} onNavigate={navigateWithFilter} />}
         {page === 'clients' && <ClientsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} reload={reloadClients} />}
         {page === 'sites' && <SitesPage clients={data.clients} sites={data.sites} reload={reloadSites} />}
         {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={reloadChannels} />}
