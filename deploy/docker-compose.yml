@@ -31,8 +31,6 @@ services:
     restart: unless-stopped
     env_file:
       - ./.env
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
@@ -63,8 +61,9 @@ services:
     command: ["python", "/app/project/scripts/telegram-relay.py"]
     volumes:
       - ./scripts:/app/project/scripts:ro
+      - ./runtime:/app/runtime
     healthcheck:
-      test: ["CMD", "python", "-c", "import os, urllib.request; host=os.environ.get('TELEGRAM_RELAY_BIND','127.0.0.1'); port=os.environ.get('TELEGRAM_RELAY_PORT','18765'); urllib.request.urlopen(f'http://{host}:{port}/health', timeout=5).read()"]
+      test: ["CMD", "python", "/app/project/scripts/telegram-relay.py", "--healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5

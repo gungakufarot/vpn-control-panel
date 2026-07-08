@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import sys
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from socketserver import ThreadingMixIn, UnixStreamServer
 
 
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -13,6 +17,12 @@ CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 RELAY_TOKEN = os.environ.get("TELEGRAM_RELAY_TOKEN", "")
 BIND = os.environ.get("TELEGRAM_RELAY_BIND", "127.0.0.1")
 PORT = int(os.environ.get("TELEGRAM_RELAY_PORT", "18765"))
+SOCKET_PATH = os.environ.get("TELEGRAM_RELAY_SOCKET", "")
+
+
+class ThreadingUnixHTTPServer(ThreadingMixIn, UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -69,5 +79,45 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200 if ok else 502, {"status": "sent" if ok else "telegram_send_failed"})
 
 
+def _healthcheck_socket(path: str) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(5)
+        client.connect(path)
+        client.sendall(b"GET /health HTTP/1.1\r\nHost: telegram-relay\r\nConnection: close\r\n\r\n")
+        status_line = client.recv(128).splitlines()[0]
+    if b" 200 " not in status_line:
+        raise SystemExit(1)
+
+
+def healthcheck() -> None:
+    if SOCKET_PATH:
+        _healthcheck_socket(SOCKET_PATH)
+        return
+    urllib.request.urlopen(f"http://{BIND}:{PORT}/health", timeout=5).read()
+
+
+def serve_socket(path: str) -> None:
+    socket_file = Path(path)
+    socket_file.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        socket_file.unlink()
+    except FileNotFoundError:
+        pass
+    server = ThreadingUnixHTTPServer(path, Handler)
+    os.chmod(path, 0o660)
+    try:
+        server.serve_forever()
+    finally:
+        try:
+            socket_file.unlink()
+        except FileNotFoundError:
+            pass
+
+
 if __name__ == "__main__":
-    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
+    if len(sys.argv) > 1 and sys.argv[1] == "--healthcheck":
+        healthcheck()
+    elif SOCKET_PATH:
+        serve_socket(SOCKET_PATH)
+    else:
+        ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()

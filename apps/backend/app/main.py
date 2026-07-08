@@ -64,6 +64,7 @@ class Settings(BaseSettings):
     telegram_chat_id: str = ""
     telegram_relay_url: str = ""
     telegram_relay_token: str = ""
+    telegram_relay_socket: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -651,18 +652,21 @@ def telegram_status() -> dict[str, Any]:
         "configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
         "bot_token_present": bool(settings.telegram_bot_token),
         "chat_id_present": bool(settings.telegram_chat_id),
-        "relay_configured": bool(settings.telegram_relay_url),
+        "relay_configured": bool(settings.telegram_relay_url or settings.telegram_relay_socket),
+        "relay_socket_configured": bool(settings.telegram_relay_socket),
     }
 
 
 def send_telegram_message(text: str) -> dict[str, Any]:
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
         raise HTTPException(status_code=400, detail="telegram_not_configured")
-    if settings.telegram_relay_url:
+    if settings.telegram_relay_url or settings.telegram_relay_socket:
+        relay_url = settings.telegram_relay_url or "http://telegram-relay/send"
         headers = {"X-Telegram-Relay-Token": settings.telegram_relay_token} if settings.telegram_relay_token else {}
         try:
-            with httpx.Client(timeout=20) as client:
-                response = client.post(settings.telegram_relay_url, headers=headers, json={"text": text})
+            transport = httpx.HTTPTransport(uds=settings.telegram_relay_socket) if settings.telegram_relay_socket else None
+            with httpx.Client(timeout=20, transport=transport) as client:
+                response = client.post(relay_url, headers=headers, json={"text": text})
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail="telegram_send_failed") from exc
         if response.status_code < 200 or response.status_code >= 300:
