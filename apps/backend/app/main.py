@@ -1066,7 +1066,7 @@ def get_router_apply_context(router_id: str) -> dict[str, Any]:
         "vc.config_version, vc.status vpn_config_status "
         "from routers r "
         "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
-        "left join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "left join internet_channels ic on ic.id = rcb.internet_channel_id and coalesce(ic.status, 'active') <> 'disabled' "
         "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
         "where r.id = %s",
         (router_id,),
@@ -2463,9 +2463,9 @@ def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: di
 def list_clients(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
     rows = query_all(
         "select c.*, "
-        "(select count(*) from sites s where s.client_id = c.id) sites_count, "
-        "(select count(*) from internet_channels ic where ic.client_id = c.id) internet_channels_count, "
-        "(select count(*) from routers r where r.client_id = c.id) routers_count "
+        "(select count(*) from sites s where s.client_id = c.id and coalesce(s.status, 'active') <> 'disabled') sites_count, "
+        "(select count(*) from internet_channels ic where ic.client_id = c.id and coalesce(ic.status, 'active') <> 'disabled') internet_channels_count, "
+        "(select count(*) from routers r where r.client_id = c.id and coalesce(r.status, 'active') not in ('disabled', 'blocked')) routers_count "
         "from clients c order by c.created_at desc"
     )
     grouped_contacts = contacts_by_client_id()
@@ -2512,7 +2512,39 @@ def patch_client(client_id: str, payload: dict[str, Any] = Body(...), _: dict[st
 
 @app.delete("/api/clients/{client_id}")
 def delete_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("clients", client_id, {"status": "disabled"})
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select * from clients where id = %s", (client_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="not_found")
+            cur.execute(
+                "update enrollment_tokens set status = 'revoked' where client_id = %s "
+                "or site_id in (select id from sites where client_id = %s) "
+                "or internet_channel_id in (select id from internet_channels where client_id = %s or site_id in (select id from sites where client_id = %s))",
+                (client_id, client_id, client_id, client_id),
+            )
+            cur.execute(
+                "update router_channel_bindings set status = 'disabled', updated_at = now() where router_id in (select id from routers where client_id = %s) "
+                "or internet_channel_id in (select id from internet_channels where client_id = %s or site_id in (select id from sites where client_id = %s))",
+                (client_id, client_id, client_id),
+            )
+            cur.execute(
+                "update vpn_configs set assigned_internet_channel_id = null, status = case when status = 'assigned' then 'free' else status end, updated_at = now() "
+                "where assigned_internet_channel_id in (select id from internet_channels where client_id = %s or site_id in (select id from sites where client_id = %s))",
+                (client_id, client_id),
+            )
+            cur.execute(
+                "update internet_channels set assigned_vpn_config_id = null, status = 'disabled', updated_at = now() "
+                "where client_id = %s or site_id in (select id from sites where client_id = %s)",
+                (client_id, client_id),
+            )
+            cur.execute("update routers set status = 'disabled', updated_at = now() where client_id = %s", (client_id,))
+            cur.execute("update sites set status = 'disabled', updated_at = now() where client_id = %s", (client_id,))
+            cur.execute("update stealthsurf_accounts set api_status = 'disabled', updated_at = now() where owner_client_id = %s", (client_id,))
+            cur.execute("update clients set status = 'disabled', updated_at = now() where id = %s returning *", (client_id,))
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 @app.get("/api/sites")
@@ -2553,7 +2585,28 @@ def patch_site(site_id: str, payload: dict[str, Any] = Body(...), _: dict[str, A
 
 @app.delete("/api/sites/{site_id}")
 def delete_site(site_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("sites", site_id, {"status": "disabled"})
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select * from sites where id = %s", (site_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="not_found")
+            cur.execute("update enrollment_tokens set status = 'revoked' where site_id = %s or internet_channel_id in (select id from internet_channels where site_id = %s)", (site_id, site_id))
+            cur.execute(
+                "update router_channel_bindings set status = 'disabled', updated_at = now() where router_id in (select id from routers where site_id = %s) "
+                "or internet_channel_id in (select id from internet_channels where site_id = %s)",
+                (site_id, site_id),
+            )
+            cur.execute(
+                "update vpn_configs set assigned_internet_channel_id = null, status = case when status = 'assigned' then 'free' else status end, updated_at = now() "
+                "where assigned_internet_channel_id in (select id from internet_channels where site_id = %s)",
+                (site_id,),
+            )
+            cur.execute("update internet_channels set assigned_vpn_config_id = null, status = 'disabled', updated_at = now() where site_id = %s", (site_id,))
+            cur.execute("update routers set status = 'disabled', updated_at = now() where site_id = %s", (site_id,))
+            cur.execute("update sites set status = 'disabled', updated_at = now() where id = %s returning *", (site_id,))
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 @app.get("/api/internet-channels")
@@ -2571,7 +2624,7 @@ def list_channels(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, A
         "cap.allowed_profile_ids automation_allowed_profile_ids, cap.active_enabled_at automation_active_enabled_at, cap.last_active_action_id automation_last_active_action_id, "
         "cap.last_active_state automation_last_active_state, cap.last_provider_refresh_result automation_last_provider_refresh_result, "
         "cap.last_push_result automation_last_push_result, cap.last_rollback_result automation_last_rollback_result, "
-        "(select count(*) from router_channel_bindings rcb where rcb.internet_channel_id = ic.id) routers_count "
+        "(select count(*) from router_channel_bindings rcb join routers r on r.id = rcb.router_id where rcb.internet_channel_id = ic.id and rcb.status = 'active' and coalesce(r.status, 'active') not in ('disabled', 'blocked')) routers_count "
         "from internet_channels ic "
         "left join clients c on c.id = ic.client_id "
         "left join sites s on s.id = ic.site_id "
@@ -2609,7 +2662,21 @@ def patch_channel(channel_id: str, payload: dict[str, Any] = Body(...), _: dict[
 
 @app.delete("/api/internet-channels/{channel_id}")
 def delete_channel(channel_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("internet_channels", channel_id, {"status": "disabled"})
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select * from internet_channels where id = %s", (channel_id,))
+            if not cur.fetchone():
+                raise HTTPException(status_code=404, detail="not_found")
+            cur.execute("update enrollment_tokens set status = 'revoked' where internet_channel_id = %s", (channel_id,))
+            cur.execute("update router_channel_bindings set status = 'disabled', updated_at = now() where internet_channel_id = %s", (channel_id,))
+            cur.execute(
+                "update vpn_configs set assigned_internet_channel_id = null, status = case when status = 'assigned' then 'free' else status end, updated_at = now() where assigned_internet_channel_id = %s",
+                (channel_id,),
+            )
+            cur.execute("update internet_channels set assigned_vpn_config_id = null, status = 'disabled', updated_at = now() where id = %s returning *", (channel_id,))
+            row = cur.fetchone()
+        conn.commit()
+    return row
 
 
 @app.get("/api/internet-channels/{channel_id}/routers")
@@ -2617,7 +2684,7 @@ def channel_routers(channel_id: str, _: dict[str, Any] = Depends(require_user)) 
     return query_all(
         "select r.*, rcb.wan_interface, rcb.is_primary, rcb.priority binding_priority "
         "from router_channel_bindings rcb join routers r on r.id = rcb.router_id "
-        "where rcb.internet_channel_id = %s order by rcb.priority asc, r.created_at desc",
+        "where rcb.internet_channel_id = %s and rcb.status = 'active' and coalesce(r.status, 'active') not in ('disabled', 'blocked') order by rcb.priority asc, r.created_at desc",
         (channel_id,),
     )
 
@@ -2735,10 +2802,10 @@ def assign_channel_config(request: Request, channel_id: str, payload: dict[str, 
         raise HTTPException(status_code=400, detail="vpn_config_id_required")
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("select id from internet_channels where id = %s", (channel_id,))
+            cur.execute("select id from internet_channels where id = %s and coalesce(status, 'active') <> 'disabled'", (channel_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="channel_not_found")
-            cur.execute("select id, status from vpn_configs where id = %s", (config_id,))
+            cur.execute("select id, status from vpn_configs where id = %s and coalesce(status, 'free') <> 'disabled'", (config_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="vpn_config_not_found")
             cur.execute("update vpn_configs set assigned_internet_channel_id = null, status = 'free', updated_at = now() where assigned_internet_channel_id = %s", (channel_id,))
@@ -2780,7 +2847,7 @@ def list_routers(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, An
         "left join clients c on c.id = r.client_id "
         "left join sites s on s.id = r.site_id "
         "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
-        "left join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "left join internet_channels ic on ic.id = rcb.internet_channel_id and coalesce(ic.status, 'active') <> 'disabled' "
         "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
         "order by r.created_at desc"
     )
@@ -2803,6 +2870,7 @@ def patch_router(router_id: str, payload: dict[str, Any] = Body(...), _: dict[st
 def delete_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("update enrollment_tokens set status = 'revoked' where router_id = %s", (router_id,))
             cur.execute("update router_channel_bindings set status = 'disabled', updated_at = now() where router_id = %s", (router_id,))
             cur.execute("update routers set status = 'disabled', updated_at = now() where id = %s returning *", (router_id,))
             row = cur.fetchone()
@@ -3903,7 +3971,7 @@ def list_vpn_configs(_: dict[str, Any] = Depends(require_user)) -> list[dict[str
     return query_all(
         "select vc.*, ic.code assigned_channel_code, ssa.label stealthsurf_account_label "
         "from vpn_configs vc "
-        "left join internet_channels ic on ic.id = vc.assigned_internet_channel_id "
+        "left join internet_channels ic on ic.id = vc.assigned_internet_channel_id and coalesce(ic.status, 'active') <> 'disabled' "
         "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
         "order by vc.created_at desc"
     )
