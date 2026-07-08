@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     public_api_url: str = "https://api.example-control.test"
     public_panel_url: str = "https://panel.example-control.test"
     install_base_url: str = "https://install.example-control.test"
+    telegram_bot_token: str = ""
+    telegram_chat_id: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -640,6 +642,55 @@ def build_enrollment_command(token: str, install_mode: str, channel: str = "stab
         f"wget -O /tmp/edgelink-install.sh {install_base_url}/openwrt.sh && "
         f"sh /tmp/edgelink-install.sh --panel-url {public_api_url} --enrollment-token {token} --channel {channel} {mode_flag}"
     )
+
+
+def telegram_status() -> dict[str, Any]:
+    return {
+        "configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
+        "bot_token_present": bool(settings.telegram_bot_token),
+        "chat_id_present": bool(settings.telegram_chat_id),
+    }
+
+
+def send_telegram_message(text: str) -> dict[str, Any]:
+    if not settings.telegram_bot_token or not settings.telegram_chat_id:
+        raise HTTPException(status_code=400, detail="telegram_not_configured")
+    url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
+    try:
+        with httpx.Client(timeout=20) as client:
+            response = client.post(url, json={"chat_id": settings.telegram_chat_id, "text": text, "disable_web_page_preview": True})
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="telegram_send_failed") from exc
+    if response.status_code < 200 or response.status_code >= 300:
+        raise HTTPException(status_code=502, detail="telegram_send_failed")
+    return {"status": "sent"}
+
+
+def format_expiry_notification(profile: dict[str, Any], days_left: int) -> str:
+    client = profile.get("client_name") or "не указан"
+    channel = profile.get("channel_code") or "не назначен"
+    routers = profile.get("router_names") or "нет"
+    api_label = profile.get("provider_label") or "не указан"
+    title = profile.get("title") or profile.get("stealthsurf_config_id") or profile.get("id")
+    date_value = profile.get("expires_at")
+    if days_left > 0:
+        headline = f"Через {days_left} дн. заканчивается StealthSurf конфиг."
+    elif days_left == 0:
+        headline = "Сегодня заканчивается StealthSurf конфиг."
+    else:
+        headline = "StealthSurf конфиг уже просрочен."
+    return "\n".join([
+        "EdgeLink Manager",
+        "",
+        headline,
+        "",
+        f"Клиент: {client}",
+        f"Канал: {channel}",
+        f"Роутеры: {routers}",
+        f"API: {api_label}",
+        f"Конфиг: {title}",
+        f"Дата окончания: {date_value}",
+    ])
 
 
 def create_secret(secret_type: str, raw_value: str) -> dict[str, Any]:
@@ -2636,6 +2687,54 @@ def create_client_onboarding(request: Request, payload: dict[str, Any] = Body(..
     return {"client": client, "site": site, "channel": channel, "router": router, "setup_link": {**public_token, "token_shown_once": True, "command": command, "install_mode": install_mode}}
 
 
+@app.get("/api/clients/{client_id}/overview")
+def client_overview(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    client = get_client(client_id, _)
+    sites = query_all("select * from sites where client_id = %s order by created_at desc", (client_id,))
+    channels = query_all(
+        "select ic.*, vc.title access_profile_title, vc.config_version access_profile_version, vc.expires_at access_profile_expires_at, "
+        "ssa.label provider_account_label, ssa.owner_type provider_owner_type "
+        "from internet_channels ic "
+        "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
+        "where ic.client_id = %s or ic.site_id in (select id from sites where client_id = %s) order by ic.created_at desc",
+        (client_id, client_id),
+    )
+    routers = query_all(
+        "select r.*, ic.id internet_channel_id, ic.code internet_channel_code, vc.id assigned_vpn_config_id, vc.title assigned_vpn_config_title, "
+        "vc.connection_url_masked assigned_vpn_config_masked, vc.config_version assigned_config_version, "
+        "case when r.status in ('disabled', 'paused', 'blocked') then r.status when r.last_seen_at is not null and r.last_seen_at < now() - interval '5 minutes' then 'offline' else coalesce(r.status, 'unknown') end effective_status "
+        "from routers r "
+        "left join router_channel_bindings rcb on rcb.router_id = r.id and rcb.is_primary = true and rcb.status = 'active' "
+        "left join internet_channels ic on ic.id = rcb.internet_channel_id "
+        "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "where r.client_id = %s or r.site_id in (select id from sites where client_id = %s) order by r.created_at desc",
+        (client_id, client_id),
+    )
+    provider_accounts = query_all(
+        "select ssa.id, ssa.label, ssa.owner_type, ssa.owner_client_id, c.name owner_client_name, ssa.api_base_url, "
+        "ssa.api_status, ssa.last_sync_at, ssa.renewal_responsible, ssa.payment_flow, ssa.notes, s.masked_value api_key_masked "
+        "from stealthsurf_accounts ssa left join clients c on c.id = ssa.owner_client_id left join secrets s on s.id = ssa.api_key_secret_id "
+        "where ssa.owner_client_id = %s or ssa.owner_type = 'my_account' order by ssa.owner_type desc, ssa.created_at desc",
+        (client_id,),
+    )
+    access_profiles = query_all(
+        "select vc.*, ic.code assigned_channel_code, ssa.label stealthsurf_account_label, ssa.owner_type provider_owner_type, ssa.owner_client_id provider_owner_client_id "
+        "from vpn_configs vc "
+        "left join internet_channels ic on ic.id = vc.assigned_internet_channel_id "
+        "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
+        "where ic.client_id = %s or ic.site_id in (select id from sites where client_id = %s) or ssa.owner_client_id = %s or ssa.owner_type = 'my_account' "
+        "order by vc.created_at desc",
+        (client_id, client_id, client_id),
+    )
+    setup_links = query_all(
+        "select id, client_id, site_id, internet_channel_id, router_id, router_name, status, expires_at, used_at, created_at, coalesce(max_uses, 1) max_uses, coalesce(used_count, 0) used_count "
+        "from enrollment_tokens where client_id = %s or site_id in (select id from sites where client_id = %s) or router_id in (select id from routers where client_id = %s) order by created_at desc",
+        (client_id, client_id, client_id),
+    )
+    return sanitize_value({"client": client, "contacts": client.get("contacts", []), "sites": sites, "channels": channels, "routers": routers, "provider_accounts": provider_accounts, "access_profiles": access_profiles, "setup_links": setup_links})
+
+
 @app.get("/api/clients/{client_id}")
 def get_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     row = query_one("select * from clients where id = %s", (client_id,))
@@ -2955,6 +3054,43 @@ def unassign_channel_config(channel_id: str, _: dict[str, Any] = Depends(require
             cur.execute("update internet_channels set assigned_vpn_config_id = null, updated_at = now() where id = %s", (channel_id,))
         conn.commit()
     return {"status": "ok"}
+
+
+@app.post("/api/internet-channels/{channel_id}/replace-vpn-config-and-push")
+def replace_channel_config_and_push(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    config_id = payload.get("vpn_config_id") or payload.get("access_profile_id")
+    if not payload.get("confirm"):
+        raise HTTPException(status_code=400, detail="confirmation_required")
+    if not config_id:
+        raise HTTPException(status_code=400, detail="vpn_config_id_required")
+    channel = assign_channel_config(request, channel_id, {"vpn_config_id": config_id}, user)
+    channel_routers = query_all(
+        "select r.* from router_channel_bindings rcb join routers r on r.id = rcb.router_id "
+        "where rcb.internet_channel_id = %s and rcb.status = 'active' and coalesce(r.status, 'active') not in ('disabled', 'blocked') order by rcb.priority asc, r.created_at desc",
+        (channel_id,),
+    )
+    queued: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for router in channel_routers:
+        router_id = str(router["id"])
+        readiness = router_apply_readiness(router_id)
+        if not readiness["enabled"]:
+            skipped.append({"router_id": router_id, "router_name": router.get("name") or router.get("hostname"), "reasons": readiness["reasons"]})
+            continue
+        context = get_router_apply_context(router_id)
+        command_payload = {
+            "podkop_url_field": context.get("podkop_url_field"),
+            "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+            "url_secret_id": str(context.get("connection_url_secret_id")),
+            "rollback_on_fail": True,
+            "vpn_config_id": str(config_id),
+            "masked_vpn_url": context.get("connection_url_masked"),
+            "config_version": context.get("config_version"),
+        }
+        command = create_router_command(router_id, "apply_connection_url", command_payload, context.get("internet_channel_id"), context.get("config_version"))
+        queued.append({"router_id": router_id, "router_name": router.get("name") or router.get("hostname"), "command_id": str(command["id"])})
+    audit_log("channel_profile_replaced_and_push_queued", "internet_channel", channel_id, {"vpn_config_id": str(config_id), "queued": len(queued), "skipped": len(skipped)}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "ok", "channel": channel, "queued": queued, "skipped": skipped}
 
 
 @app.get("/api/routers")
@@ -4157,6 +4293,67 @@ def list_vpn_configs(_: dict[str, Any] = Depends(require_user)) -> list[dict[str
     )
 
 
+@app.get("/api/notifications/telegram/status")
+def get_telegram_notification_status(_: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    status_data = telegram_status()
+    recent = query_all("select event_type, entity_type, entity_id, status, sent_at, error_message, created_at from notification_events where channel = 'telegram' order by created_at desc limit 10")
+    return {**status_data, "recent_events": recent}
+
+
+@app.post("/api/notifications/telegram/test")
+def test_telegram_notification(request: Request, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    result = send_telegram_message("EdgeLink Manager\n\nТестовое уведомление: Telegram настроен.")
+    audit_log("telegram_test_notification_sent", "notification", "telegram", {"status": result["status"]}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "sent", **telegram_status()}
+
+
+@app.post("/api/notifications/telegram/check-expirations")
+def check_telegram_expiration_notifications(request: Request, user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    if not telegram_status()["configured"]:
+        raise HTTPException(status_code=400, detail="telegram_not_configured")
+    rows = query_all(
+        "select vc.id, vc.title, vc.stealthsurf_config_id, vc.expires_at, ssa.label provider_label, ic.code channel_code, c.name client_name, "
+        "coalesce(string_agg(distinct coalesce(r.name, r.hostname), ', '), '') router_names "
+        "from vpn_configs vc "
+        "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
+        "left join internet_channels ic on ic.id = coalesce(vc.assigned_internet_channel_id, (select id from internet_channels where assigned_vpn_config_id = vc.id limit 1)) "
+        "left join clients c on c.id = ic.client_id "
+        "left join router_channel_bindings rcb on rcb.internet_channel_id = ic.id and rcb.status = 'active' "
+        "left join routers r on r.id = rcb.router_id "
+        "where vc.expires_at is not null and vc.expires_at <= now() + interval '3 days' and coalesce(vc.status, 'free') <> 'disabled' "
+        "group by vc.id, ssa.label, ic.code, c.name order by vc.expires_at asc"
+    )
+    sent: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for row in rows:
+        expires_at = row.get("expires_at")
+        if not expires_at:
+            continue
+        days_left = int((expires_at.date() - now_utc().date()).days)
+        if days_left not in {3, 2, 1, 0} and days_left >= 0:
+            continue
+        notification_key = f"telegram:vpn_config_expiry:{row['id']}:{expires_at.date().isoformat()}:{days_left}"
+        existing = query_one("select id, status from notification_events where notification_key = %s", (notification_key,))
+        if existing:
+            skipped.append({"profile_id": str(row["id"]), "reason": "already_recorded", "days_left": days_left})
+            continue
+        text = format_expiry_notification(row, days_left)
+        event = execute_one(
+            "insert into notification_events(event_type, entity_type, entity_id, notification_key, channel, status, payload_json) "
+            "values ('vpn_config_expiry', 'vpn_config', %s, %s, 'telegram', 'queued', %s::jsonb) returning *",
+            (str(row["id"]), notification_key, json.dumps(sanitize_value({"days_left": days_left, "expires_at": expires_at.isoformat(), "profile_title": row.get("title")}))),
+        )
+        try:
+            send_telegram_message(text)
+            execute("update notification_events set status = 'sent', sent_at = now(), updated_at = now() where id = %s", (event["id"],))
+            sent.append({"profile_id": str(row["id"]), "days_left": days_left})
+        except HTTPException as exc:
+            execute("update notification_events set status = 'failed', error_message = %s, updated_at = now() where id = %s", (str(exc.detail), event["id"]))
+            raise
+    audit_log("telegram_expiration_notifications_checked", "notification", "telegram", {"sent": len(sent), "skipped": len(skipped)}, str(user["id"]), request.client.host if request.client else None)
+    return {"status": "ok", "sent": sent, "skipped": skipped}
+
+
 @app.post("/api/vpn-configs/manual")
 def create_manual_vpn_config(payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     raw_url = payload.get("connection_url")
@@ -4780,6 +4977,11 @@ def delete_neutral_channel(channel_id: str, user: dict[str, Any] = Depends(requi
 def assign_channel_access_profile(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     profile_id = payload.get("access_profile_id") or payload.get("vpn_config_id")
     return assign_channel_config(request, channel_id, {"vpn_config_id": profile_id}, user)
+
+
+@app.post("/api/channels/{channel_id}/replace-access-profile-and-push")
+def replace_channel_access_profile_and_push(request: Request, channel_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
+    return replace_channel_config_and_push(request, channel_id, payload, user)
 
 
 @app.get("/api/channels/{channel_id}/automation-policy")

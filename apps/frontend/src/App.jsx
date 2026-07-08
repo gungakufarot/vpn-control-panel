@@ -49,10 +49,7 @@ const criticalIncidentConfirmation = 'i-understand-this-can-change-customer-acce
 const navItems = [
   ['dashboard', 'Главная'],
   ['clients', 'Клиенты'],
-  ['sites', 'Объекты'],
-  ['channels', 'Каналы'],
   ['routers', 'Устройства'],
-  ['enrollment', 'Подключение'],
   ['profiles', 'Профили доступа'],
   ['providers', 'Поставщики'],
   ['tasks', 'Задачи'],
@@ -61,6 +58,21 @@ const navItems = [
   ['logs', 'Журнал'],
   ['settings', 'ЛК админа'],
 ];
+const pageLabels = {
+  dashboard: 'Главная',
+  clients: 'Клиенты',
+  sites: 'Объекты',
+  channels: 'Каналы',
+  routers: 'Устройства',
+  enrollment: 'Подключение',
+  profiles: 'Профили доступа',
+  providers: 'Поставщики',
+  tasks: 'Задачи',
+  incidents: 'Инциденты',
+  backups: 'Резервные копии',
+  logs: 'Журнал',
+  settings: 'ЛК админа',
+};
 
 async function api(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -480,14 +492,119 @@ function Dashboard({ backupStatus, clients, channels, routers, profiles, inciden
   );
 }
 
+function ClientOverviewCard({ clientId, onMessage, onReload }) {
+  const [overview, setOverview] = useState(null);
+  const [setupCommands, setSetupCommands] = useState({});
+
+  async function loadOverview() {
+    if (!clientId) return;
+    const data = await api(`/api/clients/${clientId}/overview`);
+    setOverview(data);
+  }
+
+  async function refreshRouterSetup(router, silent = false) {
+    const data = await api(`/api/routers/${router.id}/setup-link/refresh`, { method: 'POST', body: JSON.stringify({ install_mode: 'execute', expires_in_minutes: 15 }) });
+    setSetupCommands((current) => ({ ...current, [router.id]: data.command }));
+    if (!silent) onMessage(`Installer-команда обновлена для ${router.name || router.hostname || 'роутера'}`);
+    loadOverview().catch(() => {});
+    return data;
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!clientId) return undefined;
+    api(`/api/clients/${clientId}/overview`).then((data) => {
+      if (!cancelled) setOverview(data);
+    }).catch((err) => {
+      if (!cancelled) onMessage(err.message);
+    });
+    return () => { cancelled = true; };
+  }, [clientId]);
+
+  useEffect(() => {
+    if (!overview?.routers?.length) return undefined;
+    const waiting = overview.routers.filter((router) => ['new', 'waiting_config'].includes(router.status) || !router.last_seen_at);
+    if (!waiting.length) return undefined;
+    waiting.forEach((router) => {
+      if (!setupCommands[router.id]) refreshRouterSetup(router, true).catch(() => {});
+    });
+    const timer = window.setInterval(() => {
+      waiting.forEach((router) => refreshRouterSetup(router, true).catch(() => {}));
+    }, 13 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [overview?.client?.id, overview?.routers?.length]);
+
+  if (!clientId) return <article className="panel readable"><h2>Карточка клиента</h2><p className="muted">Выберите клиента в таблице, чтобы увидеть адреса, каналы, роутеры, API, конфиги и installer-команды.</p></article>;
+  if (!overview) return <article className="panel readable"><h2>Карточка клиента</h2><p className="muted">Загружаю данные клиента...</p></article>;
+
+  const client = overview.client;
+  const contacts = overview.contacts || [];
+  const sites = overview.sites || [];
+  const channels = overview.channels || [];
+  const routers = overview.routers || [];
+  const providerAccounts = overview.provider_accounts || [];
+  const accessProfiles = overview.access_profiles || [];
+  const setupLinks = overview.setup_links || [];
+  const onlineRouters = routers.filter(isRouterOnline);
+  const waitingRouters = routers.filter((router) => ['new', 'waiting_config'].includes(router.status) || !router.last_seen_at);
+  const status = routers.length === 0 || waitingRouters.length === routers.length ? 'ожидает подключения' : (onlineRouters.length === routers.length ? 'онлайн' : (onlineRouters.length > 0 ? 'частично онлайн' : 'оффлайн'));
+
+  return (
+    <article className="panel detail-panel readable">
+      <div className="detail-header"><div><p className="eyebrow">Карточка клиента</p><h2>{client.name}</h2></div><Badge tone={status === 'онлайн' ? 'ok' : status === 'частично онлайн' ? 'warn' : 'neutral'}>{status}</Badge></div>
+      <div className="detail-grid">
+        <div><span>Тип</span><strong>{client.type || 'не указан'}</strong></div>
+        <div><span>Срок</span><strong>{client.service_start_date || 'не указан'} - {client.service_indefinite ? 'бессрочно' : (client.service_end_date || 'не указан')}</strong></div>
+        <div><span>Роутеры</span><strong>{onlineRouters.length} онлайн / {Math.max(0, routers.length - onlineRouters.length)} оффлайн / всего {routers.length}</strong></div>
+        <div><span>Объекты</span><strong>{sites.length}</strong></div>
+        <div><span>Каналы</span><strong>{channels.length}</strong></div>
+        <div><span>StealthSurf API</span><strong>{providerAccounts.length}</strong></div>
+      </div>
+      <div className="mini-columns">
+        <section><h3>Связь</h3>{contacts.map((contact) => <p key={contact.id || `${contact.label}-${contact.value}`}><strong>{contact.label}:</strong> <ContactValue value={contact.value} /></p>)}{contacts.length === 0 && <p className="muted">Контакты не указаны</p>}</section>
+        <section><h3>StealthSurf API</h3>{providerAccounts.map((account) => <p key={account.id}>{account.label} <StatusBadge status={account.api_status} /><br /><small>{account.owner_type === 'my_account' ? 'мой API' : 'API клиента'} / {account.api_key_masked || 'ключ не указан'}</small></p>)}{providerAccounts.length === 0 && <p className="muted">API не добавлен</p>}</section>
+      </div>
+      <section className="automation-card">
+        <h3>Адреса, каналы и роутеры</h3>
+        {sites.map((site) => {
+          const siteChannels = channels.filter((channel) => channel.site_id === site.id);
+          return <div className="tree-branch" key={site.id}><strong>Объект: {site.name}</strong><small>{site.address_note || site.city || 'адрес не указан'}</small>{siteChannels.map((channel) => {
+            const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
+            return <div className="tree-leaf" key={channel.id}><span>Канал: {channel.code}</span><small>API: {channel.provider_account_label || 'не указан'} / профиль: {channel.access_profile_title || 'не назначен'} / версия {channel.access_profile_version || 'нет'}</small><small>Роутеры: {channelRouters.map((router) => router.name || router.hostname).join(', ') || 'нет'}</small></div>;
+          })}</div>;
+        })}
+        {sites.length === 0 && <p className="muted">Адреса пока не добавлены</p>}
+      </section>
+      <section className="automation-card">
+        <h3>Роутеры и installer</h3>
+        {routers.map((router) => {
+          const latestLink = setupLinks.find((link) => link.router_id === router.id);
+          const command = setupCommands[router.id];
+          const waiting = ['new', 'waiting_config'].includes(router.status) || !router.last_seen_at;
+          return <div className="client-status-row" key={router.id}><div><strong>{router.name || router.hostname || 'OpenWrt'}</strong><small>Канал: {router.internet_channel_code || 'не назначен'} / статус: {displayStatus(routerEffectiveStatus(router))}</small><small>Последняя связь: {formatDateTime(router.last_seen_at)} / setup: {latestLink?.status || 'нет'} до {latestLink?.expires_at || 'нет'}</small>{waiting && command && <code className="command">{command}</code>}{waiting && !command && <small className="muted">Команда создаётся...</small>}</div><div className="row-actions"><button className="small" disabled={!waiting} onClick={() => refreshRouterSetup(router)}>Обновить installer</button></div></div>;
+        })}
+        {routers.length === 0 && <p className="muted">Роутеры пока не добавлены</p>}
+      </section>
+      <section className="automation-card">
+        <h3>Конфиги</h3>
+        {accessProfiles.map((profile) => <p key={profile.id}><strong>{profile.title}</strong> <StatusBadge status={profile.status} /><br /><small>API: {profile.stealthsurf_account_label || 'ручной'} / канал: {profile.assigned_channel_code || 'не назначен'} / истекает: {profile.expires_at || 'нет данных'}</small></p>)}
+        {accessProfiles.length === 0 && <p className="muted">Конфиги пока не добавлены</p>}
+      </section>
+      <div className="action-row"><button className="small" onClick={() => { loadOverview(); onReload(); }}>Обновить карточку</button></div>
+    </article>
+  );
+}
+
 function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
   const emptyContact = () => ({ label: 'Связь', value: '' });
   const emptyClientForm = () => ({ name: '', type: 'business', status: 'waiting_config', service_start_date: '', service_end_date: '', service_indefinite: false, contacts: [emptyContact()], site_name: '', address_note: '', channel_code: '', provider_name: '', router_name: '', install_mode: 'execute' });
   const [form, setForm] = useState(emptyClientForm());
   const [message, setMessage] = useState('');
   const [setupCommand, setSetupCommand] = useState('');
+  const [selectedClientId, setSelectedClientId] = useState('');
   const [showDeleted, setShowDeleted] = useState(false);
   const visibleClients = clients.filter((client) => showDeleted || !isDeletedClient(client));
+  const selectedClient = visibleClients.find((client) => client.id === selectedClientId) || visibleClients[0];
 
   async function create(event) {
     event.preventDefault();
@@ -500,6 +617,7 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
     };
     const data = await api('/api/clients/onboarding', { method: 'POST', body: JSON.stringify(payload) });
     setSetupCommand(data.setup_link?.command || '');
+    setSelectedClientId(data.client?.id || '');
     setMessage('Клиент, объект, канал и роутер созданы. Команду ниже вставьте в терминал OpenWrt.');
     setForm(emptyClientForm());
     reload();
@@ -581,10 +699,11 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
           {visibleClients.map((client) => {
             const contacts = client.contacts?.length ? client.contacts : [{ label: 'Телефон', value: client.phone }, { label: 'Telegram', value: client.telegram }].filter((item) => item.value);
             const serviceUntil = client.service_indefinite ? 'бессрочно' : (client.service_end_date || 'дата окончания не указана');
-            return <tr key={client.id}><td><strong>{client.name}</strong><br /><small>{client.type}</small><br /><small>Срок: {client.service_start_date || 'не указан'} - {serviceUntil}</small></td><td><small>{contacts.map((contact) => <span className="contact-line" key={`${contact.label}-${contact.value}`}><strong>{contact.label}:</strong> <ContactValue value={contact.value} /></span>)}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={() => editClient(client)}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused' || isDeletedClient(client)} onClick={() => updateClient(client, { status: 'paused' }, 'Клиент на паузе')}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={() => updateClient(client, { status: 'active' }, 'Клиент активен')}>Возобновить</button><button className="small danger" onClick={() => removeClient(client)}>Удалить</button></td></tr>;
+            return <tr key={client.id} onClick={() => setSelectedClientId(client.id)} className={selectedClient?.id === client.id ? 'selected-row' : ''}><td><strong>{client.name}</strong><br /><small>{client.type}</small><br /><small>Срок: {client.service_start_date || 'не указан'} - {serviceUntil}</small></td><td><small>{contacts.map((contact) => <span className="contact-line" key={`${contact.label}-${contact.value}`}><strong>{contact.label}:</strong> <ContactValue value={contact.value} /></span>)}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={(event) => stopClick(event, () => editClient(client))}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused' || isDeletedClient(client)} onClick={(event) => stopClick(event, () => updateClient(client, { status: 'paused' }, 'Клиент на паузе'))}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={(event) => stopClick(event, () => updateClient(client, { status: 'active' }, 'Клиент активен'))}>Возобновить</button><button className="small danger" onClick={(event) => stopClick(event, () => removeClient(client))}>Удалить</button></td></tr>;
           })}
         </tbody></table>
       </article>
+      <ClientOverviewCard clientId={selectedClient?.id || ''} onMessage={setMessage} onReload={reload} />
       <article className="panel wide hierarchy-panel">
         <h2>Карта клиентов</h2>
         <div className="hierarchy-tree">
@@ -682,8 +801,9 @@ function SitesPage({ clients, sites, reload }) {
   );
 }
 
-function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile, onMessage }) {
+function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile, onReplaceProfile, onMessage }) {
   const [automationStatus, setAutomationStatus] = useState(null);
+  const [replacementProfileId, setReplacementProfileId] = useState('');
   const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id && !isArchivedRouter(router));
   const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
   const channelTasks = tasks.filter((task) => task.internet_channel_id === channel.id);
@@ -805,6 +925,10 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         <button className="small" disabled title="политика автоматизации пока не включена">Пауза автоматизации</button>
         {readiness.length > 0 && <small className="muted">Недоступно: {disabledReason}</small>}
       </div>
+      <div className="action-row">
+        <select value={replacementProfileId} disabled={channelDeleted} onChange={(event) => setReplacementProfileId(event.target.value)}><option value="">Выбрать профиль для канала</option>{profiles.filter((item) => !isDeletedProfile(item)).map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select>
+        <button className="small danger" disabled={channelDeleted || !replacementProfileId || channelRouters.length === 0} onClick={() => onReplaceProfile(channel, replacementProfileId, channelRouters)}>Заменить профиль канала и отправить всем</button>
+      </div>
       <div className="mini-columns">
         <div><h3>Устройства</h3>{channelRouters.map((router) => <p key={router.id}>{router.name || router.hostname} <StatusBadge status={routerEffectiveStatus(router)} /></p>)}</div>
         <div><h3>Инциденты</h3>{channelIncidents.slice(0, 5).map((incident) => <p key={incident.id}>{incident.title} <Badge tone={statusTone(incident.status)}>{incident.status}</Badge></p>)}{channelIncidents.length === 0 && <p className="muted">Нет инцидентов</p>}</div>
@@ -918,6 +1042,16 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
     reload();
   }
 
+  async function replaceChannelProfile(channel, profileId, channelRouters) {
+    const profile = profiles.find((item) => item.id === profileId);
+    const routerNames = channelRouters.map((router) => router.name || router.hostname || router.id).join(', ');
+    const ok = window.confirm(`Это действие заменит профиль доступа канала и отправит его на все готовые роутеры канала.\n\nКанал: ${channel.code}\nНовый профиль: ${profile?.title || profileId}\nРоутеры: ${routerNames || 'нет'}\n\nПродолжить?`);
+    if (!ok) return;
+    const data = await api(`/api/channels/${channel.id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profileId }) });
+    setMessage(`Профиль канала заменён. Задач создано: ${data.queued?.length || 0}, пропущено: ${data.skipped?.length || 0}`);
+    reload();
+  }
+
   return (
     <section className="stack compact-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
@@ -948,7 +1082,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
           ))}
         </tbody></table>
       </article>
-      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} onRefreshProfile={refreshProfile} onMessage={setMessage} />}
+      {selectedChannel && <ChannelDetail channel={selectedChannel} routers={routers} profiles={profiles} tasks={tasks} incidents={incidents} backupStatus={backupStatus} reload={reload} onRefreshProfile={refreshProfile} onReplaceProfile={replaceChannelProfile} onMessage={setMessage} />}
       <article className="panel table-panel">
         <h2>Состояние устройств по каналам</h2>
         <table><thead><tr><th>Канал</th><th>Устройство</th><th>Назначенный профиль</th><th>Применённая версия</th><th>Назначенная версия</th><th>Последняя проверка</th><th>Последняя задача</th></tr></thead><tbody>
@@ -1550,9 +1684,20 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
   const [emailCode, setEmailCode] = useState('');
   const [pendingEmail, setPendingEmail] = useState('');
   const [message, setMessage] = useState('');
+  const [telegram, setTelegram] = useState(null);
   const smtpReady = Boolean(status?.smtp?.configured);
   const resetReady = Boolean(status?.smtp?.password_reset_email_available);
   const emailChangeReady = Boolean(status?.smtp?.email_change_confirmation_available);
+
+  useEffect(() => {
+    let cancelled = false;
+    api('/api/notifications/telegram/status').then((data) => {
+      if (!cancelled) setTelegram(data);
+    }).catch(() => {
+      if (!cancelled) setTelegram({ configured: false });
+    });
+    return () => { cancelled = true; };
+  }, []);
 
   async function changePassword(event) {
     event.preventDefault();
@@ -1582,6 +1727,19 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
     window.setTimeout(() => onEmailChanged(), 1200);
   }
 
+  async function sendTelegramTest() {
+    const data = await api('/api/notifications/telegram/test', { method: 'POST', body: JSON.stringify({}) });
+    setTelegram(data);
+    setMessage('Тестовое Telegram-уведомление отправлено');
+  }
+
+  async function checkTelegramExpirations() {
+    const data = await api('/api/notifications/telegram/check-expirations', { method: 'POST', body: JSON.stringify({}) });
+    setMessage(`Проверка сроков завершена. Отправлено: ${data.sent?.length || 0}, пропущено: ${data.skipped?.length || 0}`);
+    const fresh = await api('/api/notifications/telegram/status');
+    setTelegram(fresh);
+  }
+
   return (
     <section className="stack settings-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
@@ -1602,8 +1760,10 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
           <div><span>SMTP почта</span><strong>{smtpReady ? 'Настроена' : 'Не настроена'}</strong><Badge tone={smtpReady ? 'ok' : 'warn'}>{smtpReady ? 'готово' : 'требует настройки'}</Badge></div>
           <div><span>Сброс пароля</span><strong>{resetReady ? 'Доступен по email' : 'Недоступен по email'}</strong><Badge tone={resetReady ? 'ok' : 'warn'}>{resetReady ? 'доступен' : 'недоступен'}</Badge></div>
           <div><span>Смена email</span><strong>{emailChangeReady ? 'Код из 6 цифр' : 'Код недоступен'}</strong><Badge tone={emailChangeReady ? 'ok' : 'warn'}>{emailChangeReady ? 'подтверждение кодом' : 'SMTP выключен'}</Badge></div>
+          <div><span>Telegram</span><strong>{telegram?.configured ? 'Настроен' : 'Не настроен'}</strong><Badge tone={telegram?.configured ? 'ok' : 'warn'}>{telegram?.configured ? 'готово' : 'env не задан'}</Badge></div>
         </div>
         {!smtpReady && <p className="muted">Для email-сброса и подтверждения смены email нужно настроить SMTP на сервере.</p>}
+        {!telegram?.configured && <p className="muted">Для Telegram задайте `TELEGRAM_BOT_TOKEN` и `TELEGRAM_CHAT_ID` в `.env` на сервере. Token в UI не показывается.</p>}
       </article>
       <div className="settings-grid readable">
         <form className="panel form" onSubmit={changePassword}>
@@ -1629,6 +1789,15 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
             <p className="muted">После подтверждения текущая сессия завершится. Войдите заново с новым email.</p>
           </form>}
           {!emailChangeReady && <p className="muted">Смена email через код недоступна, потому что SMTP не настроен.</p>}
+        </article>
+        <article className="panel form">
+          <h2>Telegram уведомления</h2>
+          <p className="muted">Token не хранится в git и не выводится в интерфейс. Статус показывает только наличие переменных окружения.</p>
+          <div className="status-row"><span>Bot token</span><strong>{telegram?.bot_token_present ? 'задан' : 'нет'}</strong></div>
+          <div className="status-row"><span>Chat ID</span><strong>{telegram?.chat_id_present ? 'задан' : 'нет'}</strong></div>
+          <button disabled={!telegram?.configured} onClick={sendTelegramTest}>Отправить тест</button>
+          <button disabled={!telegram?.configured} onClick={checkTelegramExpirations}>Проверить сроки конфигов</button>
+          {telegram?.recent_events?.length > 0 && <div className="client-status-list">{telegram.recent_events.map((event, index) => <div className="client-status-row" key={`${event.created_at}-${index}`}><div><strong>{event.event_type}</strong><small>{event.status} / {event.sent_at || event.created_at}</small>{event.error_message && <small>{event.error_message}</small>}</div><StatusBadge status={event.status} /></div>)}</div>}
         </article>
       </div>
     </section>
@@ -1784,7 +1953,7 @@ function App() {
       </aside>
       <main className="content">
         <header className="topbar">
-          <div><p className="eyebrow">EdgeLink Manager</p><h1>{navItems.find(([key]) => key === page)?.[1]}</h1></div>
+          <div><p className="eyebrow">EdgeLink Manager</p><h1>{pageLabels[page] || page}</h1></div>
           <div className="userbox">
             <button className="profile-button" onClick={() => switchPage('settings')} title="Открыть ЛК админа">
               <span className="profile-avatar">{userInitial(user.email)}</span>
