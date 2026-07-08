@@ -245,6 +245,10 @@ function isRouterOnline(router) {
   return ['online', 'active', deviceReadyState].includes(routerEffectiveStatus(router));
 }
 
+function needsInstaller(router) {
+  return !router?.last_seen_at && ['new', 'waiting_config'].includes(router?.status);
+}
+
 function formatAge(timestamp) {
   if (!timestamp) return 'нет';
   const parsed = Date.parse(timestamp);
@@ -523,7 +527,7 @@ function ClientOverviewCard({ clientId, onMessage, onReload }) {
 
   useEffect(() => {
     if (!overview?.routers?.length) return undefined;
-    const waiting = overview.routers.filter((router) => ['new', 'waiting_config'].includes(router.status) || !router.last_seen_at);
+    const waiting = overview.routers.filter(needsInstaller);
     if (!waiting.length) return undefined;
     waiting.forEach((router) => {
       if (!setupCommands[router.id]) refreshRouterSetup(router, true).catch(() => {});
@@ -546,7 +550,7 @@ function ClientOverviewCard({ clientId, onMessage, onReload }) {
   const accessProfiles = overview.access_profiles || [];
   const setupLinks = overview.setup_links || [];
   const onlineRouters = routers.filter(isRouterOnline);
-  const waitingRouters = routers.filter((router) => ['new', 'waiting_config'].includes(router.status) || !router.last_seen_at);
+  const waitingRouters = routers.filter(needsInstaller);
   const status = routers.length === 0 || waitingRouters.length === routers.length ? 'ожидает подключения' : (onlineRouters.length === routers.length ? 'онлайн' : (onlineRouters.length > 0 ? 'частично онлайн' : 'оффлайн'));
 
   return (
@@ -580,7 +584,7 @@ function ClientOverviewCard({ clientId, onMessage, onReload }) {
         {routers.map((router) => {
           const latestLink = setupLinks.find((link) => link.router_id === router.id);
           const command = setupCommands[router.id];
-          const waiting = ['new', 'waiting_config'].includes(router.status) || !router.last_seen_at;
+          const waiting = needsInstaller(router);
           return <div className="client-status-row" key={router.id}><div><strong>{router.name || router.hostname || 'OpenWrt'}</strong><small>Канал: {router.internet_channel_code || 'не назначен'} / статус: {displayStatus(routerEffectiveStatus(router))}</small><small>Последняя связь: {formatDateTime(router.last_seen_at)} / setup: {latestLink?.status || 'нет'} до {latestLink?.expires_at || 'нет'}</small>{waiting && command && <code className="command">{command}</code>}{waiting && !command && <small className="muted">Команда создаётся...</small>}</div><div className="row-actions"><button className="small" disabled={!waiting} onClick={() => refreshRouterSetup(router)}>Обновить installer</button></div></div>;
         })}
         {routers.length === 0 && <p className="muted">Роутеры пока не добавлены</p>}

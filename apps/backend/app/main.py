@@ -3188,7 +3188,7 @@ def router_setup_link_status(router_id: str, _: dict[str, Any] = Depends(require
         "select id, status, expires_at, used_at, created_at from enrollment_tokens where router_id = %s order by created_at desc limit 1",
         (router_id,),
     )
-    return {"router": router, "setup_link": token, "connected": bool(router.get("last_seen_at")) and router.get("status") not in {"new", "waiting_config"}}
+    return {"router": router, "setup_link": token, "connected": bool(router.get("last_seen_at"))}
 
 
 @app.post("/api/routers/{router_id}/setup-link/refresh")
