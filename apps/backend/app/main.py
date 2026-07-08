@@ -546,6 +546,57 @@ def update_row(table: str, row_id: str, data: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+def normalize_client_contacts(raw_contacts: Any) -> list[dict[str, Any]]:
+    if raw_contacts is None:
+        return []
+    if not isinstance(raw_contacts, list):
+        raise HTTPException(status_code=400, detail="contacts_must_be_list")
+    contacts: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_contacts):
+        if not isinstance(item, dict):
+            continue
+        value = str(item.get("value") or "").strip()
+        if not value:
+            continue
+        label = str(item.get("label") or "Связь").strip()[:80] or "Связь"
+        contacts.append({"label": label, "value": value[:500], "sort_order": int_or_none(item.get("sort_order")) or (index + 1) * 10})
+    return contacts
+
+
+def replace_client_contacts(client_id: str, raw_contacts: Any) -> list[dict[str, Any]]:
+    contacts = normalize_client_contacts(raw_contacts)
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("delete from client_contacts where client_id = %s", (client_id,))
+            rows: list[dict[str, Any]] = []
+            for contact in contacts:
+                cur.execute(
+                    "insert into client_contacts(client_id, label, value, sort_order) values (%s, %s, %s, %s) returning *",
+                    (client_id, contact["label"], contact["value"], contact["sort_order"]),
+                )
+                row = cur.fetchone()
+                if row:
+                    rows.append(row)
+        conn.commit()
+    return rows
+
+
+def contacts_by_client_id() -> dict[str, list[dict[str, Any]]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in query_all("select * from client_contacts order by client_id, sort_order asc, created_at asc"):
+        grouped.setdefault(str(row["client_id"]), []).append(row)
+    return grouped
+
+
+def normalize_client_data(data: dict[str, Any]) -> dict[str, Any]:
+    for field in ("service_start_date", "service_end_date"):
+        if data.get(field) == "":
+            data[field] = None
+    if data.get("service_indefinite") is True:
+        data["service_end_date"] = None
+    return data
+
+
 def create_secret(secret_type: str, raw_value: str) -> dict[str, Any]:
     encrypted = encrypt_secret(raw_value)
     masked = mask_secret(raw_value)
@@ -806,7 +857,7 @@ def password_reset_confirm(request: Request, payload: dict[str, Any] = Body(...)
     return {"ok": True, "status": "ok", "message": "Пароль изменён"}
 
 
-CLIENT_FIELDS = {"name", "type", "status", "phone", "telegram", "email", "notes"}
+CLIENT_FIELDS = {"name", "type", "status", "phone", "telegram", "email", "notes", "service_start_date", "service_end_date", "service_indefinite"}
 SITE_FIELDS = {"client_id", "name", "type", "city", "address_note", "status", "notes"}
 CHANNEL_FIELDS = {
     "client_id",
@@ -2410,21 +2461,30 @@ def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: di
 
 @app.get("/api/clients")
 def list_clients(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, Any]]:
-    return query_all(
+    rows = query_all(
         "select c.*, "
         "(select count(*) from sites s where s.client_id = c.id) sites_count, "
         "(select count(*) from internet_channels ic where ic.client_id = c.id) internet_channels_count, "
         "(select count(*) from routers r where r.client_id = c.id) routers_count "
         "from clients c order by c.created_at desc"
     )
+    grouped_contacts = contacts_by_client_id()
+    for row in rows:
+        row["contacts"] = grouped_contacts.get(str(row["id"]), [])
+    return rows
 
 
 @app.post("/api/clients")
 def create_client(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    data = allowed_fields(payload, CLIENT_FIELDS)
+    data = normalize_client_data(allowed_fields(payload, CLIENT_FIELDS))
+    contacts_payload = payload.get("contacts")
     if not data.get("name"):
         raise HTTPException(status_code=400, detail="name_required")
     row = insert_row("clients", data)
+    if contacts_payload is not None:
+        row["contacts"] = replace_client_contacts(str(row["id"]), contacts_payload)
+    else:
+        row["contacts"] = []
     audit_log("client_created", "client", str(row["id"]), {"name": row["name"]}, str(user["id"]), request.client.host if request.client else None)
     return row
 
@@ -2434,12 +2494,19 @@ def get_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dic
     row = query_one("select * from clients where id = %s", (client_id,))
     if not row:
         raise HTTPException(status_code=404, detail="not_found")
+    row["contacts"] = query_all("select * from client_contacts where client_id = %s order by sort_order asc, created_at asc", (client_id,))
     return row
 
 
 @app.patch("/api/clients/{client_id}")
 def patch_client(client_id: str, payload: dict[str, Any] = Body(...), _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("clients", client_id, allowed_fields(payload, CLIENT_FIELDS))
+    data = normalize_client_data(allowed_fields(payload, CLIENT_FIELDS))
+    row = update_row("clients", client_id, data) if data else get_client(client_id, _)
+    if "contacts" in payload:
+        row["contacts"] = replace_client_contacts(client_id, payload.get("contacts"))
+    else:
+        row["contacts"] = query_all("select * from client_contacts where client_id = %s order by sort_order asc, created_at asc", (client_id,))
+    return row
 
 
 @app.delete("/api/clients/{client_id}")

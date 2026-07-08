@@ -221,6 +221,20 @@ function formatDateTime(timestamp) {
   return new Date(parsed).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' });
 }
 
+function contactHref(value) {
+  const raw = String(value || '').trim();
+  if (!raw || /\s/.test(raw)) return '';
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/.*)?$/i.test(raw)) return `https://${raw}`;
+  return '';
+}
+
+function ContactValue({ value }) {
+  const href = contactHref(value);
+  if (!href) return <>{value}</>;
+  return <a href={href} target="_blank" rel="noreferrer">{value}</a>;
+}
+
 function stopClick(event, action) {
   event.stopPropagation();
   action();
@@ -437,14 +451,31 @@ function Dashboard({ backupStatus, clients, channels, routers, profiles, inciden
 }
 
 function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
-  const [form, setForm] = useState({ name: '', type: 'unknown', status: 'active', phone: '', telegram: '', email: '', notes: '' });
+  const emptyContact = () => ({ label: 'Связь', value: '' });
+  const emptyClientForm = () => ({ name: '', type: 'business', status: 'active', service_start_date: '', service_end_date: '', service_indefinite: false, contacts: [emptyContact()] });
+  const [form, setForm] = useState(emptyClientForm());
   const [message, setMessage] = useState('');
 
   async function create(event) {
     event.preventDefault();
-    await api('/api/clients', { method: 'POST', body: JSON.stringify(form) });
-    setForm({ name: '', type: 'unknown', status: 'active', phone: '', telegram: '', email: '', notes: '' });
+    const payload = { ...form, service_start_date: form.service_start_date || null, service_end_date: form.service_indefinite ? null : (form.service_end_date || null) };
+    await api('/api/clients', { method: 'POST', body: JSON.stringify(payload) });
+    setForm(emptyClientForm());
     reload();
+  }
+
+  function updateContact(index, field, value) {
+    const contacts = form.contacts.map((contact, contactIndex) => (contactIndex === index ? { ...contact, [field]: value } : contact));
+    setForm({ ...form, contacts });
+  }
+
+  function addContact() {
+    setForm({ ...form, contacts: [...form.contacts, emptyContact()] });
+  }
+
+  function removeContact(index) {
+    const contacts = form.contacts.filter((_, contactIndex) => contactIndex !== index);
+    setForm({ ...form, contacts: contacts.length ? contacts : [emptyContact()] });
   }
 
   async function updateClient(client, updates, label = 'Клиент обновлён') {
@@ -456,9 +487,9 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
   async function editClient(client) {
     const name = window.prompt('Имя клиента', client.name || '');
     if (name === null) return;
-    const status = window.prompt('Статус: active, paused, blocked', client.status || 'active');
-    if (status === null) return;
-    await updateClient(client, { name, status });
+    const type = window.prompt('Тип: business или person', client.type || 'business');
+    if (type === null) return;
+    await updateClient(client, { name, type });
   }
 
   async function removeClient(client) {
@@ -475,17 +506,32 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
         <summary>Новый клиент</summary>
         <form className="form horizontal dense-form" onSubmit={create}>
           <Field label="Имя" value={form.name} onChange={(name) => setForm({ ...form, name })} />
-          <SelectField label="Тип" value={form.type} onChange={(type) => setForm({ ...form, type })} options={[{ value: 'person', label: 'person' }, { value: 'organization', label: 'organization' }, { value: 'unknown', label: 'unknown' }]} />
-          <Field label="Телефон" value={form.phone} onChange={(phone) => setForm({ ...form, phone })} />
-          <Field label="Telegram" value={form.telegram} onChange={(telegram) => setForm({ ...form, telegram })} />
-          <Field label="Email" value={form.email} onChange={(email) => setForm({ ...form, email })} />
+          <SelectField label="Тип" value={form.type} onChange={(type) => setForm({ ...form, type })} options={[{ value: 'business', label: 'Business' }, { value: 'person', label: 'Person' }]} />
+          <Field label="Дата начала" value={form.service_start_date} onChange={(service_start_date) => setForm({ ...form, service_start_date })} type="date" />
+          <Field label="Дата окончания" value={form.service_end_date} onChange={(service_end_date) => setForm({ ...form, service_end_date })} type="date" />
+          <div className="field"><span>Срок</span><label className="inline-check"><input type="checkbox" checked={form.service_indefinite} onChange={(event) => setForm({ ...form, service_indefinite: event.target.checked })} /> Бессрочно</label></div>
+          <div className="contact-editor">
+            <strong>Связь клиента</strong>
+            {form.contacts.map((contact, index) => (
+              <div className="contact-row" key={index}>
+                <input value={contact.label} placeholder="Название" onChange={(event) => updateContact(index, 'label', event.target.value)} />
+                <input value={contact.value} placeholder="t.me/name, сайт, телефон, любой текст" onChange={(event) => updateContact(index, 'value', event.target.value)} />
+                <button type="button" className="small secondary" onClick={() => removeContact(index)}>Убрать</button>
+              </div>
+            ))}
+            <button type="button" className="small secondary" onClick={addContact}>Добавить связь</button>
+          </div>
           <button>Создать</button>
         </form>
       </details>
       <article className="panel table-panel">
         <h2>Клиенты</h2>
         <table className="compact-table"><thead><tr><th>Имя</th><th>Контакты</th><th>Статус</th><th>Объекты</th><th>Каналы</th><th>Устройства</th><th>Действия</th></tr></thead><tbody>
-          {clients.map((client) => <tr key={client.id}><td><strong>{client.name}</strong><br /><small>{client.type}</small></td><td><small>{client.phone || 'тел. нет'}<br />{client.telegram || 'tg нет'}<br />{client.email || 'email нет'}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={() => editClient(client)}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused'} onClick={() => updateClient(client, { status: 'paused' }, 'Клиент на паузе')}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={() => updateClient(client, { status: 'active' }, 'Клиент активен')}>Возобновить</button><button className="small danger" onClick={() => removeClient(client)}>Заблокировать</button></td></tr>)}
+          {clients.map((client) => {
+            const contacts = client.contacts?.length ? client.contacts : [{ label: 'Телефон', value: client.phone }, { label: 'Telegram', value: client.telegram }].filter((item) => item.value);
+            const serviceUntil = client.service_indefinite ? 'бессрочно' : (client.service_end_date || 'дата окончания не указана');
+            return <tr key={client.id}><td><strong>{client.name}</strong><br /><small>{client.type}</small><br /><small>Срок: {client.service_start_date || 'не указан'} - {serviceUntil}</small></td><td><small>{contacts.map((contact) => <span className="contact-line" key={`${contact.label}-${contact.value}`}><strong>{contact.label}:</strong> <ContactValue value={contact.value} /></span>)}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={() => editClient(client)}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused'} onClick={() => updateClient(client, { status: 'paused' }, 'Клиент на паузе')}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={() => updateClient(client, { status: 'active' }, 'Клиент активен')}>Возобновить</button><button className="small danger" onClick={() => removeClient(client)}>Заблокировать</button></td></tr>;
+          })}
         </tbody></table>
       </article>
       <article className="panel wide hierarchy-panel">

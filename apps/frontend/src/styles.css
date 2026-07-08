@@ -97,6 +97,12 @@ input, select {
   outline: none;
 }
 input:focus, select:focus { border-color: rgba(115, 247, 200, 0.6); }
+.inline-check { display: flex; gap: 8px; align-items: center; color: var(--text); font-weight: 800; }
+.inline-check input { width: auto; }
+.contact-editor { display: grid; grid-column: 1 / -1; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: rgba(255,255,255,0.04); }
+.contact-row { display: grid; grid-template-columns: minmax(120px, 180px) minmax(180px, 1fr) auto; gap: 8px; align-items: center; }
+.contact-line { display: block; margin-bottom: 4px; overflow-wrap: anywhere; }
+.contact-line a { color: var(--accent); }
 .table-panel { overflow: auto; }
 table { width: 100%; border-collapse: collapse; min-width: 760px; }
 th, td { padding: 9px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
