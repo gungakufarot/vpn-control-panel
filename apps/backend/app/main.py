@@ -2480,6 +2480,7 @@ def create_client(request: Request, payload: dict[str, Any] = Body(...), user: d
     contacts_payload = payload.get("contacts")
     if not data.get("name"):
         raise HTTPException(status_code=400, detail="name_required")
+    data.setdefault("status", "waiting_config")
     row = insert_row("clients", data)
     if contacts_payload is not None:
         row["contacts"] = replace_client_contacts(str(row["id"]), contacts_payload)
@@ -2511,7 +2512,7 @@ def patch_client(client_id: str, payload: dict[str, Any] = Body(...), _: dict[st
 
 @app.delete("/api/clients/{client_id}")
 def delete_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return update_row("clients", client_id, {"status": "blocked"})
+    return update_row("clients", client_id, {"status": "disabled"})
 
 
 @app.get("/api/sites")
