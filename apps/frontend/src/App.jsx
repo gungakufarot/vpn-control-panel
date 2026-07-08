@@ -44,6 +44,7 @@ const fields = {
   providerProfileId: legacyField(legacy.providerBrand, '_config_id'),
   hiddenProfileUrl: legacyField('masked_', legacy.profile, '_url'),
 };
+const criticalIncidentConfirmation = 'i-understand-this-can-change-customer-access';
 
 const navItems = [
   ['dashboard', 'Главная'],
@@ -192,6 +193,10 @@ function StatusBadge({ status }) {
 
 function routerEffectiveStatus(router) {
   return router?.effective_status || router?.status || router?.[fields.serviceStatus] || 'unknown';
+}
+
+function isArchivedRouter(router) {
+  return ['disabled', 'blocked'].includes(router?.status) || ['disabled', 'blocked'].includes(routerEffectiveStatus(router));
 }
 
 function formatAge(timestamp) {
@@ -399,7 +404,7 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
   }
 
   async function removeClient(client) {
-    if (!window.confirm(`Удалить клиента из активного списка?\n${client.name}`)) return;
+    if (!window.confirm(`Заблокировать клиента в активном списке?\n${client.name}`)) return;
     await api(`/api/clients/${client.id}`, { method: 'DELETE' });
     setMessage('Клиент заблокирован');
     reload();
@@ -422,7 +427,7 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
       <article className="panel table-panel">
         <h2>Клиенты</h2>
         <table className="compact-table"><thead><tr><th>Имя</th><th>Контакты</th><th>Статус</th><th>Объекты</th><th>Каналы</th><th>Устройства</th><th>Действия</th></tr></thead><tbody>
-          {clients.map((client) => <tr key={client.id}><td><strong>{client.name}</strong><br /><small>{client.type}</small></td><td><small>{client.phone || 'тел. нет'}<br />{client.telegram || 'tg нет'}<br />{client.email || 'email нет'}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={() => editClient(client)}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused'} onClick={() => updateClient(client, { status: 'paused' }, 'Клиент на паузе')}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={() => updateClient(client, { status: 'active' }, 'Клиент активен')}>Возобновить</button><button className="small danger" onClick={() => removeClient(client)}>Удалить</button></td></tr>)}
+          {clients.map((client) => <tr key={client.id}><td><strong>{client.name}</strong><br /><small>{client.type}</small></td><td><small>{client.phone || 'тел. нет'}<br />{client.telegram || 'tg нет'}<br />{client.email || 'email нет'}</small></td><td><StatusBadge status={client.status} /></td><td>{client.sites_count}</td><td>{client.internet_channels_count}</td><td>{client.routers_count}</td><td className="row-actions"><button className="small" onClick={() => editClient(client)}>Редактировать</button><button className="small secondary" disabled={client.status === 'paused'} onClick={() => updateClient(client, { status: 'paused' }, 'Клиент на паузе')}>Пауза</button><button className="small secondary" disabled={client.status === 'active'} onClick={() => updateClient(client, { status: 'active' }, 'Клиент активен')}>Возобновить</button><button className="small danger" onClick={() => removeClient(client)}>Заблокировать</button></td></tr>)}
         </tbody></table>
       </article>
       <article className="panel wide hierarchy-panel">
@@ -491,7 +496,7 @@ function SitesPage({ clients, sites, reload }) {
   }
 
   async function removeSite(site) {
-    if (!window.confirm(`Удалить объект из активного списка?\n${site.name}`)) return;
+    if (!window.confirm(`Отключить объект в активном списке?\n${site.name}`)) return;
     await api(`/api/sites/${site.id}`, { method: 'DELETE' });
     setMessage('Объект выключен');
     reload();
@@ -511,7 +516,7 @@ function SitesPage({ clients, sites, reload }) {
           <button disabled={!form.client_id}>Создать</button>
         </form>
       </details>
-      <article className="panel table-panel"><h2>Объекты</h2><table className="compact-table"><thead><tr><th>Название</th><th>Клиент</th><th>Тип</th><th>Город</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{sites.map((site) => <tr key={site.id}><td><strong>{site.name}</strong><br /><small>{site.address_note || ''}</small></td><td>{site.client_name}</td><td>{site.type}</td><td>{site.city || 'нет'}</td><td><StatusBadge status={site.status} /></td><td className="row-actions"><button className="small" onClick={() => editSite(site)}>Редактировать</button><button className="small secondary" disabled={site.status === 'paused'} onClick={() => updateSite(site, { status: 'paused' }, 'Объект на паузе')}>Пауза</button><button className="small secondary" disabled={site.status === 'active'} onClick={() => updateSite(site, { status: 'active' }, 'Объект активен')}>Возобновить</button><button className="small danger" onClick={() => removeSite(site)}>Удалить</button></td></tr>)}</tbody></table></article>
+      <article className="panel table-panel"><h2>Объекты</h2><table className="compact-table"><thead><tr><th>Название</th><th>Клиент</th><th>Тип</th><th>Город</th><th>Статус</th><th>Действия</th></tr></thead><tbody>{sites.map((site) => <tr key={site.id}><td><strong>{site.name}</strong><br /><small>{site.address_note || ''}</small></td><td>{site.client_name}</td><td>{site.type}</td><td>{site.city || 'нет'}</td><td><StatusBadge status={site.status} /></td><td className="row-actions"><button className="small" onClick={() => editSite(site)}>Редактировать</button><button className="small secondary" disabled={site.status === 'paused'} onClick={() => updateSite(site, { status: 'paused' }, 'Объект на паузе')}>Пауза</button><button className="small secondary" disabled={site.status === 'active'} onClick={() => updateSite(site, { status: 'active' }, 'Объект активен')}>Возобновить</button><button className="small danger" onClick={() => removeSite(site)}>Отключить</button></td></tr>)}</tbody></table></article>
     </section>
   );
 }
@@ -721,7 +726,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
   }
 
   async function removeChannel(channel) {
-    if (!window.confirm(`Удалить канал из активного списка?\n${channel.code}`)) return;
+    if (!window.confirm(`Отключить канал в активном списке?\n${channel.code}`)) return;
     await api(`/api/channels/${channel.id}`, { method: 'DELETE' });
     setMessage('Канал выключен');
     reload();
@@ -767,7 +772,7 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
               <td>{channel.code}</td><td>{channel.client_name}</td><td>{channel.site_name}</td><td>{channel.provider_name}</td><td>{channel.current_external_ip}</td>
               <td>{channel[fields.channelProfileTitle] || <Badge tone="warn">не назначен</Badge>}</td><td>{channel.routers_count}</td><td><StatusBadge status={channel.status} /></td>
               <td><select defaultValue="" onClick={(event) => event.stopPropagation()} onChange={(event) => event.target.value && assign(channel.id, event.target.value)}><option value="">Назначить</option>{profiles.filter((config) => !config.assigned_internet_channel_id || config.assigned_internet_channel_id === channel.id).map((config) => <option key={config.id} value={config.id}>{config.title}</option>)}</select></td>
-              <td className="row-actions"><button className="small" onClick={(event) => stopClick(event, () => editChannel(channel))}>Редактировать</button><button className="small secondary" disabled={channel.status === 'paused'} onClick={(event) => stopClick(event, () => updateChannel(channel, { status: 'paused' }, 'Канал на паузе'))}>Пауза</button><button className="small secondary" disabled={channel.status === 'active'} onClick={(event) => stopClick(event, () => updateChannel(channel, { status: 'active' }, 'Канал активен'))}>Возобновить</button><button className="small danger" onClick={(event) => stopClick(event, () => removeChannel(channel))}>Удалить</button></td>
+              <td className="row-actions"><button className="small" onClick={(event) => stopClick(event, () => editChannel(channel))}>Редактировать</button><button className="small secondary" disabled={channel.status === 'paused'} onClick={(event) => stopClick(event, () => updateChannel(channel, { status: 'paused' }, 'Канал на паузе'))}>Пауза</button><button className="small secondary" disabled={channel.status === 'active'} onClick={(event) => stopClick(event, () => updateChannel(channel, { status: 'active' }, 'Канал активен'))}>Возобновить</button><button className="small danger" onClick={(event) => stopClick(event, () => removeChannel(channel))}>Отключить</button></td>
             </tr>
           ))}
         </tbody></table>
@@ -803,7 +808,7 @@ function routerApplyReasons(router, backupStatus) {
   if (!router.internet_channel_id) reasons.push('router_not_bound_to_internet_channel');
   if (!router[fields.assignedProfileId]) reasons.push('internet_channel_has_no_assigned_profile');
   if (!router[fields.assignedProfileMask]) reasons.push('assigned_profile_has_no_encrypted_url');
-  if (backupStatus?.status !== 'ready') reasons.push('backup_status_not_ready');
+  if (backupStatus && backupStatus.status !== 'ready') reasons.push('backup_status_not_ready');
   return reasons;
 }
 
@@ -870,14 +875,16 @@ function DeviceDetail({ router, tasks, incidents }) {
 function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter, reload }) {
   const [message, setMessage] = useState('');
   const [selectedRouterId, setSelectedRouterId] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
 
   const visibleRouters = routers.filter((router) => {
     const effective = routerEffectiveStatus(router);
+    if (!showArchived && isArchivedRouter(router)) return false;
     if (filter?.status === 'online') return ['online', 'active', 'waiting_config', deviceReadyState].includes(effective);
-    if (filter?.status === 'offline') return ['offline', 'error', 'disabled'].includes(effective);
+    if (filter?.status === 'offline') return ['offline', 'error'].includes(effective) || (showArchived && effective === 'disabled');
     return true;
   });
-  const selectedRouter = routers.find((router) => router.id === selectedRouterId) || visibleRouters[0];
+  const selectedRouter = visibleRouters.find((router) => router.id === selectedRouterId) || visibleRouters[0];
 
   async function action(router, path, body = {}) {
     setMessage('');
@@ -901,9 +908,10 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
   }
 
   async function removeRouter(router) {
-    if (!window.confirm(`Удалить устройство из активного списка?\n${router.name || router.hostname}`)) return;
+    if (!window.confirm(`Отключить устройство и убрать его из активного списка?\n${router.name || router.hostname}`)) return;
     await api(`/api/devices/${router.id}`, { method: 'DELETE' });
-    setMessage('Устройство выключено');
+    setSelectedRouterId('');
+    setMessage('Устройство отключено и перемещено в архив');
     reload();
   }
 
@@ -914,7 +922,7 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
       return;
     }
     const c = readiness.confirmation;
-    const ok = window.confirm(`Это действие изменит профиль доступа на устройстве.\nПеред изменением будет создан backup.\nЕсли проверка не пройдёт, будет выполнен rollback.\nПолная ссылка профиля не будет показана в логах.\nПродолжить?\n\nУстройство: ${c.router}\nКанал: ${c.internet_channel}\nПрофиль: ${c[fields.hiddenProfileUrl]}\nВерсия: ${c.config_version}\nПоле: ${c[legacyField(legacy.deviceService, '_field')]}\nПорт: ${c[fields.linkPort]}`);
+    const ok = window.confirm(`Это действие изменит профиль доступа на устройстве.\nПеред изменением будет создан backup.\nЕсли проверка не пройдёт, будет выполнен rollback.\nПолная ссылка профиля не будет показана в логах.\nПродолжить?\n\nУстройство: ${c.router}\nКанал: ${c.internet_channel}\nПрофиль: ${neutralText(c.masked_vpn_url || 'скрыто')}\nВерсия: ${c.config_version || 'нет'}\nПоле: ${neutralText(c.podkop_field || 'не подтверждено')}\nПорт: ${c.mixed_proxy_port || 'не подтвержден'}`);
     if (!ok) return;
     await action(router, `/api/devices/${router.id}/commands/apply-current-config`, { confirm: true });
   }
@@ -934,7 +942,10 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
   return (
     <section className="stack compact-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
-      <article className="panel"><button onClick={createMockDevice}>Создать тестовое устройство</button></article>
+      <article className="panel action-row">
+        <button className="small secondary" onClick={() => setShowArchived((value) => !value)}>{showArchived ? 'Скрыть отключённые' : 'Показать отключённые'}</button>
+        <details className="diagnostics"><summary>Тестовые инструменты</summary><button className="small" onClick={createMockDevice}>Создать тестовое устройство</button></details>
+      </article>
       <article className="panel table-panel">
         <h2>Устройства</h2>
         <table className="compact-table"><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Последняя связь</th><th>Внешний IP</th><th>Проверка</th><th>Задача</th><th>Профиль</th><th>Действия</th></tr></thead><tbody>
@@ -956,7 +967,7 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
                   <button className="small" onClick={(event) => stopClick(event, () => editRouter(router))}>Редактировать</button>
                   <button className="small secondary" disabled={router.status === 'paused'} onClick={(event) => stopClick(event, () => updateRouter(router, { status: 'paused' }, 'Устройство на паузе'))}>Пауза</button>
                   <button className="small secondary" disabled={router.status === 'active'} onClick={(event) => stopClick(event, () => updateRouter(router, { status: 'active' }, 'Устройство активно'))}>Возобновить</button>
-                  <button className="small danger" onClick={(event) => stopClick(event, () => removeRouter(router))}>Удалить</button>
+                  <button className="small danger" disabled={isArchivedRouter(router)} onClick={(event) => stopClick(event, () => removeRouter(router))}>Отключить</button>
                   <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/run-healthcheck`))}>Проверить связь</button>
                   <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/audit`))}>Диагностика</button>
                   <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/rollback-test`))}>Тест rollback</button>
@@ -1026,7 +1037,7 @@ function ProvidersPage({ clients, accounts, reload }) {
       <article className="panel table-panel">
         <h2>Поставщики</h2>
         <table><thead><tr><th>Название</th><th>Владелец</th><th>Статус</th><th>Последняя синхронизация</th><th>Ключ</th><th>Действия</th></tr></thead><tbody>
-          {accounts.map((account) => <tr key={account.id}><td>{account.label}</td><td>{account.owner_type}</td><td><StatusBadge status={account.api_status} /></td><td>{account.last_sync_at || 'нет'}</td><td>{account.api_key_masked}</td><td className="row-actions"><button className="small" onClick={() => editAccount(account)}>Редактировать</button><button className="small danger" onClick={() => removeAccount(account)}>Удалить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/test`)}>Проверить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/sync`)}>Синхронизировать</button></td></tr>)}
+          {accounts.map((account) => <tr key={account.id}><td>{account.label}</td><td>{account.owner_type}</td><td><StatusBadge status={account.api_status} /></td><td>{account.last_sync_at || 'нет'}</td><td>{account.api_key_masked}</td><td className="row-actions"><button className="small" onClick={() => editAccount(account)}>Редактировать</button><button className="small danger" onClick={() => removeAccount(account)}>Отключить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/test`)}>Проверить</button><button className="small" onClick={() => action(`/api/providers/accounts/${account.id}/sync`)}>Синхронизировать</button></td></tr>)}
         </tbody></table>
       </article>
     </section>
@@ -1098,7 +1109,7 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
           {visibleProfiles.map((config) => {
             const channel = channels.find((item) => item.id === config.assigned_internet_channel_id || item[fields.channelProfileId] === config.id);
             const devices = routers.filter((router) => router.internet_channel_id === channel?.id);
-            return <tr key={config.id}><td><strong>{config.title}</strong><br /><small>{config[fields.providerProfileId] || ''}</small></td><td>{config.source_type}</td><td>{config.config_version}</td><td>{config.protocol}</td><td><small>{config.last_refreshed_at || config.last_synced_at || 'нет'}<br />{config.synced_external_change ? 'есть внешнее изменение' : ''}</small></td><td>{config.assigned_channel_code || 'не назначен'}</td><td><StatusBadge status={config.status} /></td><td>{neutralText(config.connection_url_masked)}</td><td className="row-actions"><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small secondary" disabled={config.status === 'paused'} onClick={() => updateProfile(config, { status: 'paused' }, 'Профиль на паузе')}>Пауза</button><button className="small secondary" disabled={config.status === 'assigned' || config.status === 'free'} onClick={() => updateProfile(config, { status: config.assigned_channel_code ? 'assigned' : 'free' }, 'Профиль активен')}>Возобновить</button><button className="small danger" onClick={() => removeProfile(config)}>Удалить</button><button className="small" onClick={() => refreshProfile(config, 'refresh_only')}>Обновить профиль</button><button className="small" disabled={!devices[0]} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button></td></tr>;
+            return <tr key={config.id}><td><strong>{config.title}</strong><br /><small>{config[fields.providerProfileId] || ''}</small></td><td>{config.source_type}</td><td>{config.config_version}</td><td>{config.protocol}</td><td><small>{config.last_refreshed_at || config.last_synced_at || 'нет'}<br />{config.synced_external_change ? 'есть внешнее изменение' : ''}</small></td><td>{config.assigned_channel_code || 'не назначен'}</td><td><StatusBadge status={config.status} /></td><td>{neutralText(config.connection_url_masked)}</td><td className="row-actions"><select defaultValue="" onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small secondary" disabled={config.status === 'paused'} onClick={() => updateProfile(config, { status: 'paused' }, 'Профиль на паузе')}>Пауза</button><button className="small secondary" disabled={config.status === 'assigned' || config.status === 'free'} onClick={() => updateProfile(config, { status: config.assigned_channel_code ? 'assigned' : 'free' }, 'Профиль активен')}>Возобновить</button><button className="small danger" onClick={() => removeProfile(config)}>Отключить</button><button className="small" onClick={() => refreshProfile(config, 'refresh_only')}>Обновить профиль</button><button className="small" disabled={!devices[0]} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button></td></tr>;
           })}
         </tbody></table>
       </article>
@@ -1265,21 +1276,37 @@ function TasksPage({ tasks }) {
 }
 
 function IncidentsPage({ incidents, filter, reload }) {
+  const [message, setMessage] = useState('');
   const visible = incidents.filter((incident) => !filter?.status || incident.status === filter.status);
-  async function action(id, name) {
-    await api(`/api/incidents/${id}/${name}`, { method: 'POST', body: JSON.stringify({}) });
-    reload();
+  async function action(incident, name) {
+    const body = {};
+    if (incident.severity === 'critical' && ['resolve', 'ignore'].includes(name)) {
+      const verb = name === 'resolve' ? 'закрыть' : 'игнорировать';
+      const ok = window.confirm(`Это critical incident. Чтобы ${verb} его, подтвердите ручное решение.\n\nПодтверждение: ${criticalIncidentConfirmation}`);
+      if (!ok) return;
+      body.confirm = criticalIncidentConfirmation;
+    }
+    try {
+      await api(`/api/incidents/${incident.id}/${name}`, { method: 'POST', body: JSON.stringify(body) });
+      setMessage('Инцидент обновлён');
+      reload();
+    } catch (err) {
+      setMessage(`Ошибка: ${err.message}`);
+    }
   }
   return (
-    <article className="panel table-panel">
-      <h2>Инциденты</h2>
-      <table><thead><tr><th>Тип</th><th>Статус</th><th>Клиент</th><th>Канал</th><th>Устройство</th><th>Последняя проверка</th><th>Сколько секунд ошибка</th><th>Dry-run decision</th><th>Would refresh</th><th>Reason</th><th>Cooldown state</th><th>Attempts remaining</th><th>Действия</th></tr></thead><tbody>
-        {visible.map((incident) => {
-          const decision = incident.dry_run_decision || {};
-          return <tr key={incident.id}><td>{neutralText(incident.incident_type || incident.title)}</td><td><Badge tone={statusTone(incident.status)}>{incident.status}</Badge></td><td>{incident.client_name || ''}</td><td>{incident.internet_channel_code || ''}</td><td>{incident.router_name || ''}</td><td>{incident.last_seen_at || incident.updated_at || incident.created_at}</td><td>{incident.failed_seconds || 0}</td><td>{decisionMessage(decision)}</td><td>{decision.would_refresh ? 'yes' : 'no'}</td><td>{neutralText(decision.reason || 'нет')}</td><td>{decision.cooldown_active ? 'active' : 'none'}</td><td>{decision.attempts_remaining ?? 'нет'}</td><td><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'acknowledge')}>Принять</button><button className="small" disabled={!['open', 'acknowledged'].includes(incident.status)} onClick={() => action(incident.id, 'resolve')}>Закрыть</button><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident.id, 'ignore')}>Игнорировать</button></td></tr>;
-        })}
-      </tbody></table>
-    </article>
+    <section className="stack compact-page">
+      {message && <article className="panel notice"><strong>{message}</strong></article>}
+      <article className="panel table-panel">
+        <h2>Инциденты</h2>
+        <table><thead><tr><th>Тип</th><th>Статус</th><th>Критичность</th><th>Клиент</th><th>Канал</th><th>Устройство</th><th>Последняя проверка</th><th>Сколько секунд ошибка</th><th>Dry-run decision</th><th>Would refresh</th><th>Reason</th><th>Cooldown state</th><th>Attempts remaining</th><th>Действия</th></tr></thead><tbody>
+          {visible.map((incident) => {
+            const decision = incident.dry_run_decision || {};
+            return <tr key={incident.id}><td>{neutralText(incident.incident_type || incident.title)}</td><td><Badge tone={statusTone(incident.status)}>{incident.status}</Badge></td><td><Badge tone={incident.severity === 'critical' ? 'danger' : 'neutral'}>{incident.severity || 'нет'}</Badge></td><td>{incident.client_name || ''}</td><td>{incident.internet_channel_code || ''}</td><td>{incident.router_name || ''}</td><td>{incident.last_seen_at || incident.updated_at || incident.created_at}</td><td>{incident.failed_seconds || 0}</td><td>{decisionMessage(decision)}</td><td>{decision.would_refresh ? 'yes' : 'no'}</td><td>{neutralText(decision.reason || 'нет')}</td><td>{decision.cooldown_active ? 'active' : 'none'}</td><td>{decision.attempts_remaining ?? 'нет'}</td><td><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident, 'acknowledge')}>Принять</button><button className="small" disabled={!['open', 'acknowledged'].includes(incident.status)} onClick={() => action(incident, 'resolve')}>Закрыть</button><button className="small" disabled={incident.status !== 'open'} onClick={() => action(incident, 'ignore')}>Игнорировать</button></td></tr>;
+          })}
+        </tbody></table>
+      </article>
+    </section>
   );
 }
 
@@ -1395,37 +1422,101 @@ function App() {
   const [error, setError] = useState('');
   const [data, setData] = useState({ clients: [], sites: [], channels: [], routers: [], accounts: [], profiles: [], tokens: [], logs: [], tasks: [], incidents: [], backups: [], backupSettings: null, systemLinks: null, status: null, backupStatus: null });
 
-  async function loadAll() {
-    setError('');
-    const status = await api('/api/system/status');
-    const [clients, sites, channels, routers, accounts, profiles, tokens, backupStatus, backups, backupSettings, systemLinks, logs, tasks, incidents] = await Promise.all([
-      api('/api/clients'),
-      api('/api/sites'),
-      api('/api/channels'),
-      api('/api/devices'),
-      api('/api/providers/accounts'),
-      api('/api/access-profiles'),
-      api('/api/setup-links'),
-      api('/api/backups/status'),
-      api('/api/backups'),
-      api('/api/backups/settings'),
-      api('/api/system/links'),
-      api('/api/audit-logs'),
-      api('/api/tasks'),
-      api('/api/incidents'),
-    ]);
-    setData({ clients, sites, channels, routers, accounts, profiles, tokens, backupStatus, backups, backupSettings, systemLinks, logs, tasks, incidents, status });
+  const dataLoaders = {
+    status: () => api('/api/system/status'),
+    clients: () => api('/api/clients'),
+    sites: () => api('/api/sites'),
+    channels: () => api('/api/channels'),
+    routers: () => api('/api/devices'),
+    accounts: () => api('/api/providers/accounts'),
+    profiles: () => api('/api/access-profiles'),
+    tokens: () => api('/api/setup-links'),
+    backupStatus: () => api('/api/backups/status'),
+    backups: () => api('/api/backups'),
+    backupSettings: () => api('/api/backups/settings'),
+    systemLinks: () => api('/api/system/links'),
+    logs: () => api('/api/audit-logs'),
+    tasks: () => api('/api/tasks'),
+    incidents: () => api('/api/incidents'),
+  };
+
+  async function loadData(keys, options = {}) {
+    if (options.clearError !== false) setError('');
+    const entries = await Promise.all(keys.map(async (key) => [key, await dataLoaders[key]() ]));
+    setData((current) => ({ ...current, ...Object.fromEntries(entries) }));
+  }
+
+  function loadInitialData() {
+    return loadData(['status', 'clients', 'sites', 'channels', 'routers', 'accounts', 'profiles', 'tokens', 'backups', 'backupSettings', 'systemLinks', 'logs', 'tasks', 'incidents']);
+  }
+
+  function reloadPage(keys) {
+    return () => loadData(keys).catch((err) => setError(err.message));
+  }
+
+  const reloadDashboard = reloadPage(['status', 'clients', 'channels', 'routers', 'profiles', 'incidents']);
+  const reloadClients = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles']);
+  const reloadSites = reloadPage(['clients', 'sites']);
+  const reloadChannels = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents']);
+  const reloadRouters = reloadPage(['routers', 'channels', 'tasks', 'incidents']);
+  const reloadProviders = reloadPage(['clients', 'accounts']);
+  const reloadProfiles = reloadPage(['profiles', 'channels', 'routers']);
+  const reloadEnrollment = reloadPage(['clients', 'sites', 'channels', 'tokens', 'systemLinks']);
+  const reloadBackups = reloadPage(['backupStatus', 'backups', 'backupSettings', 'systemLinks']);
+  const reloadIncidents = reloadPage(['incidents']);
+  const reloadSettings = reloadPage(['status']);
+
+  function loadCurrentPage() {
+    const loaders = {
+      dashboard: reloadDashboard,
+      clients: reloadClients,
+      sites: reloadSites,
+      channels: reloadChannels,
+      routers: reloadRouters,
+      providers: reloadProviders,
+      profiles: reloadProfiles,
+      enrollment: reloadEnrollment,
+      backups: reloadBackups,
+      incidents: reloadIncidents,
+      settings: reloadSettings,
+      tasks: reloadPage(['tasks']),
+      logs: reloadPage(['logs']),
+    };
+    return (loaders[page] || (() => loadInitialData().catch((err) => setError(err.message))))();
   }
 
   useEffect(() => {
-    api('/api/auth/me')
-      .then((result) => {
+    let cancelled = false;
+    async function boot() {
+      try {
+        const result = await api('/api/auth/me');
+        if (cancelled) return;
         setUser(result.user);
-        return loadAll();
-      })
-      .catch(() => setUser(null))
-      .finally(() => setLoading(false));
+        try {
+          await loadInitialData();
+        } catch (err) {
+          if (!cancelled) setError(err.message);
+        }
+      } catch {
+        if (!cancelled) setUser(null);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    boot();
+    return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    if (page === 'backups') {
+      reloadBackups();
+      return;
+    }
+    if (page === 'dashboard' && !data.backupStatus) {
+      loadData(['backupStatus'], { clearError: false }).catch(() => {});
+    }
+  }, [page, user]);
 
   async function logout() {
     await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({}) });
@@ -1448,7 +1539,7 @@ function App() {
 
   if (loading) return <div className="loading">Загрузка...</div>;
   if (window.location.pathname === '/reset-password') return <ResetPasswordPage />;
-  if (!user) return <Login onLogin={(loggedUser) => { setUser(loggedUser); loadAll().catch((err) => setError(err.message)); }} />;
+  if (!user) return <Login onLogin={(loggedUser) => { setUser(loggedUser); loadInitialData().catch((err) => setError(err.message)); }} />;
 
   return (
     <div className="app-shell">
@@ -1464,24 +1555,24 @@ function App() {
               <span className="profile-avatar">{userInitial(user.email)}</span>
               <span className="profile-label"><strong>Профиль</strong><small>{user.email}</small></span>
             </button>
-            <button className="small" onClick={() => loadAll().catch((err) => setError(err.message))}>Обновить</button>
+            <button className="small" onClick={loadCurrentPage}>Обновить</button>
             <button className="small" onClick={logout}>Выйти</button>
           </div>
         </header>
         {error && <p className="error">{error}</p>}
         {page === 'dashboard' && <Dashboard backupStatus={data.backupStatus} channels={data.channels} routers={data.routers} profiles={data.profiles} incidents={data.incidents} onNavigate={navigateWithFilter} />}
-        {page === 'clients' && <ClientsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} reload={loadAll} />}
-        {page === 'sites' && <SitesPage clients={data.clients} sites={data.sites} reload={loadAll} />}
-        {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={loadAll} />}
-        {page === 'routers' && <RoutersPage routers={data.routers} channels={data.channels} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={loadAll} />}
-        {page === 'providers' && <ProvidersPage clients={data.clients} accounts={data.accounts} reload={loadAll} />}
-        {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} routers={data.routers} filter={pageFilter} reload={loadAll} />}
+        {page === 'clients' && <ClientsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} reload={reloadClients} />}
+        {page === 'sites' && <SitesPage clients={data.clients} sites={data.sites} reload={reloadSites} />}
+        {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={reloadChannels} />}
+        {page === 'routers' && <RoutersPage routers={data.routers} channels={data.channels} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={reloadRouters} />}
+        {page === 'providers' && <ProvidersPage clients={data.clients} accounts={data.accounts} reload={reloadProviders} />}
+        {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} routers={data.routers} filter={pageFilter} reload={reloadProfiles} />}
         {page === 'tasks' && <TasksPage tasks={data.tasks} />}
-        {page === 'incidents' && <IncidentsPage incidents={data.incidents} filter={pageFilter} reload={loadAll} />}
-        {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} systemLinks={data.systemLinks} reload={loadAll} />}
-        {page === 'backups' && <BackupsPage backupStatus={data.backupStatus} backups={data.backups} backupSettings={data.backupSettings} systemLinks={data.systemLinks} reload={loadAll} />}
+        {page === 'incidents' && <IncidentsPage incidents={data.incidents} filter={pageFilter} reload={reloadIncidents} />}
+        {page === 'enrollment' && <EnrollmentPage clients={data.clients} sites={data.sites} channels={data.channels} tokens={data.tokens} systemLinks={data.systemLinks} reload={reloadEnrollment} />}
+        {page === 'backups' && <BackupsPage backupStatus={data.backupStatus} backups={data.backups} backupSettings={data.backupSettings} systemLinks={data.systemLinks} reload={reloadBackups} />}
         {page === 'logs' && <LogsPage logs={data.logs} />}
-        {page === 'settings' && <SettingsPage status={data.status} user={user} reload={loadAll} onEmailChanged={() => setUser(null)} />}
+        {page === 'settings' && <SettingsPage status={data.status} user={user} reload={reloadSettings} onEmailChanged={() => setUser(null)} />}
       </main>
     </div>
   );
