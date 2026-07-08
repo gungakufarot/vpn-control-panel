@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     install_base_url: str = "https://install.example-control.test"
     telegram_bot_token: str = ""
     telegram_chat_id: str = ""
+    telegram_relay_url: str = ""
+    telegram_relay_token: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -649,12 +651,23 @@ def telegram_status() -> dict[str, Any]:
         "configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
         "bot_token_present": bool(settings.telegram_bot_token),
         "chat_id_present": bool(settings.telegram_chat_id),
+        "relay_configured": bool(settings.telegram_relay_url),
     }
 
 
 def send_telegram_message(text: str) -> dict[str, Any]:
     if not settings.telegram_bot_token or not settings.telegram_chat_id:
         raise HTTPException(status_code=400, detail="telegram_not_configured")
+    if settings.telegram_relay_url:
+        headers = {"X-Telegram-Relay-Token": settings.telegram_relay_token} if settings.telegram_relay_token else {}
+        try:
+            with httpx.Client(timeout=20) as client:
+                response = client.post(settings.telegram_relay_url, headers=headers, json={"text": text})
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail="telegram_send_failed") from exc
+        if response.status_code < 200 or response.status_code >= 300:
+            raise HTTPException(status_code=502, detail="telegram_send_failed")
+        return {"status": "sent"}
     url = f"https://api.telegram.org/bot{settings.telegram_bot_token}/sendMessage"
     try:
         with httpx.Client(timeout=20) as client:

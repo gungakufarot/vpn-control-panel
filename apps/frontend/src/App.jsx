@@ -1795,6 +1795,7 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
           <p className="muted">Token не хранится в git и не выводится в интерфейс. Статус показывает только наличие переменных окружения.</p>
           <div className="status-row"><span>Bot token</span><strong>{telegram?.bot_token_present ? 'задан' : 'нет'}</strong></div>
           <div className="status-row"><span>Chat ID</span><strong>{telegram?.chat_id_present ? 'задан' : 'нет'}</strong></div>
+          <div className="status-row"><span>Relay</span><strong>{telegram?.relay_configured ? 'включён' : 'прямое подключение'}</strong></div>
           <button disabled={!telegram?.configured} onClick={sendTelegramTest}>Отправить тест</button>
           <button disabled={!telegram?.configured} onClick={checkTelegramExpirations}>Проверить сроки конфигов</button>
           {telegram?.recent_events?.length > 0 && <div className="client-status-list">{telegram.recent_events.map((event, index) => <div className="client-status-row" key={`${event.created_at}-${index}`}><div><strong>{event.event_type}</strong><small>{event.status} / {event.sent_at || event.created_at}</small>{event.error_message && <small>{event.error_message}</small>}</div><StatusBadge status={event.status} /></div>)}</div>}
