@@ -200,7 +200,7 @@ function isArchivedRouter(router) {
 }
 
 function isDeletedClient(client) {
-  return ['disabled', 'blocked'].includes(client?.status);
+  return client?.status === 'disabled';
 }
 
 function isDeletedProviderAccount(account) {
