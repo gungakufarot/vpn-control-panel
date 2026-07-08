@@ -1,4 +1,4 @@
-import React, { useEffect, useState, startTransition } from 'react';
+import React, { useEffect, useRef, useState, startTransition } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
@@ -496,7 +496,7 @@ function Dashboard({ backupStatus, clients, channels, routers, profiles, inciden
   );
 }
 
-function ClientOverviewCard({ clientId, onMessage, onReload }) {
+function ClientOverviewCard({ clientId, onMessage, onReload, onSetupCommand }) {
   const [overview, setOverview] = useState(null);
   const [setupCommands, setSetupCommands] = useState({});
 
@@ -509,6 +509,7 @@ function ClientOverviewCard({ clientId, onMessage, onReload }) {
   async function refreshRouterSetup(router, silent = false) {
     const data = await api(`/api/routers/${router.id}/setup-link/refresh`, { method: 'POST', body: JSON.stringify({ install_mode: 'execute', expires_in_minutes: 15 }) });
     setSetupCommands((current) => ({ ...current, [router.id]: data.command }));
+    if (data.command) onSetupCommand?.(data.command);
     if (!silent) onMessage(`Installer-команда обновлена для ${router.name || router.hostname || 'роутера'}`);
     loadOverview().catch(() => {});
     return data;
@@ -707,7 +708,7 @@ function ClientsPage({ clients, sites, channels, routers, profiles, reload }) {
           })}
         </tbody></table>
       </article>
-      <ClientOverviewCard clientId={selectedClient?.id || ''} onMessage={setMessage} onReload={reload} />
+      <ClientOverviewCard clientId={selectedClient?.id || ''} onMessage={setMessage} onReload={reload} onSetupCommand={setSetupCommand} />
       <article className="panel wide hierarchy-panel">
         <h2>Карта клиентов</h2>
         <div className="hierarchy-tree">
@@ -1695,12 +1696,22 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
 
   useEffect(() => {
     let cancelled = false;
-    api('/api/notifications/telegram/status').then((data) => {
-      if (!cancelled) setTelegram(data);
-    }).catch(() => {
-      if (!cancelled) setTelegram({ configured: false });
-    });
-    return () => { cancelled = true; };
+    async function refreshTelegramStatus() {
+      try {
+        const data = await api('/api/notifications/telegram/status');
+        if (!cancelled) setTelegram(data);
+      } catch {
+        if (!cancelled) setTelegram({ configured: false });
+      }
+    }
+    refreshTelegramStatus();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) refreshTelegramStatus();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   async function changePassword(event) {
@@ -1732,16 +1743,25 @@ function SettingsPage({ status, user, reload, onEmailChanged }) {
   }
 
   async function sendTelegramTest() {
-    const data = await api('/api/notifications/telegram/test', { method: 'POST', body: JSON.stringify({}) });
-    setTelegram(data);
-    setMessage('Тестовое Telegram-уведомление отправлено');
+    try {
+      await api('/api/notifications/telegram/test', { method: 'POST', body: JSON.stringify({}) });
+      const fresh = await api('/api/notifications/telegram/status');
+      setTelegram(fresh);
+      setMessage('Тестовое Telegram-уведомление отправлено');
+    } catch (err) {
+      setMessage(`Telegram test: ${err.message}`);
+    }
   }
 
   async function checkTelegramExpirations() {
-    const data = await api('/api/notifications/telegram/check-expirations', { method: 'POST', body: JSON.stringify({}) });
-    setMessage(`Проверка сроков завершена. Отправлено: ${data.sent?.length || 0}, пропущено: ${data.skipped?.length || 0}`);
-    const fresh = await api('/api/notifications/telegram/status');
-    setTelegram(fresh);
+    try {
+      const data = await api('/api/notifications/telegram/check-expirations', { method: 'POST', body: JSON.stringify({}) });
+      setMessage(`Проверка сроков завершена. Отправлено: ${data.sent?.length || 0}, пропущено: ${data.skipped?.length || 0}`);
+      const fresh = await api('/api/notifications/telegram/status');
+      setTelegram(fresh);
+    } catch (err) {
+      setMessage(`Проверка сроков конфигов: ${err.message}`);
+    }
   }
 
   return (
@@ -1828,6 +1848,9 @@ function App() {
   const [pageFilter, setPageFilter] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastRefreshAt, setLastRefreshAt] = useState(null);
+  const refreshInFlight = useRef(false);
   const [data, setData] = useState({ clients: [], sites: [], channels: [], routers: [], accounts: [], profiles: [], tokens: [], logs: [], tasks: [], incidents: [], backups: [], backupSettings: null, systemLinks: null, status: null, backupStatus: null });
 
   const dataLoaders = {
@@ -1849,9 +1872,18 @@ function App() {
   };
 
   async function loadData(keys, options = {}) {
+    if (options.skipIfBusy && refreshInFlight.current) return;
     if (options.clearError !== false) setError('');
-    const entries = await Promise.all(keys.map(async (key) => [key, await dataLoaders[key]() ]));
-    setData((current) => ({ ...current, ...Object.fromEntries(entries) }));
+    refreshInFlight.current = true;
+    setRefreshing(true);
+    try {
+      const entries = await Promise.all(keys.map(async (key) => [key, await dataLoaders[key]() ]));
+      setData((current) => ({ ...current, ...Object.fromEntries(entries) }));
+      setLastRefreshAt(new Date());
+    } finally {
+      refreshInFlight.current = false;
+      setRefreshing(false);
+    }
   }
 
   function loadInitialData() {
@@ -1874,24 +1906,24 @@ function App() {
   const reloadIncidents = reloadPage(['incidents']);
   const reloadSettings = reloadPage(['status']);
   const reloadTasks = reloadPage(['tasks']);
+  const refreshKeysByPage = {
+    dashboard: ['status', 'clients', 'channels', 'routers', 'profiles', 'incidents'],
+    clients: ['clients', 'sites', 'channels', 'routers', 'profiles'],
+    sites: ['clients', 'sites'],
+    channels: ['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents'],
+    routers: ['routers', 'channels', 'tasks', 'incidents'],
+    providers: ['clients', 'accounts'],
+    profiles: ['profiles', 'channels', 'routers'],
+    enrollment: ['clients', 'sites', 'channels', 'tokens', 'systemLinks'],
+    backups: ['backupStatus', 'backups', 'backupSettings', 'systemLinks'],
+    incidents: ['incidents'],
+    settings: ['status'],
+    tasks: ['tasks'],
+    logs: ['logs'],
+  };
 
   function loadCurrentPage() {
-    const loaders = {
-      dashboard: reloadDashboard,
-      clients: reloadClients,
-      sites: reloadSites,
-      channels: reloadChannels,
-      routers: reloadRouters,
-      providers: reloadProviders,
-      profiles: reloadProfiles,
-      enrollment: reloadEnrollment,
-      backups: reloadBackups,
-      incidents: reloadIncidents,
-      settings: reloadSettings,
-      tasks: reloadTasks,
-      logs: reloadPage(['logs']),
-    };
-    return (loaders[page] || (() => loadInitialData().catch((err) => setError(err.message))))();
+    return loadData(refreshKeysByPage[page] || Object.keys(dataLoaders)).catch((err) => setError(err.message));
   }
 
   useEffect(() => {
@@ -1925,6 +1957,16 @@ function App() {
     if (page === 'dashboard' && !data.backupStatus) {
       loadData(['backupStatus'], { clearError: false }).catch(() => {});
     }
+  }, [page, user]);
+
+  useEffect(() => {
+    if (!user) return undefined;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        loadData(refreshKeysByPage[page] || Object.keys(dataLoaders), { clearError: false, skipIfBusy: true }).catch(() => {});
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
   }, [page, user]);
 
   async function logout() {
@@ -1964,6 +2006,7 @@ function App() {
               <span className="profile-avatar">{userInitial(user.email)}</span>
               <span className="profile-label"><strong>Профиль</strong><small>{user.email}</small></span>
             </button>
+            <span className="refresh-indicator">{refreshing ? 'Обновляю...' : 'Автообновление 5 сек'}{lastRefreshAt ? ` · ${formatDateTime(lastRefreshAt.toISOString())}` : ''}</span>
             <button className="small" onClick={loadCurrentPage}>Обновить</button>
             <button className="small" onClick={logout}>Выйти</button>
           </div>

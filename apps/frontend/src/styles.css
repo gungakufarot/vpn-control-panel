@@ -69,6 +69,7 @@ nav button.active, nav button:hover { border-color: var(--line); background: rgb
 .topbar h1 { margin: 0; font-size: clamp(1.8rem, 3vw, 3.1rem); letter-spacing: -0.06em; }
 .userbox { display: flex; gap: 8px; align-items: center; color: var(--muted); }
 .profile-button { display: flex; gap: 10px; align-items: center; max-width: 280px; padding: 7px 10px; color: var(--text); background: rgba(255,255,255,0.08); border: 1px solid var(--line); border-radius: 999px; }
+.refresh-indicator { padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,0.05); font-size: 0.82rem; white-space: nowrap; }
 .profile-avatar { display: inline-grid; width: 34px; height: 34px; place-items: center; flex: 0 0 auto; border-radius: 50%; color: #06111f; background: linear-gradient(135deg, var(--accent), var(--blue)); font-weight: 950; }
 .profile-avatar.large { width: 52px; height: 52px; font-size: 1.25rem; }
 .profile-label { display: grid; min-width: 0; text-align: left; line-height: 1.2; }

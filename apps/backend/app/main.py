@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -378,10 +379,16 @@ def audit_log(
     ip_address: str | None = None,
 ) -> None:
     safe_metadata = sanitize_value(metadata or {})
+    safe_ip_address = None
+    if ip_address:
+        try:
+            safe_ip_address = str(ipaddress.ip_address(str(ip_address)))
+        except ValueError:
+            safe_ip_address = None
     execute(
         "insert into audit_logs(actor_id, action, entity_type, entity_id, metadata_json, ip_address) "
         "values (%s, %s, %s, %s, %s::jsonb, %s)",
-        (actor_id, action, entity_type, entity_id, json.dumps(safe_metadata), ip_address),
+        (actor_id, action, entity_type, entity_id, json.dumps(safe_metadata), safe_ip_address),
     )
 
 
