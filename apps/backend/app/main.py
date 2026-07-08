@@ -1401,6 +1401,44 @@ def create_router_command(router_id: str, command_type: str, payload: dict[str, 
     return row
 
 
+def queue_initial_provision_if_ready(router_id: str) -> dict[str, Any] | None:
+    context = get_router_apply_context(router_id)
+    if not context.get("internet_channel_id") or not context.get("vpn_config_id") or not context.get("connection_url_secret_id"):
+        return None
+    existing = query_one(
+        "select id from commands where router_id = %s and status in ('queued', 'running') "
+        "and command_type in ('initial_provision_podkop_profile', 'apply_connection_url') limit 1",
+        (router_id,),
+    )
+    if existing:
+        return None
+    command_payload = {
+        "podkop_url_field": context.get("podkop_url_field") or "podkop.main.proxy_string",
+        "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+        "url_secret_id": str(context.get("connection_url_secret_id")),
+        "rollback_on_fail": True,
+        "vpn_config_id": str(context.get("vpn_config_id")),
+        "initial_provision": True,
+        "phase": "initial_enrollment",
+        "masked_vpn_url": context.get("connection_url_masked"),
+        "config_version": context.get("config_version"),
+    }
+    command = create_router_command(
+        router_id,
+        "initial_provision_podkop_profile",
+        command_payload,
+        str(context.get("internet_channel_id")),
+        context.get("config_version"),
+    )
+    audit_log(
+        "initial_provision_command_created",
+        "router",
+        router_id,
+        {"command_id": str(command["id"]), "profile_id": str(context.get("vpn_config_id")), "config_version": context.get("config_version")},
+    )
+    return command
+
+
 def normalize_health_status(value: Any) -> str:
     status_value = str(value or "unknown")
     return HEALTH_STATUS_ALIASES.get(status_value, status_value)
@@ -3634,11 +3672,13 @@ async def router_enroll(request: Request) -> dict[str, Any]:
         "update enrollment_tokens set status = 'used', used_count = coalesce(used_count, 0) + 1, used_at = now(), router_id = %s where id = %s",
         (router["id"], token_row["id"]),
     )
+    initial_command = queue_initial_provision_if_ready(str(router["id"]))
     audit_log("router_enrolled", "router", str(router["id"]), {"podkop_status": podkop_status, "internet_channel_id": str(token_row.get("internet_channel_id") or "")})
     return {
         "status": "ok",
         "router_id": router["id"],
         "router_token": router_token,
+        "initial_provision_queued": bool(initial_command),
         "backend_urls": {
             "api_base": settings.public_api_url.rstrip("/"),
             "next_command": "/api/router/next-command",
