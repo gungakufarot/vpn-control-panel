@@ -2983,19 +2983,18 @@ def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: di
             (router_id, channel_id, incident_type, incident_title(incident_type), json.dumps(sanitize_value(details)), event["failed_seconds"], json.dumps(event)),
         )
         audit_log("incident_created", "incident", str(incident["id"]), {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident_type, "source": source})
-        notify_incident_event("incident_created", incident)
     if not incident:
         raise HTTPException(status_code=500, detail="incident_write_failed")
     decision_options = {**(options or {}), "source": source, "is_simulation": source == "simulation"}
     decision = evaluate_auto_refresh_decision(incident, decision_options)
     decision_row = record_decision(incident, decision, source)
-    if not existing:
-        notify_incident_event("incident_decision", incident, decision)
     action = execute_active_auto_refresh(incident, decision, decision_row, source)
     if action:
         decision["active_action_id"] = str(action["id"])
         decision["actual_refresh_executed"] = bool(action.get("actual_refresh_executed"))
         decision["actual_push_executed"] = bool(action.get("actual_push_executed"))
+    if not existing:
+        notify_incident_event("incident_created", incident, decision)
     task = create_incident_task(incident, decision, source) if decision.get("decision_mode") == "dry_run" else None
     execute("update incidents set dry_run_decision = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(decision)), incident["id"]))
     record_watchdog_router_state(router_id, payload, str(incident["id"]), decision)
