@@ -864,7 +864,9 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
   const channelDeleted = isDeletedChannel(channel);
   const primaryDevice = channelRouters[0];
   const readiness = primaryDevice ? routerApplyReasons(primaryDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
+  const profileSendReadiness = primaryDevice ? routerProfileSendReasons(primaryDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
   const disabledReason = readiness.map(reasonText).join(', ');
+  const profileSendDisabledReason = profileSendReadiness.map(reasonText).join(', ');
   const policy = {
     enabled: Boolean(channel.automation_enabled),
     mode: channel.automation_mode || 'dry_run',
@@ -972,11 +974,11 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
       </div>
       <div className="action-row">
         <button className="small" disabled={channelDeleted || !primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('health/success')}>Проверить</button>
-        <button className="small" disabled={channelDeleted || !primaryDevice?.is_mock || readiness.length > 0} title={disabledReason || ''} onClick={() => runMock('apply/success')}>Отправить профиль</button>
-        <button className="small" disabled={channelDeleted || !profile || !primaryDevice || readiness.length > 0} title={disabledReason || ''} onClick={() => onRefreshProfile(profile, 'refresh_and_push', primaryDevice)}>Обновить профиль и отправить</button>
+        <button className="small" disabled={channelDeleted || !profile || channelRouters.length === 0 || profileSendReadiness.length > 0} title={profileSendDisabledReason || ''} onClick={() => onReplaceProfile(channel, profile.id, channelRouters)}>Отправить текущий профиль</button>
+        <button className="small" disabled={channelDeleted || !profile || !primaryDevice || profileSendReadiness.length > 0} title={profileSendDisabledReason || ''} onClick={() => onRefreshProfile(profile, 'refresh_and_push', primaryDevice)}>Обновить API и отправить</button>
         <button className="small" disabled={channelDeleted || !primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('apply/success')}>Создать задачу</button>
         <button className="small" disabled title="политика автоматизации пока не включена">Пауза автоматизации</button>
-        {readiness.length > 0 && <small className="muted">Недоступно: {disabledReason}</small>}
+        {profileSendReadiness.length > 0 && <small className="muted">Отправка недоступна: {profileSendDisabledReason}</small>}
       </div>
       <div className="action-row">
         <select value={replacementProfileId} disabled={channelDeleted} onChange={(event) => setReplacementProfileId(event.target.value)}><option value="">Выбрать профиль для канала</option>{profiles.filter((item) => !isDeletedProfile(item)).map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select>
@@ -1090,9 +1092,13 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
     if (!window.confirm(text)) return;
     const body = { confirm: true, mode };
     if (mode === 'refresh_and_push' && selectedDevice?.id) body.push_to_device_id = selectedDevice.id;
-    const data = await api(`/api/access-profiles/${profile.id}/manual-refresh`, { method: 'POST', body: JSON.stringify(body) });
-    setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана` : `Профиль обновлён до версии ${data.new_config_version}`);
-    reload();
+    try {
+      const data = await api(`/api/access-profiles/${profile.id}/manual-refresh`, { method: 'POST', body: JSON.stringify(body) });
+      setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана: ${neutralText(data.push_command?.command_type || 'apply')}` : `Профиль обновлён до версии ${data.new_config_version}`);
+      reload();
+    } catch (err) {
+      setMessage(err.message);
+    }
   }
 
   async function replaceChannelProfile(channel, profileId, channelRouters) {
@@ -1100,9 +1106,13 @@ function ChannelsPage({ clients, sites, channels, routers, profiles, tasks, inci
     const routerNames = channelRouters.map((router) => router.name || router.hostname || router.id).join(', ');
     const ok = window.confirm(`Это действие заменит профиль доступа канала и отправит его на все готовые роутеры канала.\n\nКанал: ${channel.code}\nНовый профиль: ${profile?.title || profileId}\nРоутеры: ${routerNames || 'нет'}\n\nПродолжить?`);
     if (!ok) return;
-    const data = await api(`/api/channels/${channel.id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profileId }) });
-    setMessage(`Профиль канала заменён. Задач создано: ${data.queued?.length || 0}, пропущено: ${data.skipped?.length || 0}`);
-    reload();
+    try {
+      const data = await api(`/api/channels/${channel.id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profileId }) });
+      setMessage(pushResultText(data));
+      reload();
+    } catch (err) {
+      setMessage(err.message);
+    }
   }
 
   return (
@@ -1171,6 +1181,15 @@ function routerApplyReasons(router, backupStatus) {
   return reasons;
 }
 
+function routerProfileSendReasons(router, backupStatus) {
+  const reasons = [];
+  if (!router.internet_channel_id) reasons.push('router_not_bound_to_internet_channel');
+  if (!router[fields.assignedProfileId]) reasons.push('internet_channel_has_no_assigned_profile');
+  if (!router[fields.assignedProfileMask]) reasons.push('assigned_profile_has_no_encrypted_url');
+  if (backupStatus && backupStatus.status !== 'ready') reasons.push('backup_status_not_ready');
+  return reasons;
+}
+
 function reasonText(reason) {
   const labels = {
     device_status_not_ready: 'устройство не готово',
@@ -1182,6 +1201,11 @@ function reasonText(reason) {
     internet_channel_has_no_assigned_profile: 'профиль не назначен',
     assigned_profile_has_no_encrypted_url: 'нет зашифрованной ссылки профиля',
     backup_status_not_ready: 'резервные копии не готовы',
+    vpn_agent_down: 'agent не на связи',
+    command_queue_dirty: 'уже есть активная задача',
+    critical_incident_open: 'есть критический инцидент',
+    active_lock_stuck: 'завис lock автоматизации',
+    sing_box_down: 'sing-box не запущен',
     [legacyText('router_status_not_', legacy.deviceService, '_running')]: 'устройство не готово',
     [legacyText(legacy.deviceService, '_status_not_running')]: 'служба профилей не готова',
     [legacyText(legacy.deviceService, '_url_field_not_confirmed')]: 'поле профиля не подтверждено',
@@ -1191,6 +1215,14 @@ function reasonText(reason) {
     [legacyText('assigned_', legacy.profile, '_config_has_no_encrypted_url')]: 'нет зашифрованной ссылки профиля',
   };
   return labels[reason] || reason;
+}
+
+function pushResultText(data) {
+  const queued = data.queued || [];
+  const skipped = data.skipped || [];
+  const commandTypes = queued.map((item) => neutralText(item.command_type || 'apply')).join(', ');
+  const skippedText = skipped.map((item) => `${item.router_name || item.router_id}: ${(item.reasons || []).map(reasonText).join(', ')}`).join('; ');
+  return `Профиль назначен каналу. Задач создано: ${queued.length}${commandTypes ? ` (${commandTypes})` : ''}${skipped.length ? `. Пропущено: ${skipped.length}. ${skippedText}` : ''}`;
 }
 
 function DeviceDetail({ router, tasks, incidents }) {
@@ -1279,15 +1311,23 @@ function RoutersPage({ routers, channels, profiles, tasks, incidents, backupStat
   }
 
   async function pushConfig(router) {
-    const readiness = await api(`/api/devices/${router.id}/apply-readiness`);
-    if (!readiness.enabled) {
-      setMessage(`Недоступно: ${readiness.reasons.map(reasonText).join(', ')}`);
-      return;
+    try {
+      const readiness = await api(`/api/devices/${router.id}/apply-readiness`);
+      if (!readiness.enabled) {
+        setMessage(`Недоступно: ${readiness.reasons.map(reasonText).join(', ')}`);
+        return;
+      }
+      const c = readiness.confirmation;
+      const initial = readiness.mode === 'initial_profile_apply';
+      const intro = initial
+        ? 'Это первичная отправка профиля на роутер. Backend передаст сохраненную ссылку agent-у, agent заполнит Podkop и запустит проверку. Будет создан локальный backup текущего Podkop. Если проверка не пройдёт, задача будет помечена ошибкой.'
+        : 'Это действие изменит профиль доступа на устройстве. Перед изменением будет создан backup. Если проверка не пройдёт, будет выполнен rollback.';
+      const ok = window.confirm(`${intro}\nПолная ссылка профиля не будет показана в логах.\nПродолжить?\n\nУстройство: ${c.router}\nКанал: ${c.internet_channel}\nПрофиль: ${neutralText(c.masked_vpn_url || 'скрыто')}\nВерсия: ${c.config_version || 'нет'}\nРежим: ${initial ? 'первичная отправка' : 'обычное применение'}\nПоле: ${neutralText(c.podkop_field || 'podkop.main.proxy_string')}\nПорт: ${c.mixed_proxy_port || 2080}`);
+      if (!ok) return;
+      await action(router, `/api/devices/${router.id}/commands/apply-current-config`, { confirm: true });
+    } catch (err) {
+      setMessage(err.message);
     }
-    const c = readiness.confirmation;
-    const ok = window.confirm(`Это действие изменит профиль доступа на устройстве.\nПеред изменением будет создан backup.\nЕсли проверка не пройдёт, будет выполнен rollback.\nПолная ссылка профиля не будет показана в логах.\nПродолжить?\n\nУстройство: ${c.router}\nКанал: ${c.internet_channel}\nПрофиль: ${neutralText(c.masked_vpn_url || 'скрыто')}\nВерсия: ${c.config_version || 'нет'}\nПоле: ${neutralText(c.podkop_field || 'не подтверждено')}\nПорт: ${c.mixed_proxy_port || 'не подтвержден'}`);
-    if (!ok) return;
-    await action(router, `/api/devices/${router.id}/commands/apply-current-config`, { confirm: true });
   }
 
   async function assignAndPush(router) {
@@ -1300,11 +1340,13 @@ function RoutersPage({ routers, channels, profiles, tasks, incidents, backupStat
       setMessage('Выберите профиль доступа');
       return;
     }
-    const data = await api(`/api/channels/${router.internet_channel_id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profileId }) });
-    const skipped = data.skipped?.length || 0;
-    const queued = data.queued?.length || 0;
-    setMessage(`Профиль назначен каналу. Задач отправлено: ${queued}${skipped ? `, пропущено: ${skipped}` : ''}`);
-    reload();
+    try {
+      const data = await api(`/api/channels/${router.internet_channel_id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profileId }) });
+      setMessage(pushResultText(data));
+      reload();
+    } catch (err) {
+      setMessage(err.message);
+    }
   }
 
   async function createMockDevice() {
@@ -1331,8 +1373,10 @@ function RoutersPage({ routers, channels, profiles, tasks, incidents, backupStat
         <p className="muted">Проверить связь создает задачу healthcheck: agent сам проверяет backend, sing-box, локальный порт 2080 и отличие direct/proxy IP. Конфиг эта кнопка не меняет.</p>
         <table className="compact-table"><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Связь / IP</th><th>Профиль канала</th><th>Действия</th></tr></thead><tbody>
           {visibleRouters.map((router) => {
-            const reasons = routerApplyReasons(router, backupStatus);
-            const disabled = reasons.length > 0;
+            const rollbackReasons = routerApplyReasons(router, backupStatus);
+            const profileSendReasons = routerProfileSendReasons(router, backupStatus);
+            const rollbackDisabled = rollbackReasons.length > 0;
+            const profileSendDisabled = profileSendReasons.length > 0;
             const effectiveStatus = routerEffectiveStatus(router);
             const selectedProfileId = profileSelections[router.id] || router[fields.assignedProfileId] || '';
             return (
@@ -1351,14 +1395,14 @@ function RoutersPage({ routers, channels, profiles, tasks, incidents, backupStat
                   <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/run-healthcheck`))}>Проверить связь</button>
                   <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/audit`))}>Диагностика</button>
                   <button className="small" disabled={!router.internet_channel_id || !selectedProfileId} onClick={(event) => stopClick(event, () => assignAndPush(router))}>Назначить и отправить</button>
-                  <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/rollback-test`))}>Тест rollback</button>
-                  <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => pushConfig(router))}>Отправить профиль</button>
+                  <button className="small" disabled={rollbackDisabled} title={rollbackReasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/rollback-test`))}>Тест rollback</button>
+                  <button className="small" disabled={profileSendDisabled} title={profileSendReasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => pushConfig(router))}>Отправить профиль</button>
                   {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'health/success'))}>Симулировать норму</button>}
                   {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'health/fail'))}>Симулировать ошибку связи</button>}
                   {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'apply/success'))}>Симулировать успешную отправку профиля</button>}
                   {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'rollback/success'))}>Симулировать rollback</button>}
                   {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'incident/link-down'))}>Симулировать инцидент</button>}
-                  {disabled && <small className="muted">Недоступно: {reasons.map(reasonText).join(', ')}</small>}
+                  {profileSendDisabled && <small className="muted">Отправка недоступна: {profileSendReasons.map(reasonText).join(', ')}</small>}
                 </td>
               </tr>
             );
@@ -1481,9 +1525,34 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
     if (!window.confirm(text)) return;
     const body = { confirm: true, mode };
     if (mode === 'refresh_and_push') body.push_to_device_id = selectedDevice.id;
-    const data = await api(`/api/access-profiles/${profile.id}/manual-refresh`, { method: 'POST', body: JSON.stringify(body) });
-    setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана` : `Профиль обновлён до версии ${data.new_config_version}`);
-    reload();
+    try {
+      const data = await api(`/api/access-profiles/${profile.id}/manual-refresh`, { method: 'POST', body: JSON.stringify(body) });
+      setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана: ${neutralText(data.push_command?.command_type || 'apply')}` : `Профиль обновлён до версии ${data.new_config_version}`);
+      reload();
+    } catch (err) {
+      setMessage(err.message);
+    }
+  }
+  async function pushCurrentProfile(profile) {
+    const channel = channels.find((item) => !isDeletedChannel(item) && (item.id === profile.assigned_internet_channel_id || item[fields.channelProfileId] === profile.id));
+    if (!channel) {
+      setMessage('Сначала назначьте профиль на канал');
+      return;
+    }
+    const devices = routers.filter((router) => router.internet_channel_id === channel.id && !isArchivedRouter(router));
+    if (!devices.length) {
+      setMessage('На канале нет роутеров для отправки');
+      return;
+    }
+    const ok = window.confirm(`Отправить текущий сохранённый профиль на роутеры канала?\n\nКанал: ${channel.code}\nПрофиль: ${profile.title}\nРоутеров: ${devices.length}\n\nЭто не обновляет профиль у поставщика, а отправляет уже сохранённую зашифрованную ссылку.`);
+    if (!ok) return;
+    try {
+      const data = await api(`/api/channels/${channel.id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profile.id }) });
+      setMessage(pushResultText(data));
+      reload();
+    } catch (err) {
+      setMessage(err.message);
+    }
   }
   function profileGroupLabel(profile) {
     if (profile.stealthsurf_account_label) return profile.stealthsurf_account_label;
@@ -1495,7 +1564,7 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
     return { ...groups, [label]: [...(groups[label] || []), profile] };
   }, {}));
   function profileActions(config, devices) {
-    return <div className="row-actions profile-actions"><select defaultValue="" disabled={isDeletedProfile(config)} onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить на канал</option>{channels.filter((item) => !isDeletedChannel(item)).map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small danger" disabled={isDeletedProfile(config)} onClick={() => removeProfile(config)}>Удалить</button><button className="small" disabled={isDeletedProfile(config)} onClick={() => refreshProfile(config, 'refresh_only')}>Обновить</button><button className="small" disabled={!devices[0] || isDeletedProfile(config)} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button></div>;
+    return <div className="row-actions profile-actions"><select defaultValue="" disabled={isDeletedProfile(config)} onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(() => { setMessage('Профиль назначен на канал. Для применения нажмите Отправить текущий.'); reload(); })}><option value="">Назначить на канал</option>{channels.filter((item) => !isDeletedChannel(item)).map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small danger" disabled={isDeletedProfile(config)} onClick={() => removeProfile(config)}>Удалить</button><button className="small" disabled={!devices[0] || isDeletedProfile(config)} title={devices[0] ? '' : 'нет роутера на канале'} onClick={() => pushCurrentProfile(config)}>Отправить текущий</button><button className="small" disabled={isDeletedProfile(config)} onClick={() => refreshProfile(config, 'refresh_only')}>Обновить API</button><button className="small" disabled={!devices[0] || isDeletedProfile(config)} title={devices[0] ? '' : 'нет роутера на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить API и отправить</button></div>;
   }
   return (
     <section className="stack compact-page">

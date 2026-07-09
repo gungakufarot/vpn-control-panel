@@ -1196,16 +1196,22 @@ def get_router_apply_context(router_id: str) -> dict[str, Any]:
     return row
 
 
-def router_apply_base_reasons(context: dict[str, Any]) -> list[str]:
+def router_apply_base_reasons(context: dict[str, Any], require_running_profile_path: bool = True) -> list[str]:
     reasons: list[str] = []
-    if context.get("status") != "podkop_running":
-        reasons.append("router_status_not_podkop_running")
-    if context.get("podkop_status") != "podkop_running":
-        reasons.append("podkop_status_not_running")
-    if context.get("podkop_url_field") != "podkop.main.proxy_string":
-        reasons.append("podkop_url_field_not_confirmed")
-    if int(context.get("mixed_proxy_port") or 0) != 2080:
-        reasons.append("mixed_proxy_port_not_2080")
+    if require_running_profile_path:
+        if context.get("status") != "podkop_running":
+            reasons.append("router_status_not_podkop_running")
+        if context.get("podkop_status") != "podkop_running":
+            reasons.append("podkop_status_not_running")
+        if context.get("podkop_url_field") != "podkop.main.proxy_string":
+            reasons.append("podkop_url_field_not_confirmed")
+        if int(context.get("mixed_proxy_port") or 0) != 2080:
+            reasons.append("mixed_proxy_port_not_2080")
+    else:
+        if context.get("podkop_url_field") and context.get("podkop_url_field") != "podkop.main.proxy_string":
+            reasons.append("podkop_url_field_not_confirmed")
+        if int(context.get("mixed_proxy_port") or 2080) != 2080:
+            reasons.append("mixed_proxy_port_not_2080")
     if not context.get("internet_channel_id"):
         reasons.append("router_not_bound_to_internet_channel")
     if not context.get("vpn_config_id"):
@@ -1263,6 +1269,67 @@ def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[
     backup_reasons, backup_state = backup_readiness_reasons(include_backup)
     reasons.extend(backup_reasons)
     return apply_readiness_response(context, reasons, backup_state, "normal")
+
+
+def router_needs_initial_profile_apply(context: dict[str, Any]) -> bool:
+    if not context.get("applied_config_version") or not context.get("applied_vpn_config_id"):
+        return True
+    if context.get("status") != "podkop_running" or context.get("podkop_status") != "podkop_running":
+        return True
+    return False
+
+
+def router_initial_apply_readiness(router_id: str, include_backup: bool = True) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    reasons = router_apply_base_reasons(context, require_running_profile_path=False)
+    channel_id = str(context.get("internet_channel_id") or "")
+    if not context.get("agent_token_hash") or not router_agent_recent(context):
+        reasons.append("vpn_agent_down")
+    if count_router_commands_in_progress(router_id) > 0:
+        reasons.append("command_queue_dirty")
+    if count_open_critical_incidents(router_id, channel_id) > 0:
+        reasons.append("critical_incident_open")
+    if count_stuck_automation_locks() > 0:
+        reasons.append("active_lock_stuck")
+    backup_reasons, backup_state = backup_readiness_reasons(include_backup)
+    reasons.extend(backup_reasons)
+    return apply_readiness_response(context, reasons, backup_state, "initial_profile_apply")
+
+
+def router_profile_apply_readiness(router_id: str, include_backup: bool = True) -> dict[str, Any]:
+    context = get_router_apply_context(router_id)
+    if router_needs_initial_profile_apply(context):
+        return router_initial_apply_readiness(router_id, include_backup)
+    return router_apply_readiness(router_id, include_backup)
+
+
+def queue_router_profile_apply(router_id: str, reason: str = "manual") -> dict[str, Any]:
+    readiness = router_profile_apply_readiness(router_id)
+    if not readiness.get("enabled"):
+        raise HTTPException(status_code=400, detail={"reasons": readiness.get("reasons") or [], "readiness": readiness})
+    context = get_router_apply_context(router_id)
+    initial = readiness.get("mode") == "initial_profile_apply"
+    command_payload = {
+        "podkop_url_field": context.get("podkop_url_field") or "podkop.main.proxy_string",
+        "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
+        "url_secret_id": str(context.get("connection_url_secret_id")),
+        "rollback_on_fail": not initial,
+        "vpn_config_id": str(context.get("vpn_config_id")),
+        "masked_vpn_url": context.get("connection_url_masked"),
+        "config_version": context.get("config_version"),
+        "apply_reason": reason,
+    }
+    if initial:
+        command_payload.update({"initial_provision": True, "phase": "initial_profile_apply"})
+    command_type = "initial_provision_podkop_profile" if initial else "apply_connection_url"
+    command = create_router_command(router_id, command_type, command_payload, context.get("internet_channel_id"), context.get("config_version"))
+    audit_log(
+        "router_profile_apply_command_created",
+        "router",
+        router_id,
+        {"command_id": str(command["id"]), "command_type": command_type, "mode": readiness.get("mode"), "config_version": context.get("config_version"), "reason": reason},
+    )
+    return command
 
 
 def latest_profile_path_failure_event(router_id: str, channel_id: str) -> dict[str, Any]:
@@ -3135,22 +3202,12 @@ def replace_channel_config_and_push(request: Request, channel_id: str, payload: 
     skipped: list[dict[str, Any]] = []
     for router in channel_routers:
         router_id = str(router["id"])
-        readiness = router_apply_readiness(router_id)
+        readiness = router_profile_apply_readiness(router_id)
         if not readiness["enabled"]:
             skipped.append({"router_id": router_id, "router_name": router.get("name") or router.get("hostname"), "reasons": readiness["reasons"]})
             continue
-        context = get_router_apply_context(router_id)
-        command_payload = {
-            "podkop_url_field": context.get("podkop_url_field"),
-            "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
-            "url_secret_id": str(context.get("connection_url_secret_id")),
-            "rollback_on_fail": True,
-            "vpn_config_id": str(config_id),
-            "masked_vpn_url": context.get("connection_url_masked"),
-            "config_version": context.get("config_version"),
-        }
-        command = create_router_command(router_id, "apply_connection_url", command_payload, context.get("internet_channel_id"), context.get("config_version"))
-        queued.append({"router_id": router_id, "router_name": router.get("name") or router.get("hostname"), "command_id": str(command["id"])})
+        command = queue_router_profile_apply(router_id, "channel_profile_replace")
+        queued.append({"router_id": router_id, "router_name": router.get("name") or router.get("hostname"), "command_id": str(command["id"]), "command_type": command.get("command_type")})
     audit_log("channel_profile_replaced_and_push_queued", "internet_channel", channel_id, {"vpn_config_id": str(config_id), "queued": len(queued), "skipped": len(skipped)}, str(user["id"]), request.client.host if request.client else None)
     return {"status": "ok", "channel": channel, "queued": queued, "skipped": skipped}
 
@@ -3312,7 +3369,7 @@ def queue_command(router_id: str, payload: dict[str, Any] = Body(...), _: dict[s
 
 @app.get("/api/routers/{router_id}/apply-readiness")
 def get_apply_readiness(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
-    return router_apply_readiness(router_id)
+    return router_profile_apply_readiness(router_id)
 
 
 @app.post("/api/routers/{router_id}/commands/run-healthcheck")
@@ -3373,22 +3430,11 @@ def request_rollback_test(request: Request, router_id: str, user: dict[str, Any]
 def request_apply_current_config(request: Request, router_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     if not payload.get("confirm"):
         raise HTTPException(status_code=400, detail="confirmation_required")
-    readiness = router_apply_readiness(router_id)
+    readiness = router_profile_apply_readiness(router_id)
     if not readiness["enabled"]:
-        raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"]})
-    context = get_router_apply_context(router_id)
-    command_payload = {
-        "podkop_url_field": context.get("podkop_url_field"),
-        "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
-        "url_secret_id": str(context.get("connection_url_secret_id")),
-        "rollback_on_fail": True,
-        "vpn_config_id": str(context.get("vpn_config_id")),
-        "masked_vpn_url": context.get("connection_url_masked"),
-        "config_version": context.get("config_version"),
-    }
-    row = create_router_command(router_id, "apply_connection_url", command_payload, context.get("internet_channel_id"), context.get("config_version"))
-    audit_log("apply_connection_url_requested", "router", router_id, {"command_id": str(row["id"]), "config_version": context.get("config_version"), "masked_vpn_url": context.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
-    audit_log("apply_connection_url_command_created", "router", router_id, {"command_id": str(row["id"]), "podkop_field": context.get("podkop_url_field")}, str(user["id"]), request.client.host if request.client else None)
+        raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"], "readiness": readiness})
+    row = queue_router_profile_apply(router_id, "manual_apply_current_config")
+    audit_log("apply_connection_url_requested", "router", router_id, {"command_id": str(row["id"]), "command_type": row.get("command_type"), "mode": readiness.get("mode")}, str(user["id"]), request.client.host if request.client else None)
     return row
 
 
@@ -4337,9 +4383,9 @@ def manual_refresh_access_profile(request: Request, profile_id: str, payload: di
             raise HTTPException(status_code=400, detail="push_to_device_required")
         if not router_bound_to_profile(str(push_to_device_id), profile_id):
             raise HTTPException(status_code=400, detail="device_not_bound_to_profile_channel")
-        readiness = router_apply_readiness(str(push_to_device_id))
+        readiness = router_profile_apply_readiness(str(push_to_device_id))
         if not readiness["enabled"]:
-            raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"]})
+            raise HTTPException(status_code=400, detail={"reasons": readiness["reasons"], "readiness": readiness})
         audit_log("manual_profile_refresh_and_push_requested", "vpn_config", profile_id, {"mode": mode, "router_id": str(push_to_device_id), "old_config_version": profile.get("config_version"), "masked_url": profile.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
     else:
         audit_log("manual_profile_refresh_requested", "vpn_config", profile_id, {"mode": mode, "old_config_version": profile.get("config_version"), "masked_url": profile.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
@@ -4355,19 +4401,11 @@ def manual_refresh_access_profile(request: Request, profile_id: str, payload: di
         raise
     command = None
     if mode == "refresh_and_push" and push_to_device_id:
-        context = get_router_apply_context(str(push_to_device_id))
-        command_payload = {
-            "podkop_url_field": context.get("podkop_url_field"),
-            "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
-            "url_secret_id": str(updated.get("connection_url_secret_id")),
-            "rollback_on_fail": True,
-            "vpn_config_id": str(profile_id),
-            "manual_refresh_profile_id": str(profile_id),
-            "masked_vpn_url": updated.get("connection_url_masked"),
-            "config_version": updated.get("config_version"),
-        }
         audit_log("manual_profile_refresh_push_started", "router", str(push_to_device_id), {"profile_id": profile_id, "config_version": updated.get("config_version"), "masked_url": updated.get("connection_url_masked")}, str(user["id"]), request.client.host if request.client else None)
-        command = create_router_command(str(push_to_device_id), "apply_connection_url", command_payload, context.get("internet_channel_id"), updated.get("config_version"))
+        command = queue_router_profile_apply(str(push_to_device_id), "manual_profile_refresh")
+        payload_json = command.get("payload_json") if isinstance(command.get("payload_json"), dict) else {}
+        command["payload_json"] = {**payload_json, "manual_refresh_profile_id": str(profile_id)}
+        execute("update commands set payload_json = %s::jsonb, updated_at = now() where id = %s", (json.dumps(command["payload_json"]), command["id"]))
     return {
         "status": "ok",
         "mode": mode,
