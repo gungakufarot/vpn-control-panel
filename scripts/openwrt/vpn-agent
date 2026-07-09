@@ -7,7 +7,7 @@ CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 . "$CONFIG_FILE"
 
 API_BASE="${API_BASE%/}"
-POLL_INTERVAL="${POLL_INTERVAL:-20}"
+POLL_INTERVAL="${POLL_INTERVAL:-8}"
 STATE_FILE="${VPN_AGENT_STATE_FILE:-/tmp/vpn-agent.state}"
 
 save_poll_state() {
@@ -22,19 +22,19 @@ save_poll_state() {
 api_get_next() {
   out="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 25 -H "Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/next-command?router_id=${ROUTER_ID}" > "$out" 2>/dev/null
+    curl -fsS --max-time 12 -H "Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/next-command?router_id=${ROUTER_ID}" > "$out" 2>/dev/null
     return $?
   fi
-  wget -qO "$out" -T 25 --header="Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/next-command?router_id=${ROUTER_ID}" 2>/dev/null
+  wget -qO "$out" -T 12 --header="Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/next-command?router_id=${ROUTER_ID}" 2>/dev/null
 }
 
 api_post() {
   body="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
+    curl -fsS --max-time 12 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
     return
   fi
-  wget -qO- -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
+  wget -qO- -T 12 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/command-result" >/dev/null 2>&1 || true
 }
 
 parse_value() {
@@ -97,7 +97,7 @@ run_once() {
     restart_podkop)
       save_poll_state "command_received"
       service podkop restart >/dev/null 2>&1 || true
-      sleep 12
+      sleep 8
       out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
       post_health_result "$command_id" "router_command_result" "$out"
       ;;

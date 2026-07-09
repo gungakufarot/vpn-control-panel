@@ -654,6 +654,98 @@ def build_enrollment_command(token: str, install_mode: str, channel: str = "stab
     )
 
 
+def unique_channel_code(cur: Any, prefix: str = "wan") -> str:
+    for _ in range(20):
+        code = f"{prefix}-{py_secrets.token_hex(3)}"
+        cur.execute("select id from internet_channels where code = %s limit 1", (code,))
+        if not cur.fetchone():
+            return code
+    return f"{prefix}-{py_secrets.token_hex(8)}"
+
+
+def profile_active_channel_conflict(cur: Any, profile: dict[str, Any], allowed_channel_id: str | None = None) -> dict[str, Any] | None:
+    linked_channel_id = profile.get("assigned_internet_channel_id")
+    if linked_channel_id and (not allowed_channel_id or str(linked_channel_id) != str(allowed_channel_id)):
+        cur.execute(
+            "select id, code from internet_channels where id = %s and coalesce(status, 'active') <> 'disabled' limit 1",
+            (linked_channel_id,),
+        )
+        row = cur.fetchone()
+        if row:
+            return row
+    params: list[Any] = [profile["id"]]
+    sql_text = "select id, code from internet_channels where assigned_vpn_config_id = %s and coalesce(status, 'active') <> 'disabled'"
+    if allowed_channel_id:
+        sql_text += " and id <> %s"
+        params.append(allowed_channel_id)
+    cur.execute(sql_text + " order by created_at desc limit 1", params)
+    return cur.fetchone()
+
+
+def lock_access_profile_for_channel(cur: Any, profile_id: str, channel_id: str | None = None, require_secret: bool = False) -> dict[str, Any]:
+    cur.execute("select * from vpn_configs where id = %s for update", (profile_id,))
+    profile = cur.fetchone()
+    if not profile:
+        raise HTTPException(status_code=404, detail="access_profile_not_found")
+    if str(profile.get("status") or "free") in {"disabled", "deleted", "revoked", "blocked"}:
+        raise HTTPException(status_code=404, detail="access_profile_not_found")
+    if require_secret and not profile.get("connection_url_secret_id"):
+        raise HTTPException(status_code=400, detail="access_profile_missing_secret")
+    if profile.get("expires_at") and profile["expires_at"] <= now_utc():
+        raise HTTPException(status_code=400, detail="access_profile_expired")
+    if profile.get("is_online") is False:
+        raise HTTPException(status_code=400, detail="access_profile_offline")
+    conflict = profile_active_channel_conflict(cur, profile, channel_id)
+    if conflict:
+        raise HTTPException(status_code=409, detail="access_profile_already_assigned")
+    return profile
+
+
+def select_free_access_profile(cur: Any) -> dict[str, Any] | None:
+    cur.execute(
+        "select vc.* from vpn_configs vc "
+        "where coalesce(vc.status, 'free') in ('free', 'available') "
+        "and vc.connection_url_secret_id is not null "
+        "and coalesce(vc.is_online, true) = true "
+        "and (vc.expires_at is null or vc.expires_at > now()) "
+        "and not exists (select 1 from internet_channels ic where ic.assigned_vpn_config_id = vc.id and coalesce(ic.status, 'active') <> 'disabled') "
+        "and not exists (select 1 from internet_channels ic where ic.id = vc.assigned_internet_channel_id and coalesce(ic.status, 'active') <> 'disabled') "
+        "order by case when lower(coalesce(vc.protocol, '')) = 'vless' or lower(coalesce(vc.connection_url_masked, '')) like 'vless://%' then 0 else 1 end, "
+        "vc.expires_at nulls last, vc.created_at asc "
+        "limit 1 for update of vc skip locked"
+    )
+    return cur.fetchone()
+
+
+def assign_locked_access_profile_to_channel(cur: Any, channel_id: str, profile_id: str) -> dict[str, Any]:
+    cur.execute("select id, assigned_vpn_config_id from internet_channels where id = %s for update", (channel_id,))
+    channel = cur.fetchone()
+    if not channel:
+        raise HTTPException(status_code=404, detail="channel_not_found")
+    previous_profile_id = channel.get("assigned_vpn_config_id")
+    cur.execute(
+        "update vpn_configs set assigned_internet_channel_id = null, "
+        "status = case when status = 'assigned' then 'free' else status end, updated_at = now() "
+        "where assigned_internet_channel_id = %s and id <> %s",
+        (channel_id, profile_id),
+    )
+    if previous_profile_id and str(previous_profile_id) != str(profile_id):
+        cur.execute(
+            "update vpn_configs set assigned_internet_channel_id = null, "
+            "status = case when status = 'assigned' then 'free' else status end, updated_at = now() where id = %s",
+            (previous_profile_id,),
+        )
+    cur.execute(
+        "update internet_channels set assigned_vpn_config_id = null, updated_at = now() "
+        "where id <> %s and assigned_vpn_config_id = %s and coalesce(status, 'active') = 'disabled'",
+        (channel_id, profile_id),
+    )
+    cur.execute("update internet_channels set assigned_vpn_config_id = %s, updated_at = now() where id = %s returning *", (profile_id, channel_id))
+    updated_channel = cur.fetchone()
+    cur.execute("update vpn_configs set assigned_internet_channel_id = %s, status = 'assigned', updated_at = now() where id = %s", (channel_id, profile_id))
+    return updated_channel
+
+
 def telegram_status() -> dict[str, Any]:
     return {
         "configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
@@ -711,6 +803,151 @@ def record_telegram_notification(event_type: str, entity_type: str, entity_id: s
     return event
 
 
+def health_status_label(value: Any) -> str:
+    labels = {
+        "success_verified": "норма: интернет и VPN-профиль работают",
+        "service_running_proxy_verified": "норма: служба работает, proxy проверен",
+        "profile_path_failed": "VPN-путь сломан: интернет есть, но текущий профиль/VLESS не работает",
+        "wan_down": "нет прямого интернета/WAN",
+        "backend_unreachable": "роутер не достаёт сервер управления",
+        "sing_box_down": "служба sing-box не запущена",
+        "mixed_listener_missing": "локальный proxy-порт не слушает",
+        "podkop_missing": "podkop не установлен или не настроен",
+        "unknown": "непонятная ошибка проверки",
+        "failed": "операция завершилась ошибкой",
+        "failed_rolled_back": "новый профиль не прошёл проверку, откат выполнен",
+        "rollback_failed": "новый профиль не прошёл проверку, откат не завершён",
+        "healthcheck_failed": "проверка после применения не прошла",
+    }
+    return labels.get(str(value or ""), str(value or "не указано"))
+
+
+def decision_reason_label(value: Any) -> str:
+    labels = {
+        "eligible_for_refresh": "можно менять профиль",
+        "health_status_not_eligible": "это не поломка VPN-профиля",
+        "blocked_by_ineligible_health_status": "это не поломка VPN-профиля",
+        "policy_disabled": "автозамена выключена политикой канала",
+        "access_profile_not_assigned": "на канале нет назначенного профиля доступа",
+        "device_not_selected": "не выбран роутер для применения",
+        "min_devices_down_not_reached": "порог количества проблемных роутеров не достигнут",
+        "blocked_by_kill_switch": "включён стоп-кран автоматизации",
+        "global_automation_disabled": "глобальное разрешение active automation выключено",
+        "active_mode_disabled": "канал не в active-режиме",
+        "dry_run_only": "включён только режим наблюдения, без реальных изменений",
+        "auto_refresh_not_allowed": "запрещено обновлять профиль у поставщика",
+        "auto_push_not_allowed": "запрещено отправлять профиль на роутер",
+        "blocked_by_allowlist": "объект не входит в разрешённый scope политики",
+        "blocked_by_cooldown": "ещё действует cooldown после прошлой попытки",
+        "blocked_by_attempt_limit": "исчерпан лимит попыток в окне времени",
+        "provider_account_missing": "у профиля нет привязанного API поставщика",
+        "provider_api_key_missing": "нет API-ключа поставщика",
+        "provider_profile_id_missing": "у профиля нет ID у поставщика",
+        "provider_refresh_payload_empty": "не хватает параметров для обновления профиля у поставщика",
+        "provider_rate_limited": "поставщик временно ограничил запросы",
+        "provider_refresh_failed": "поставщик не обновил профиль",
+        "provider_refresh_missing_connection_url": "поставщик не вернул новую ссылку подключения",
+        "access_profile_missing_secret": "у профиля нет сохранённой ссылки подключения",
+        "access_profile_expired": "профиль доступа истёк",
+        "access_profile_offline": "профиль доступа offline",
+        "access_profile_already_assigned": "профиль уже назначен другому активному каналу",
+    }
+    return labels.get(str(value or ""), str(value or "не указано"))
+
+
+def incident_explanation(incident_type: str) -> str:
+    explanations = {
+        "profile_path_failed": "Прямой интернет и backend доступны, но через текущий VPN/VLESS профиль трафик не проходит. Это кандидат на автозамену профиля.",
+        "wan_down": "У роутера нет прямого интернета. VLESS профиль не меняем, сначала нужно восстановить WAN/провайдера.",
+        "backend_unreachable": "Роутер не может связаться с панелью управления. VLESS профиль не меняем, сначала нужна связь с backend.",
+        "sing_box_down": "VPN-движок на роутере не запущен. Это ремонт роутера/службы, не замена профиля.",
+        "mixed_listener_missing": "Локальный proxy-порт не поднялся. Это ремонт podkop/sing-box, не слепая замена профиля.",
+        "podkop_missing": "На роутере нет podkop. Нужно установить/починить пакет, профиль не меняем.",
+    }
+    return explanations.get(incident_type, "Проверка роутера не прошла. Система не будет менять профиль, пока не определит, что сломан именно VPN-путь.")
+
+
+def format_decision_summary(decision: dict[str, Any] | None) -> str:
+    if not decision:
+        return "Действие: решение ещё не принято."
+    reason = decision_reason_label(decision.get("reason"))
+    if decision.get("actual_refresh_executed") and decision.get("actual_push_executed"):
+        action = "Действие: профиль обновлён у поставщика, задача применения отправлена роутеру."
+    elif decision.get("actual_refresh_executed"):
+        action = "Действие: профиль обновлён у поставщика, но отправка на роутер не выполнена."
+    elif decision.get("active_eligible"):
+        action = "Действие: автозамена разрешена, запускаю обновление профиля."
+    elif decision.get("would_refresh"):
+        action = "Действие: профиль менять нужно, но политика сейчас блокирует реальные изменения."
+    else:
+        action = "Действие: профиль не меняем."
+    extra_reasons = [decision_reason_label(item) for item in (decision.get("provider_gate_reasons") or []) + (decision.get("auto_push_gate_reasons") or [])]
+    reason_text = f"Почему: {reason}"
+    if extra_reasons:
+        reason_text += "; " + "; ".join(dict.fromkeys(extra_reasons))
+    mode = "active" if decision.get("decision_mode") == "active" else "наблюдение/dry-run"
+    return f"{action}\nРежим: {mode}\n{reason_text}"
+
+
+def format_automation_notification(event_type: str, action: dict[str, Any], fallback_text: str, payload: dict[str, Any] | None = None) -> str:
+    payload = payload or {}
+    action_id = str(action.get("id") or "")
+    context = query_one(
+        "select aa.id, aa.state, aa.router_id, aa.internet_channel_id, aa.vpn_config_id, c.name client_name, ic.code channel_code, "
+        "r.name router_name, vc.title profile_title "
+        "from automation_actions aa "
+        "left join internet_channels ic on ic.id = aa.internet_channel_id "
+        "left join clients c on c.id = ic.client_id "
+        "left join routers r on r.id = aa.router_id "
+        "left join vpn_configs vc on vc.id = aa.vpn_config_id "
+        "where aa.id = %s",
+        (action_id,),
+    ) or action
+    titles = {
+        "automation_push_blocked": "Автозамена профиля остановлена политикой",
+        "automation_push_queued": "Автозамена профиля запущена",
+        "automation_refresh_failed": "Не удалось обновить профиль у поставщика",
+        "automation_success_verified": "Автозамена профиля завершена успешно",
+        "automation_rollback_succeeded": "Новый профиль не прошёл проверку, выполнен откат",
+        "automation_rollback_failed": "Критично: откат после неудачной замены не завершён",
+        "automation_push_failed": "Роутер не подтвердил новый профиль",
+    }
+    details = {
+        "automation_push_blocked": "Профиль у поставщика мог быть обновлён, но отправка на роутер заблокирована настройками безопасности.",
+        "automation_push_queued": "Поставщик выдал обновлённый профиль, задача применения поставлена в очередь роутеру.",
+        "automation_refresh_failed": "Система не смогла получить новый профиль у поставщика. Старый профиль на роутер не отправлялся.",
+        "automation_success_verified": "Роутер применил профиль и healthcheck подтвердил рабочий VPN-путь.",
+        "automation_rollback_succeeded": "Новый профиль не заработал, роутер вернул предыдущую рабочую конфигурацию.",
+        "automation_rollback_failed": "Новый профиль не заработал и откат не подтвердился. Стоп-кран automation включён.",
+        "automation_push_failed": "Задача применения завершилась ошибкой или healthcheck после применения не прошёл.",
+    }
+    reason_items = payload.get("reasons") or payload.get("auto_push_gate_reasons") or []
+    if isinstance(reason_items, str):
+        reason_items = [reason_items]
+    reason_text = "; ".join(decision_reason_label(item) for item in reason_items)
+    reason = payload.get("reason") or payload.get("status") or payload.get("health_status") or payload.get("result_status")
+    status_text = health_status_label(reason) if reason else "не указано"
+    command_id = payload.get("command_id") or context.get("push_command_id")
+    lines = [
+        "EdgeLink Manager",
+        "",
+        titles.get(event_type, "Событие автоматизации"),
+        "",
+        f"Клиент: {context.get('client_name') or 'не указан'}",
+        f"Канал: {context.get('channel_code') or context.get('internet_channel_id') or 'не указан'}",
+        f"Роутер: {context.get('router_name') or context.get('router_id') or 'не указан'}",
+        f"Профиль: {context.get('profile_title') or context.get('vpn_config_id') or 'не указан'}",
+        f"Что произошло: {details.get(event_type, fallback_text or 'нет деталей')}",
+    ]
+    if command_id:
+        lines.append(f"Задача роутеру: {command_id}")
+    if reason_text:
+        lines.append(f"Причины: {reason_text}")
+    elif reason:
+        lines.append(f"Статус: {status_text}")
+    return "\n".join(lines)
+
+
 def notify_incident_event(event_type: str, incident: dict[str, Any], decision: dict[str, Any] | None = None) -> None:
     try:
         incident_id = str(incident.get("id") or "")
@@ -726,20 +963,26 @@ def notify_incident_event(event_type: str, incident: dict[str, Any], decision: d
             "where i.id = %s",
             (incident_id,),
         ) or {}
-        title = incident.get("title") or incident_title(str(incident.get("incident_type") or "unknown"))
-        decision_text = ""
-        if decision:
-            decision_text = f"\nDecision: {decision.get('decision_mode') or 'n/a'} / {decision.get('reason') or 'n/a'}"
+        incident_type = normalize_health_status(incident.get("incident_type") or incident.get("health_status"))
+        event_labels = {
+            "incident_created": "Обнаружена проблема",
+            "incident_decision": "Решение по проблеме",
+            "incident_resolved": "Проблема закрыта",
+        }
         text = "\n".join([
             "EdgeLink Manager",
             "",
-            f"Incident: {title}",
-            f"Status: {incident.get('status') or 'open'} / severity: {incident.get('severity') or 'warning'}",
-            f"Client: {router.get('client_name') or 'not set'}",
-            f"Channel: {router.get('channel_code') or incident.get('internet_channel_id') or 'not set'}",
-            f"Router: {router.get('router_name') or incident.get('router_id') or 'not set'}",
-            f"Profile: {router.get('profile_title') or 'not set'}",
-            f"Health: {incident.get('incident_type') or 'unknown'} / failed_seconds: {incident.get('failed_seconds') or 0}{decision_text}",
+            event_labels.get(event_type, "Событие по инциденту"),
+            "",
+            f"Проблема: {incident_title(incident_type)}",
+            f"Статус проверки: {health_status_label(incident_type)}",
+            f"Клиент: {router.get('client_name') or 'не указан'}",
+            f"Канал: {router.get('channel_code') or incident.get('internet_channel_id') or 'не указан'}",
+            f"Роутер: {router.get('router_name') or incident.get('router_id') or 'не указан'}",
+            f"Профиль: {router.get('profile_title') or 'не указан'}",
+            f"Проблема длится: {incident.get('failed_seconds') or 0} сек.",
+            f"Пояснение: {incident_explanation(incident_type)}",
+            format_decision_summary(decision),
         ])
         record_telegram_notification(event_type, "incident", incident_id, f"telegram:{event_type}:{incident_id}", text, {"decision": decision or {}, "incident_type": incident.get("incident_type")})
     except Exception:
@@ -751,7 +994,7 @@ def notify_automation_event(event_type: str, action: dict[str, Any], text: str, 
         action_id = str(action.get("id") or "")
         if not action_id:
             return
-        record_telegram_notification(event_type, "automation_action", action_id, f"telegram:{event_type}:{action_id}", text, payload or {})
+        record_telegram_notification(event_type, "automation_action", action_id, f"telegram:{event_type}:{action_id}", format_automation_notification(event_type, action, text, payload), payload or {})
     except Exception:
         return
 
@@ -1119,9 +1362,9 @@ WATCHDOG_FAILURE_STATUSES = {"wan_down", "backend_unreachable", "sing_box_down",
 WATCHDOG_POLICY_DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "mode": "dry_run",
-    "fail_threshold_seconds": 30,
-    "check_interval_seconds": 10,
-    "cooldown_seconds": 300,
+    "fail_threshold_seconds": 15,
+    "check_interval_seconds": 5,
+    "cooldown_seconds": 120,
     "max_attempts_per_window": 3,
     "attempt_window_seconds": 900,
     "min_devices_down": 1,
@@ -1848,9 +2091,9 @@ def watchdog_policy_text(policy: dict[str, Any]) -> str:
         "KILL_SWITCH_ENABLED": 1 if policy.get("kill_switch_enabled", True) else 0,
         "AUTO_REFRESH_ALLOWED": 1 if policy.get("auto_refresh_allowed") else 0,
         "AUTO_PUSH_ALLOWED": 1 if policy.get("auto_push_allowed") else 0,
-        "FAIL_THRESHOLD_SECONDS": policy.get("fail_threshold_seconds") or 30,
-        "CHECK_INTERVAL_SECONDS": policy.get("check_interval_seconds") or 10,
-        "COOLDOWN_SECONDS": policy.get("cooldown_seconds") or 300,
+        "FAIL_THRESHOLD_SECONDS": policy.get("fail_threshold_seconds") or 15,
+        "CHECK_INTERVAL_SECONDS": policy.get("check_interval_seconds") or 5,
+        "COOLDOWN_SECONDS": policy.get("cooldown_seconds") or 120,
         "MAX_ATTEMPTS_PER_WINDOW": policy.get("max_attempts_per_window") or 3,
         "ATTEMPT_WINDOW_SECONDS": policy.get("attempt_window_seconds") or 900,
         "MIN_DEVICES_DOWN": policy.get("min_devices_down") or 1,
@@ -2939,6 +3182,143 @@ def client_overview(client_id: str, _: dict[str, Any] = Depends(require_user)) -
     return sanitize_value({"client": client, "contacts": client.get("contacts", []), "sites": sites, "channels": channels, "routers": routers, "provider_accounts": provider_accounts, "access_profiles": access_profiles, "setup_links": setup_links})
 
 
+@app.post("/api/clients/{client_id}/routers")
+def create_client_router(request: Request, client_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    site_payload = payload.get("site") if isinstance(payload.get("site"), dict) else {}
+    channel_payload = payload.get("channel") if isinstance(payload.get("channel"), dict) else {}
+    router_payload = payload.get("router") if isinstance(payload.get("router"), dict) else payload
+    router_name = str(router_payload.get("name") or router_payload.get("router_name") or payload.get("name") or payload.get("router_name") or "OpenWrt").strip()
+    if not router_name:
+        raise HTTPException(status_code=400, detail="router_name_required")
+    install_mode = payload.get("install_mode") or "execute"
+    if install_mode not in {"dry_run", "execute"}:
+        raise HTTPException(status_code=400, detail="invalid_install_mode")
+    requested_profile_id = payload.get("access_profile_id") or payload.get("vpn_config_id")
+    token = py_secrets.token_urlsafe(32)
+    expires_at = now_utc() + timedelta(minutes=positive_int(payload.get("expires_in_minutes"), 15, minimum=1, maximum=1440))
+    installer_channel = str(payload.get("installer_channel") or "stable")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("select * from clients where id = %s", (client_id,))
+            client = cur.fetchone()
+            if not client:
+                raise HTTPException(status_code=404, detail="client_not_found")
+            site_id = payload.get("site_id") or site_payload.get("id")
+            if site_id:
+                cur.execute("select * from sites where id = %s and client_id = %s", (site_id, client_id))
+                site = cur.fetchone()
+                if not site:
+                    raise HTTPException(status_code=404, detail="site_not_found")
+            else:
+                site_data = allowed_fields(site_payload, SITE_FIELDS - {"client_id"})
+                site_data["client_id"] = client_id
+                site_data["name"] = str(payload.get("site_name") or site_payload.get("name") or site_payload.get("address_note") or "Основной объект").strip() or "Основной объект"
+                site_data.setdefault("type", "office")
+                site_data.setdefault("status", "active")
+                site_columns = list(site_data.keys())
+                cur.execute(
+                    f"insert into sites({', '.join(site_columns)}) values ({', '.join(['%s'] * len(site_columns))}) returning *",
+                    [site_data[column] for column in site_columns],
+                )
+                site = cur.fetchone()
+                if not site:
+                    raise HTTPException(status_code=500, detail="site_create_failed")
+            if requested_profile_id:
+                profile = lock_access_profile_for_channel(cur, str(requested_profile_id), None, require_secret=True)
+            else:
+                profile = select_free_access_profile(cur)
+                if not profile:
+                    raise HTTPException(status_code=409, detail="no_free_access_profile")
+            channel_data = allowed_fields(channel_payload, CHANNEL_FIELDS - {"client_id", "site_id"})
+            channel_data["client_id"] = client_id
+            channel_data["site_id"] = site["id"]
+            channel_code = str(payload.get("channel_code") or channel_payload.get("code") or "").strip()
+            if channel_code:
+                cur.execute("select id from internet_channels where code = %s limit 1", (channel_code,))
+                if cur.fetchone():
+                    channel_code = unique_channel_code(cur)
+            else:
+                channel_code = unique_channel_code(cur)
+            channel_data["code"] = channel_code
+            channel_label = str(payload.get("channel_label") or channel_payload.get("label") or payload.get("provider_name") or channel_payload.get("provider_name") or channel_code).strip() or channel_code
+            channel_data["label"] = channel_label
+            channel_data["name"] = channel_data.get("name") or channel_label
+            provider_name = str(payload.get("provider_name") or channel_payload.get("provider_name") or "").strip()
+            if provider_name:
+                channel_data["provider_name"] = provider_name
+            channel_data.setdefault("status", "active")
+            channel_columns = list(channel_data.keys())
+            cur.execute(
+                f"insert into internet_channels({', '.join(channel_columns)}) values ({', '.join(['%s'] * len(channel_columns))}) returning *",
+                [channel_data[column] for column in channel_columns],
+            )
+            channel = cur.fetchone()
+            if not channel:
+                raise HTTPException(status_code=500, detail="channel_create_failed")
+            channel = assign_locked_access_profile_to_channel(cur, str(channel["id"]), str(profile["id"]))
+            router_data = allowed_fields(router_payload, ROUTER_FIELDS - {"client_id", "site_id"})
+            router_data["client_id"] = client_id
+            router_data["site_id"] = site["id"]
+            router_data["name"] = router_name
+            router_data.setdefault("status", "waiting_config")
+            router_data.setdefault("podkop_status", "unknown")
+            router_columns = list(router_data.keys())
+            cur.execute(
+                f"insert into routers({', '.join(router_columns)}) values ({', '.join(['%s'] * len(router_columns))}) returning *",
+                [router_data[column] for column in router_columns],
+            )
+            router = cur.fetchone()
+            if not router:
+                raise HTTPException(status_code=500, detail="router_create_failed")
+            cur.execute(
+                "insert into router_channel_bindings(router_id, internet_channel_id, is_primary, priority, status) values (%s, %s, true, 100, 'active')",
+                (router["id"], channel["id"]),
+            )
+            cur.execute(
+                "insert into enrollment_tokens(token_hash, client_id, site_id, internet_channel_id, router_id, router_name, status, expires_at, max_uses, used_count, created_by, notes) "
+                "values (%s, %s, %s, %s, %s, %s, 'pending', %s, 1, 0, %s, %s) returning *",
+                (hash_token(token), client_id, site["id"], channel["id"], router["id"], router["name"], expires_at, str(user["id"]), payload.get("notes")),
+            )
+            token_row = cur.fetchone()
+            automation_policy = None
+            if bool_from_payload(payload.get("auto_replacement_enabled"), True):
+                cur.execute(
+                    "insert into channel_automation_policies(internet_channel_id, enabled, mode, fail_threshold_seconds, check_interval_seconds, "
+                    "cooldown_seconds, max_attempts_per_window, attempt_window_seconds, min_devices_down, auto_refresh_allowed, auto_push_allowed, "
+                    "dry_run_only, global_automation_enabled, kill_switch_enabled, allowed_client_ids, allowed_site_ids, allowed_router_ids, "
+                    "allowed_channel_ids, allowed_profile_ids, active_enabled_at) "
+                    "values (%s, true, 'active', 15, 5, 120, 3, 900, 1, true, true, false, true, false, ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], now()) "
+                    "on conflict (internet_channel_id) do update set enabled = true, mode = 'active', fail_threshold_seconds = 15, check_interval_seconds = 5, "
+                    "cooldown_seconds = 120, auto_refresh_allowed = true, auto_push_allowed = true, dry_run_only = false, global_automation_enabled = true, "
+                    "kill_switch_enabled = false, allowed_client_ids = excluded.allowed_client_ids, allowed_site_ids = excluded.allowed_site_ids, "
+                    "allowed_router_ids = excluded.allowed_router_ids, allowed_channel_ids = excluded.allowed_channel_ids, allowed_profile_ids = excluded.allowed_profile_ids, "
+                    "active_enabled_at = coalesce(channel_automation_policies.active_enabled_at, now()), updated_at = now() returning *",
+                    (channel["id"], client_id, site["id"], router["id"], channel["id"], profile["id"]),
+                )
+                automation_policy = cur.fetchone()
+        conn.commit()
+    command = build_enrollment_command(token, install_mode, installer_channel)
+    public_token = {key: value for key, value in (token_row or {}).items() if key != "token_hash"}
+    audit_log(
+        "client_router_created",
+        "router",
+        str(router["id"]),
+        {"client_id": client_id, "site_id": str(site["id"]), "channel_id": str(channel["id"]), "access_profile_id": str(profile["id"]), "setup_link_id": str(token_row["id"] if token_row else ""), "automation_policy_id": str(automation_policy["id"] if automation_policy else "")},
+        str(user["id"]),
+        request.client.host if request.client else None,
+    )
+    return {
+        "status": "ok",
+        "client": client,
+        "site": site,
+        "channel": channel,
+        "router": router,
+        "access_profile": profile,
+        "automation_policy": automation_policy,
+        "setup_link": {**public_token, "token_shown_once": True, "command": command, "install_mode": install_mode, "channel": installer_channel},
+    }
+
+
 @app.get("/api/clients/{client_id}")
 def get_client(client_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     row = query_one("select * from clients where id = %s", (client_id,))
@@ -3037,8 +3417,8 @@ def list_channels(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, A
     return query_all(
         "select ic.*, c.name client_name, s.name site_name, vc.title vpn_config_title, vc.connection_url_masked vpn_config_masked, "
         "cap.id automation_policy_id, coalesce(cap.enabled, false) automation_enabled, coalesce(cap.mode, 'dry_run') automation_mode, "
-        "coalesce(cap.fail_threshold_seconds, 30) automation_fail_threshold_seconds, coalesce(cap.check_interval_seconds, 10) automation_check_interval_seconds, "
-        "coalesce(cap.cooldown_seconds, 300) automation_cooldown_seconds, coalesce(cap.max_attempts_per_window, 3) automation_max_attempts_per_window, "
+        "coalesce(cap.fail_threshold_seconds, 15) automation_fail_threshold_seconds, coalesce(cap.check_interval_seconds, 5) automation_check_interval_seconds, "
+        "coalesce(cap.cooldown_seconds, 120) automation_cooldown_seconds, coalesce(cap.max_attempts_per_window, 3) automation_max_attempts_per_window, "
         "coalesce(cap.attempt_window_seconds, 900) automation_attempt_window_seconds, coalesce(cap.min_devices_down, 1) automation_min_devices_down, "
         "coalesce(cap.auto_refresh_allowed, false) automation_auto_refresh_allowed, coalesce(cap.auto_push_allowed, false) automation_auto_push_allowed, "
         "coalesce(cap.dry_run_only, true) automation_dry_run_only, coalesce(cap.global_automation_enabled, false) automation_global_enabled, "
@@ -3233,13 +3613,8 @@ def assign_channel_config(request: Request, channel_id: str, payload: dict[str, 
             cur.execute("select id from internet_channels where id = %s and coalesce(status, 'active') <> 'disabled'", (channel_id,))
             if not cur.fetchone():
                 raise HTTPException(status_code=404, detail="channel_not_found")
-            cur.execute("select id, status from vpn_configs where id = %s and coalesce(status, 'free') <> 'disabled'", (config_id,))
-            if not cur.fetchone():
-                raise HTTPException(status_code=404, detail="vpn_config_not_found")
-            cur.execute("update vpn_configs set assigned_internet_channel_id = null, status = 'free', updated_at = now() where assigned_internet_channel_id = %s", (channel_id,))
-            cur.execute("update internet_channels set assigned_vpn_config_id = %s, updated_at = now() where id = %s returning *", (config_id, channel_id))
-            channel = cur.fetchone()
-            cur.execute("update vpn_configs set assigned_internet_channel_id = %s, status = 'assigned', updated_at = now() where id = %s", (channel_id, config_id))
+            profile = lock_access_profile_for_channel(cur, str(config_id), channel_id)
+            channel = assign_locked_access_profile_to_channel(cur, channel_id, str(profile["id"]))
         conn.commit()
     audit_log("vpn_config_assigned", "internet_channel", channel_id, {"vpn_config_id": str(config_id)}, str(user["id"]), request.client.host if request.client else None)
     return channel
@@ -3329,6 +3704,7 @@ def create_router(request: Request, payload: dict[str, Any] = Body(...), user: d
         raise HTTPException(status_code=400, detail="client_id_required")
     data["name"] = data.get("name") or payload.get("router_name") or "OpenWrt"
     data["status"] = data.get("status") or "waiting_config"
+    data["podkop_status"] = data.get("podkop_status") or "unknown"
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -3866,7 +4242,7 @@ async def router_enroll(request: Request) -> dict[str, Any]:
             "incidents": "/api/router/incidents",
             "install_result": "/api/router/install-result",
         },
-        "polling_interval": 20,
+        "polling_interval": 8,
         "feature_flags": {
             "outbound_command_polling": True,
             "inbound_ssh_required": False,
@@ -3964,7 +4340,7 @@ async def router_incident_report(request: Request) -> dict[str, Any]:
         return result
     audit_log("watchdog_health_failure", "router", str(router["id"]), {"internet_channel_id": str(channel_id or ""), "health_status": status_value, "failed_seconds": failed_seconds})
     record_watchdog_router_state(str(router["id"]), {**payload, "health_status": status_value})
-    if failed_seconds < int(policy.get("fail_threshold_seconds") or 30):
+    if failed_seconds < int(policy.get("fail_threshold_seconds") or 15):
         return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "threshold_not_reached"}
     return upsert_watchdog_incident(str(router["id"]), str(channel_id) if channel_id else None, {**payload, "health_status": status_value, "incident_type": status_value}, "watchdog")
 

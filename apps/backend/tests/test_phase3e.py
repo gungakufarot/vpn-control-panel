@@ -1408,7 +1408,7 @@ def test_router_enroll_returns_router_token_and_uses_outbound_cgnat_model(monkey
     assert body["router_id"] == router_id
     assert body["router_token"] == "sample-router-token"
     assert "agent_token" not in body
-    assert body["polling_interval"] == 20
+    assert body["polling_interval"] == 8
     assert body["feature_flags"]["outbound_command_polling"] is True
     assert body["feature_flags"]["inbound_ssh_required"] is False
     router_data = inserted[0][1]

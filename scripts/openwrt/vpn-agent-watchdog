@@ -11,19 +11,19 @@ STATE_FILE="${WATCHDOG_STATE_FILE:-/tmp/vpn-agent-watchdog.state}"
 api_get_policy() {
   out="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 20 -H "Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/watchdog-policy?router_id=${ROUTER_ID}" > "$out" 2>/dev/null
+    curl -fsS --max-time 12 -H "Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/watchdog-policy?router_id=${ROUTER_ID}" > "$out" 2>/dev/null
     return $?
   fi
-  wget -qO "$out" -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/watchdog-policy?router_id=${ROUTER_ID}" 2>/dev/null
+  wget -qO "$out" -T 12 --header="Authorization: Bearer ${ROUTER_TOKEN}" "${API_BASE}/api/router/watchdog-policy?router_id=${ROUTER_ID}" 2>/dev/null
 }
 
 api_post_incident() {
   body="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 20 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/incidents" >/dev/null 2>&1 || true
+    curl -fsS --max-time 12 -X POST -H "Authorization: Bearer ${ROUTER_TOKEN}" -H 'Content-Type: text/plain' --data-binary "$body" "${API_BASE}/api/router/incidents" >/dev/null 2>&1 || true
     return
   fi
-  wget -qO- -T 20 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/incidents" >/dev/null 2>&1 || true
+  wget -qO- -T 12 --header="Authorization: Bearer ${ROUTER_TOKEN}" --header='Content-Type: text/plain' --post-data="$body" "${API_BASE}/api/router/incidents" >/dev/null 2>&1 || true
 }
 
 parse_value() {
@@ -76,8 +76,8 @@ run_check() {
   fi
 
   enabled="$(parse_value ENABLED "$policy_file")"
-  interval="$(safe_int "$(parse_value CHECK_INTERVAL_SECONDS "$policy_file")" 10)"
-  threshold="$(safe_int "$(parse_value FAIL_THRESHOLD_SECONDS "$policy_file")" 30)"
+  interval="$(safe_int "$(parse_value CHECK_INTERVAL_SECONDS "$policy_file")" 5)"
+  threshold="$(safe_int "$(parse_value FAIL_THRESHOLD_SECONDS "$policy_file")" 15)"
   channel_id="$(parse_value INTERNET_CHANNEL_ID "$policy_file")"
   assigned_version="$(parse_value ASSIGNED_CONFIG_VERSION "$policy_file")"
   rm -f "$policy_file"
@@ -137,11 +137,11 @@ applied_config_version=${assigned_version}"
 
 if [ "${1:-}" = "daemon" ]; then
   while true; do
-    interval="10"
+    interval="5"
     out="$(run_check 2>&1 || true)"
     printf '%s\n' "$out"
     next_interval="$(printf '%s\n' "$out" | awk -F= '/^check_interval_seconds=/ {print $2; exit}')"
-    interval="$(safe_int "$next_interval" 10)"
+    interval="$(safe_int "$next_interval" 5)"
     sleep "$interval"
   done
 fi

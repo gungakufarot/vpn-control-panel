@@ -682,7 +682,7 @@ register_router() {
   rm -f "$response_file"
   [ -n "$router_id" ] || die "enrollment_router_id_missing"
   [ -n "$router_token" ] || die "enrollment_router_token_missing"
-  case "${poll_interval:-}" in ''|*[!0-9]*) poll_interval=20 ;; esac
+  case "${poll_interval:-}" in ''|*[!0-9]*) poll_interval=8 ;; esac
 }
 
 install_agent_files() {

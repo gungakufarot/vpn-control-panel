@@ -200,7 +200,7 @@ error_message=uci_commit_failed"
   exit 1
 }
 service podkop restart >/dev/null 2>&1 || true
-sleep 15
+sleep 8
 
 HEALTH_OUT="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
 HEALTH_STATUS="$(printf '%s\n' "$HEALTH_OUT" | awk -F= '/^STATUS=/ {print $2; exit}')"
@@ -243,7 +243,7 @@ health_status=${HEALTH_STATUS}"
 cp "$BACKUP_DIR/podkop.before" /etc/config/podkop
 uci commit podkop >/dev/null 2>&1 || true
 service podkop restart >/dev/null 2>&1 || true
-sleep 10
+sleep 6
 
 ROLLBACK_HEALTH_OUT="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
 ROLLBACK_STATUS="$(printf '%s\n' "$ROLLBACK_HEALTH_OUT" | awk -F= '/^STATUS=/ {print $2; exit}')"

@@ -12,15 +12,15 @@ LISTENER_OK=0
 
 fetch_direct() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsS --max-time 8 "$1" 2>/dev/null || true
+    curl -fsS --max-time 5 "$1" 2>/dev/null || true
     return
   fi
-  wget -qO- -T 8 "$1" 2>/dev/null || true
+  wget -qO- -T 5 "$1" 2>/dev/null || true
 }
 
 DIRECT_IP="$(fetch_direct https://api.ipify.org)"
 PING_OK=0
-ping -c 2 -W 2 77.88.8.8 >/dev/null 2>&1 && PING_OK=1
+ping -c 1 -W 1 77.88.8.8 >/dev/null 2>&1 && PING_OK=1
 
 BACKEND_OK=0
 if [ -n "$API_BASE" ]; then
@@ -45,8 +45,8 @@ else
   if [ "$LISTENER_OK" = "0" ]; then
     STATUS="mixed_listener_missing"
   elif command -v curl >/dev/null 2>&1; then
-    PROXY_IP="$(curl -fsS --max-time 12 --proxy "socks5h://127.0.0.1:${MIXED_PROXY_PORT}" https://api.ipify.org 2>/dev/null || true)"
-    curl -fsS --max-time 12 --proxy "socks5h://127.0.0.1:${MIXED_PROXY_PORT}" https://cp.cloudflare.com/generate_204 >/dev/null 2>&1
+    PROXY_IP="$(curl -fsS --max-time 7 --proxy "socks5h://127.0.0.1:${MIXED_PROXY_PORT}" https://api.ipify.org 2>/dev/null || true)"
+    curl -fsS --max-time 7 --proxy "socks5h://127.0.0.1:${MIXED_PROXY_PORT}" https://cp.cloudflare.com/generate_204 >/dev/null 2>&1
     PROXY_HTTP_OK=$?
     if [ -n "$PROXY_IP" ] && [ "$PROXY_HTTP_OK" = "0" ] && [ "$PROXY_IP" != "$DIRECT_IP" ]; then
       STATUS="success_verified"

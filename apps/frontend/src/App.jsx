@@ -28,6 +28,11 @@ const errorMessages = {
   code_required: 'Введите 6-значный код',
   current_password_invalid: 'Текущий пароль неверный',
   new_email_invalid: 'Введите корректный новый email',
+  no_free_access_profile: 'Нет свободного профиля доступа. Добавьте или синхронизируйте новый профиль и повторите.',
+  access_profile_already_assigned: 'Этот профиль уже назначен другому активному каналу связи.',
+  access_profile_missing_secret: 'У профиля нет сохранённой ссылки подключения.',
+  access_profile_expired: 'Профиль доступа истёк.',
+  access_profile_offline: 'Профиль доступа помечен как offline.',
 };
 const passwordPolicyText = 'Минимум 8 символов: латиница, одна заглавная, одна строчная и один спецсимвол.';
 const fields = {
@@ -510,6 +515,7 @@ function Dashboard({ backupStatus, clients, channels, routers, profiles, inciden
 function ClientOverviewCard({ clientId, onMessage, onReload, onSetupCommand }) {
   const [overview, setOverview] = useState(null);
   const [setupCommands, setSetupCommands] = useState({});
+  const [addingRouter, setAddingRouter] = useState(false);
 
   async function loadOverview() {
     if (!clientId) return;
@@ -548,19 +554,39 @@ function ClientOverviewCard({ clientId, onMessage, onReload, onSetupCommand }) {
     onReload();
   }
 
-  async function addRouter(channel = null) {
-    const activeChannels = channels.filter((item) => !isDeletedChannel(item));
-    const targetChannel = channel || promptChoice(activeChannels, 'К какому каналу добавить роутер?', (item) => `${item.code} / ${item.site_name || item.site_id || 'без объекта'} / профиль: ${item.access_profile_title || 'не назначен'}`);
-    if (!targetChannel) return;
+  async function addRouter(site = null, sourceChannel = null) {
+    if (addingRouter) return;
+    const activeSites = sites.filter((item) => !isDeletedSite(item));
+    const targetSite = site || (activeSites.length ? promptChoice(activeSites, 'К какому объекту добавить роутер?', (item) => `${item.name} ${item.address_note || ''}`) : null);
+    if (activeSites.length && !targetSite) return;
     const name = window.prompt('Название роутера', 'AX3000T');
     if (!name) return;
-    const router = await api('/api/devices', { method: 'POST', body: JSON.stringify({ client_id: clientId, site_id: targetChannel.site_id, internet_channel_id: targetChannel.id, name, status: 'waiting_config' }) });
-    const setup = await api(`/api/routers/${router.id}/setup-link/refresh`, { method: 'POST', body: JSON.stringify({ install_mode: 'execute', expires_in_minutes: 15 }) });
-    if (setup.command) onSetupCommand?.(setup.command);
-    setSetupCommands((current) => ({ ...current, [router.id]: setup.command }));
-    onMessage('Роутер добавлен. Installer-команда создана на 15 минут.');
-    await loadOverview();
-    onReload();
+    const provider_name = window.prompt('Провайдер / линия связи для нового канала', sourceChannel?.provider_name || sourceChannel?.label || '') || '';
+    setAddingRouter(true);
+    try {
+      const data = await api(`/api/clients/${clientId}/routers`, {
+        method: 'POST',
+        body: JSON.stringify({
+          site_id: targetSite?.id,
+          name,
+          provider_name,
+          channel_label: provider_name || undefined,
+          install_mode: 'execute',
+          expires_in_minutes: 15,
+        }),
+      });
+      const router = data.router;
+      const setup = data.setup_link || {};
+      if (setup.command) onSetupCommand?.(setup.command);
+      if (router?.id) setSetupCommands((current) => ({ ...current, [router.id]: setup.command }));
+      onMessage(`Роутер добавлен: создан канал ${data.channel?.code || 'новый канал'} и назначен профиль ${data.access_profile?.title || 'доступа'}. Installer-команда создана на 15 минут.`);
+      await loadOverview();
+      onReload();
+    } catch (err) {
+      onMessage(err.message);
+    } finally {
+      setAddingRouter(false);
+    }
   }
 
   useEffect(() => {
@@ -617,14 +643,14 @@ function ClientOverviewCard({ clientId, onMessage, onReload, onSetupCommand }) {
         <section><h3>Связь</h3>{contacts.map((contact) => <p key={contact.id || `${contact.label}-${contact.value}`}><strong>{contact.label}:</strong> <ContactValue value={contact.value} /></p>)}{contacts.length === 0 && <p className="muted">Контакты не указаны</p>}</section>
         <section><h3>StealthSurf API</h3>{providerAccounts.map((account) => <p key={account.id}>{account.label} <StatusBadge status={account.api_status} /><br /><small>{account.owner_type === 'my_account' ? 'мой API' : 'API клиента'} / {account.api_key_masked || 'ключ не указан'}</small></p>)}{providerAccounts.length === 0 && <p className="muted">API не добавлен</p>}</section>
       </div>
-      <div className="action-row"><button className="small" onClick={addSite}>+ объект / точка</button><button className="small" disabled={!sites.length} onClick={() => addChannel()}>+ канал связи</button><button className="small" disabled={!channels.length} onClick={() => addRouter()}>+ роутер</button></div>
+      <div className="action-row"><button className="small" onClick={addSite}>+ объект / точка</button><button className="small" disabled={!sites.length} onClick={() => addChannel()}>+ канал связи</button><button className="small" disabled={addingRouter} onClick={() => addRouter()}>{addingRouter ? 'Добавляю...' : '+ роутер'}</button></div>
       <section className="automation-card">
         <h3>Адреса, каналы и роутеры</h3>
         {sites.map((site) => {
           const siteChannels = channels.filter((channel) => channel.site_id === site.id);
-          return <div className="tree-branch" key={site.id}><strong>Объект: {site.name}</strong><small>{site.address_note || site.city || 'адрес не указан'}</small><div className="row-actions"><button className="small secondary" onClick={() => addChannel(site)}>+ канал</button></div>{siteChannels.map((channel) => {
+          return <div className="tree-branch" key={site.id}><strong>Объект: {site.name}</strong><small>{site.address_note || site.city || 'адрес не указан'}</small><div className="row-actions"><button className="small secondary" onClick={() => addChannel(site)}>+ канал</button><button className="small secondary" disabled={addingRouter} onClick={() => addRouter(site)}>+ роутер</button></div>{siteChannels.map((channel) => {
             const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
-            return <div className="tree-leaf" key={channel.id}><span>Канал: {channel.code}</span><small>API: {channel.provider_account_label || 'не указан'} / профиль: {channel.access_profile_title || 'не назначен'} / версия {channel.access_profile_version || 'нет'}</small><small>Роутеры: {channelRouters.map((router) => router.name || router.hostname).join(', ') || 'нет'}</small><div className="row-actions"><button className="small secondary" onClick={() => addRouter(channel)}>+ роутер</button></div></div>;
+            return <div className="tree-leaf" key={channel.id}><span>Канал: {channel.code}</span><small>API: {channel.provider_account_label || 'не указан'} / профиль: {channel.access_profile_title || 'не назначен'} / версия {channel.access_profile_version || 'нет'}</small><small>Роутеры: {channelRouters.map((router) => router.name || router.hostname).join(', ') || 'нет'}</small><div className="row-actions"><button className="small secondary" disabled={addingRouter} onClick={() => addRouter(site, channel)}>+ роутер с новым каналом</button></div></div>;
           })}</div>;
         })}
         {sites.length === 0 && <p className="muted">Адреса пока не добавлены</p>}
@@ -874,9 +900,9 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
   const policy = {
     enabled: Boolean(channel.automation_enabled),
     mode: channel.automation_mode || 'dry_run',
-    fail_threshold_seconds: channel.automation_fail_threshold_seconds || 30,
-    check_interval_seconds: channel.automation_check_interval_seconds || 10,
-    cooldown_seconds: channel.automation_cooldown_seconds || 300,
+    fail_threshold_seconds: channel.automation_fail_threshold_seconds || 15,
+    check_interval_seconds: channel.automation_check_interval_seconds || 5,
+    cooldown_seconds: channel.automation_cooldown_seconds || 120,
     max_attempts_per_window: channel.automation_max_attempts_per_window || 3,
     attempt_window_seconds: channel.automation_attempt_window_seconds || 900,
     min_devices_down: channel.automation_min_devices_down || 1,
@@ -920,9 +946,9 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
       body: JSON.stringify({
         enabled,
         mode: 'dry_run',
-        fail_threshold_seconds: 30,
-        check_interval_seconds: 10,
-        cooldown_seconds: 300,
+        fail_threshold_seconds: 15,
+        check_interval_seconds: 5,
+        cooldown_seconds: 120,
         max_attempts_per_window: 3,
         attempt_window_seconds: 900,
         min_devices_down: 1,
@@ -943,11 +969,11 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
       onMessage('Нужны назначенный профиль и хотя бы один роутер на канале');
       return;
     }
-    const thresholdText = window.prompt('Через сколько секунд плохого VPN менять профиль?', String(policy.fail_threshold_seconds || 60));
+    const thresholdText = window.prompt('Через сколько секунд плохого VPN менять профиль?', String(policy.fail_threshold_seconds || 15));
     if (thresholdText === null) return;
     const threshold = Number(thresholdText);
-    if (!Number.isFinite(threshold) || threshold < 10) {
-      onMessage('Минимальный порог 10 секунд');
+    if (!Number.isFinite(threshold) || threshold < 5) {
+      onMessage('Минимальный порог 5 секунд');
       return;
     }
     const typed = window.prompt(`Включение активной автозамены может изменить доступ клиента.\n\nКанал: ${channel.code}\nПрофиль: ${profile.title}\nРоутеры: ${channelRouters.map((router) => router.name || router.hostname || router.id).join(', ')}\nПорог: ${threshold} сек\n\nВведите точно: ${criticalIncidentConfirmation}`);
@@ -961,7 +987,7 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         enabled: true,
         mode: 'active',
         fail_threshold_seconds: threshold,
-        check_interval_seconds: 10,
+        check_interval_seconds: 5,
         cooldown_seconds: 120,
         max_attempts_per_window: 3,
         attempt_window_seconds: 900,
@@ -2105,7 +2131,7 @@ function App() {
   }
 
   function loadInitialData() {
-    return loadData(['status', 'clients', 'sites', 'channels', 'routers', 'accounts', 'profiles', 'tokens', 'backupStatus', 'backups', 'backupSettings', 'systemLinks', 'logs', 'tasks', 'incidents']);
+    return loadData(['status', 'clients', 'sites', 'channels', 'routers', 'profiles', 'incidents']);
   }
 
   function reloadPage(keys) {
@@ -2125,7 +2151,7 @@ function App() {
   const reloadSettings = reloadPage(['status']);
   const reloadTasks = reloadPage(['tasks']);
   const refreshKeysByPage = {
-    dashboard: ['status', 'clients', 'channels', 'routers', 'profiles', 'incidents'],
+    dashboard: ['status', 'clients', 'channels', 'routers', 'profiles', 'incidents', 'backupStatus'],
     clients: ['clients', 'sites', 'channels', 'routers', 'profiles'],
     sites: ['clients', 'sites'],
     channels: ['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents', 'backupStatus'],
@@ -2139,6 +2165,22 @@ function App() {
     tasks: ['tasks'],
     logs: ['logs'],
   };
+  const refreshIntervalByPage = {
+    dashboard: 15000,
+    clients: 15000,
+    channels: 15000,
+    routers: 10000,
+    profiles: 20000,
+    tasks: 7000,
+    incidents: 10000,
+    enrollment: 30000,
+    backups: 30000,
+    providers: 30000,
+    sites: 30000,
+    logs: 0,
+    settings: 0,
+  };
+  const currentRefreshInterval = refreshIntervalByPage[page] ?? 15000;
 
   function loadCurrentPage() {
     return loadData(refreshKeysByPage[page] || Object.keys(dataLoaders)).catch((err) => setError(err.message));
@@ -2168,24 +2210,19 @@ function App() {
 
   useEffect(() => {
     if (!user) return;
-    if (page === 'backups') {
-      reloadBackups();
-      return;
-    }
-    if (page === 'dashboard' && !data.backupStatus) {
-      loadData(['backupStatus'], { clearError: false }).catch(() => {});
-    }
+    loadData(refreshKeysByPage[page] || Object.keys(dataLoaders), { clearError: false }).catch((err) => setError(err.message));
   }, [page, user]);
 
   useEffect(() => {
     if (!user) return undefined;
+    if (!currentRefreshInterval) return undefined;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         loadData(refreshKeysByPage[page] || Object.keys(dataLoaders), { clearError: false, skipIfBusy: true }).catch(() => {});
       }
-    }, 5000);
+    }, currentRefreshInterval);
     return () => window.clearInterval(timer);
-  }, [page, user]);
+  }, [page, user, currentRefreshInterval]);
 
   async function logout() {
     await api('/api/auth/logout', { method: 'POST', body: JSON.stringify({}) });
@@ -2224,7 +2261,7 @@ function App() {
               <span className="profile-avatar">{userInitial(user.email)}</span>
               <span className="profile-label"><strong>Профиль</strong><small>{user.email}</small></span>
             </button>
-            <span className="refresh-indicator">{refreshing ? 'Обновляю...' : 'Автообновление 5 сек'}{lastRefreshAt ? ` · ${formatDateTime(lastRefreshAt.toISOString())}` : ''}</span>
+            <span className="refresh-indicator">{refreshing ? 'Обновляю...' : (currentRefreshInterval ? `Автообновление ${Math.round(currentRefreshInterval / 1000)} сек` : 'Автообновление выключено')}{lastRefreshAt ? ` · ${formatDateTime(lastRefreshAt.toISOString())}` : ''}</span>
             <button className="small" onClick={loadCurrentPage}>Обновить</button>
             <button className="small" onClick={logout}>Выйти</button>
           </div>
