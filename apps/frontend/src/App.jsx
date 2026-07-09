@@ -286,6 +286,16 @@ function stopClick(event, action) {
   action();
 }
 
+function promptChoice(items, title, labelForItem) {
+  if (!items.length) return null;
+  if (items.length === 1) return items[0];
+  const text = items.map((item, index) => `${index + 1}. ${labelForItem(item)}`).join('\n');
+  const answer = window.prompt(`${title}\n${text}\n\nВведите номер`, '1');
+  if (answer === null) return null;
+  const index = Number(answer) - 1;
+  return Number.isInteger(index) && items[index] ? items[index] : null;
+}
+
 function userInitial(email) {
   return (email || '?').trim().charAt(0).toUpperCase() || '?';
 }
@@ -515,6 +525,43 @@ function ClientOverviewCard({ clientId, onMessage, onReload, onSetupCommand }) {
     return data;
   }
 
+  async function addSite() {
+    const name = window.prompt('Название нового объекта / точки / филиала', 'Новая точка');
+    if (!name) return;
+    const address_note = window.prompt('Адрес или комментарий', '') || '';
+    await api(`/api/clients/${clientId}/sites`, { method: 'POST', body: JSON.stringify({ name, address_note, type: 'office', status: 'active' }) });
+    onMessage('Объект добавлен');
+    await loadOverview();
+    onReload();
+  }
+
+  async function addChannel(site = null) {
+    const targetSite = site || promptChoice(sites, 'К какому объекту добавить канал?', (item) => `${item.name} ${item.address_note || ''}`);
+    if (!targetSite) return;
+    const code = window.prompt('Название канала связи', `${targetSite.name || 'object'}-wan1`);
+    if (!code) return;
+    const provider_name = window.prompt('Провайдер / линия связи', '') || '';
+    await api('/api/channels', { method: 'POST', body: JSON.stringify({ client_id: clientId, site_id: targetSite.id, code, label: code, provider_name, status: 'active' }) });
+    onMessage('Канал связи добавлен. Профиль доступа назначается на канал.');
+    await loadOverview();
+    onReload();
+  }
+
+  async function addRouter(channel = null) {
+    const activeChannels = channels.filter((item) => !isDeletedChannel(item));
+    const targetChannel = channel || promptChoice(activeChannels, 'К какому каналу добавить роутер?', (item) => `${item.code} / ${item.site_name || item.site_id || 'без объекта'} / профиль: ${item.access_profile_title || 'не назначен'}`);
+    if (!targetChannel) return;
+    const name = window.prompt('Название роутера', 'AX3000T');
+    if (!name) return;
+    const router = await api('/api/devices', { method: 'POST', body: JSON.stringify({ client_id: clientId, site_id: targetChannel.site_id, internet_channel_id: targetChannel.id, name, status: 'waiting_config' }) });
+    const setup = await api(`/api/routers/${router.id}/setup-link/refresh`, { method: 'POST', body: JSON.stringify({ install_mode: 'execute', expires_in_minutes: 15 }) });
+    if (setup.command) onSetupCommand?.(setup.command);
+    setSetupCommands((current) => ({ ...current, [router.id]: setup.command }));
+    onMessage('Роутер добавлен. Installer-команда создана на 15 минут.');
+    await loadOverview();
+    onReload();
+  }
+
   useEffect(() => {
     let cancelled = false;
     if (!clientId) return undefined;
@@ -569,13 +616,14 @@ function ClientOverviewCard({ clientId, onMessage, onReload, onSetupCommand }) {
         <section><h3>Связь</h3>{contacts.map((contact) => <p key={contact.id || `${contact.label}-${contact.value}`}><strong>{contact.label}:</strong> <ContactValue value={contact.value} /></p>)}{contacts.length === 0 && <p className="muted">Контакты не указаны</p>}</section>
         <section><h3>StealthSurf API</h3>{providerAccounts.map((account) => <p key={account.id}>{account.label} <StatusBadge status={account.api_status} /><br /><small>{account.owner_type === 'my_account' ? 'мой API' : 'API клиента'} / {account.api_key_masked || 'ключ не указан'}</small></p>)}{providerAccounts.length === 0 && <p className="muted">API не добавлен</p>}</section>
       </div>
+      <div className="action-row"><button className="small" onClick={addSite}>+ объект / точка</button><button className="small" disabled={!sites.length} onClick={() => addChannel()}>+ канал связи</button><button className="small" disabled={!channels.length} onClick={() => addRouter()}>+ роутер</button></div>
       <section className="automation-card">
         <h3>Адреса, каналы и роутеры</h3>
         {sites.map((site) => {
           const siteChannels = channels.filter((channel) => channel.site_id === site.id);
-          return <div className="tree-branch" key={site.id}><strong>Объект: {site.name}</strong><small>{site.address_note || site.city || 'адрес не указан'}</small>{siteChannels.map((channel) => {
+          return <div className="tree-branch" key={site.id}><strong>Объект: {site.name}</strong><small>{site.address_note || site.city || 'адрес не указан'}</small><div className="row-actions"><button className="small secondary" onClick={() => addChannel(site)}>+ канал</button></div>{siteChannels.map((channel) => {
             const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id);
-            return <div className="tree-leaf" key={channel.id}><span>Канал: {channel.code}</span><small>API: {channel.provider_account_label || 'не указан'} / профиль: {channel.access_profile_title || 'не назначен'} / версия {channel.access_profile_version || 'нет'}</small><small>Роутеры: {channelRouters.map((router) => router.name || router.hostname).join(', ') || 'нет'}</small></div>;
+            return <div className="tree-leaf" key={channel.id}><span>Канал: {channel.code}</span><small>API: {channel.provider_account_label || 'не указан'} / профиль: {channel.access_profile_title || 'не назначен'} / версия {channel.access_profile_version || 'нет'}</small><small>Роутеры: {channelRouters.map((router) => router.name || router.hostname).join(', ') || 'нет'}</small><div className="row-actions"><button className="small secondary" onClick={() => addRouter(channel)}>+ роутер</button></div></div>;
           })}</div>;
         })}
         {sites.length === 0 && <p className="muted">Адреса пока не добавлены</p>}
@@ -1183,9 +1231,11 @@ function DeviceDetail({ router, tasks, incidents }) {
   );
 }
 
-function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter, reload }) {
+function RoutersPage({ routers, channels, profiles, tasks, incidents, backupStatus, filter, reload }) {
   const [message, setMessage] = useState('');
   const [selectedRouterId, setSelectedRouterId] = useState('');
+  const [expandedRouterId, setExpandedRouterId] = useState('');
+  const [profileSelections, setProfileSelections] = useState({});
   const [showArchived, setShowArchived] = useState(false);
 
   const visibleRouters = routers.filter((router) => {
@@ -1196,6 +1246,8 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
     return true;
   });
   const selectedRouter = visibleRouters.find((router) => router.id === selectedRouterId) || visibleRouters[0];
+  const expandedRouter = visibleRouters.find((router) => router.id === expandedRouterId);
+  const assignableProfiles = profiles.filter((profile) => !isDeletedProfile(profile) && (profile.connection_url_masked || profile.status === 'free' || profile.status === 'assigned'));
 
   async function action(router, path, body = {}) {
     setMessage('');
@@ -1238,6 +1290,23 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
     await action(router, `/api/devices/${router.id}/commands/apply-current-config`, { confirm: true });
   }
 
+  async function assignAndPush(router) {
+    if (!router.internet_channel_id) {
+      setMessage('Сначала назначьте роутеру канал связи');
+      return;
+    }
+    const profileId = profileSelections[router.id] || router[fields.assignedProfileId];
+    if (!profileId) {
+      setMessage('Выберите профиль доступа');
+      return;
+    }
+    const data = await api(`/api/channels/${router.internet_channel_id}/replace-access-profile-and-push`, { method: 'POST', body: JSON.stringify({ confirm: true, access_profile_id: profileId }) });
+    const skipped = data.skipped?.length || 0;
+    const queued = data.queued?.length || 0;
+    setMessage(`Профиль назначен каналу. Задач отправлено: ${queued}${skipped ? `, пропущено: ${skipped}` : ''}`);
+    reload();
+  }
+
   async function createMockDevice() {
     const data = await api('/api/mock/devices', { method: 'POST', body: JSON.stringify({ internet_channel_id: channels[0]?.id }) });
     setMessage(`Создано тестовое устройство: ${data.name}`);
@@ -1259,28 +1328,29 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
       </article>
       <article className="panel table-panel">
         <h2>Устройства</h2>
-        <table className="compact-table"><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Последняя связь</th><th>Внешний IP</th><th>Проверка</th><th>Задача</th><th>Профиль</th><th>Действия</th></tr></thead><tbody>
+        <p className="muted">Проверить связь создает задачу healthcheck: agent сам проверяет backend, sing-box, локальный порт 2080 и отличие direct/proxy IP. Конфиг эта кнопка не меняет.</p>
+        <table className="compact-table"><thead><tr><th>Название</th><th>Канал</th><th>Статус</th><th>Связь / IP</th><th>Профиль канала</th><th>Действия</th></tr></thead><tbody>
           {visibleRouters.map((router) => {
             const reasons = routerApplyReasons(router, backupStatus);
             const disabled = reasons.length > 0;
             const effectiveStatus = routerEffectiveStatus(router);
+            const selectedProfileId = profileSelections[router.id] || router[fields.assignedProfileId] || '';
             return (
               <tr key={router.id} onClick={() => setSelectedRouterId(router.id)} className={selectedRouter?.id === router.id ? 'selected-row' : ''}>
                 <td>{router.name || router.hostname}<br /><small>{router.model}</small></td>
                 <td>{router.internet_channel_code || <Badge tone="warn">не назначен</Badge>}</td>
-                <td><StatusBadge status={effectiveStatus} /><br /><small>БД: {displayStatus(router.status || 'unknown')}</small></td>
-                <td>{formatAge(router.last_seen_at)}<br /><small>{router.last_seen_at || ''}</small></td>
-                <td>{router.direct_ip || router.current_external_ip}</td>
-                <td>{neutralText(router.last_healthcheck_status || 'нет')}<br /><small>{router.last_healthcheck_at || ''}</small></td>
-                <td>{neutralText(router.last_apply_status || 'нет')}<br /><small>версия {router.applied_config_version || 'нет'}</small></td>
-                <td>{router[fields.assignedProfileTitle] || <Badge tone="warn">не назначен</Badge>}<br /><small>{neutralText(router[fields.assignedProfileMask] || '')}</small></td>
+                <td><StatusBadge status={effectiveStatus} /><br /><small>Проверка: {neutralText(router.last_healthcheck_status || 'нет')} / версия {router.applied_config_version || 'нет'}</small></td>
+                <td>{formatAge(router.last_seen_at)}<br /><small>{router.direct_ip || router.current_external_ip || 'IP неизвестен'}</small></td>
+                <td><strong>{router[fields.assignedProfileTitle] || 'не назначен'}</strong><br /><small>{neutralText(router[fields.assignedProfileMask] || '')}</small><select className="inline-select" value={selectedProfileId} disabled={!router.internet_channel_id} onChange={(event) => setProfileSelections((current) => ({ ...current, [router.id]: event.target.value }))}><option value="">Выбрать профиль</option>{assignableProfiles.map((profile) => <option key={profile.id} value={profile.id}>{profile.title} · {profile.assigned_channel_code || profile.status}</option>)}</select></td>
                 <td>
+                  <button className="small" onClick={(event) => stopClick(event, () => setExpandedRouterId(expandedRouterId === router.id ? '' : router.id))}>{expandedRouterId === router.id ? 'Скрыть' : 'Раскрыть'}</button>
                   <button className="small" onClick={(event) => stopClick(event, () => editRouter(router))}>Редактировать</button>
                   <button className="small secondary" disabled={router.status === 'paused'} onClick={(event) => stopClick(event, () => updateRouter(router, { status: 'paused' }, 'Устройство на паузе'))}>Пауза</button>
                   <button className="small secondary" disabled={router.status === 'active'} onClick={(event) => stopClick(event, () => updateRouter(router, { status: 'active' }, 'Устройство активно'))}>Возобновить</button>
                   <button className="small danger" onClick={(event) => stopClick(event, () => removeRouter(router))}>Удалить</button>
                   <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/run-healthcheck`))}>Проверить связь</button>
                   <button className="small" onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/audit`))}>Диагностика</button>
+                  <button className="small" disabled={!router.internet_channel_id || !selectedProfileId} onClick={(event) => stopClick(event, () => assignAndPush(router))}>Назначить и отправить</button>
                   <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => action(router, `/api/devices/${router.id}/commands/rollback-test`))}>Тест rollback</button>
                   <button className="small" disabled={disabled} title={reasons.map(reasonText).join(', ')} onClick={(event) => stopClick(event, () => pushConfig(router))}>Отправить профиль</button>
                   {router.is_mock && <button className="small" onClick={(event) => stopClick(event, () => mockAction(router, 'health/success'))}>Симулировать норму</button>}
@@ -1295,7 +1365,7 @@ function RoutersPage({ routers, channels, tasks, incidents, backupStatus, filter
           })}
         </tbody></table>
       </article>
-      {selectedRouter && <DeviceDetail router={selectedRouter} tasks={tasks} incidents={incidents} />}
+      {expandedRouter && <DeviceDetail router={expandedRouter} tasks={tasks} incidents={incidents} />}
     </section>
   );
 }
@@ -1415,6 +1485,18 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
     setMessage(mode === 'refresh_and_push' ? `Профиль обновлён до версии ${data.new_config_version}, задача отправки создана` : `Профиль обновлён до версии ${data.new_config_version}`);
     reload();
   }
+  function profileGroupLabel(profile) {
+    if (profile.stealthsurf_account_label) return profile.stealthsurf_account_label;
+    if (profile.source_type === 'manual') return 'Ручные профили';
+    return 'Без API / импорт';
+  }
+  const profileGroups = Object.entries(visibleProfiles.reduce((groups, profile) => {
+    const label = profileGroupLabel(profile);
+    return { ...groups, [label]: [...(groups[label] || []), profile] };
+  }, {}));
+  function profileActions(config, devices) {
+    return <div className="row-actions profile-actions"><select defaultValue="" disabled={isDeletedProfile(config)} onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить на канал</option>{channels.filter((item) => !isDeletedChannel(item)).map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small danger" disabled={isDeletedProfile(config)} onClick={() => removeProfile(config)}>Удалить</button><button className="small" disabled={isDeletedProfile(config)} onClick={() => refreshProfile(config, 'refresh_only')}>Обновить</button><button className="small" disabled={!devices[0] || isDeletedProfile(config)} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button></div>;
+  }
   return (
     <section className="stack compact-page">
       {message && <article className="panel"><strong>{message}</strong></article>}
@@ -1431,6 +1513,19 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
         <button className="small secondary" onClick={() => setShowDeleted((value) => !value)}>{showDeleted ? 'Скрыть удалённые профили' : 'Показать удалённые профили'}</button>
       </article>
       <article className="panel table-panel">
+        <h2>Профили доступа по API</h2>
+        <p className="muted">Профиль доступа = сохраненный конфиг/ссылка. Один канал использует один профиль; все роутеры на этом канале получают тот же профиль.</p>
+        <div className="profile-groups">
+          {profileGroups.map(([group, groupProfiles]) => <details className="profile-group" key={group} open><summary>{group} <Badge tone="neutral">{groupProfiles.length}</Badge></summary><div className="client-status-list">{groupProfiles.map((config) => {
+            const channel = channels.find((item) => !isDeletedChannel(item) && (item.id === config.assigned_internet_channel_id || item[fields.channelProfileId] === config.id));
+            const devices = routers.filter((router) => router.internet_channel_id === channel?.id && !isArchivedRouter(router));
+            return <div className="client-status-row profile-row" key={config.id}><div><strong>{config.title}</strong> <StatusBadge status={config.status} /><small>Канал: {channel?.code || config.assigned_channel_code || 'не назначен'} / версия {config.config_version || 'нет'} / тип {config.protocol || config.source_type || 'нет'}</small><small>Обновление: {config.last_refreshed_at || config.last_synced_at || 'нет'} / ссылка: {neutralText(config.connection_url_masked || 'нет')}</small></div>{profileActions(config, devices)}</div>;
+          })}</div></details>)}
+          {profileGroups.length === 0 && <p className="muted">Профили не найдены</p>}
+        </div>
+      </article>
+      <details className="panel table-panel diagnostics">
+        <summary>Табличный список профилей</summary>
         <h2>Профили доступа</h2>
         <table className="compact-table"><thead><tr><th>Название</th><th>Источник</th><th>Версия</th><th>Тип</th><th>Обновление</th><th>Канал</th><th>Статус</th><th>Ссылка</th><th>Действия</th></tr></thead><tbody>
           {visibleProfiles.map((config) => {
@@ -1439,7 +1534,7 @@ function AccessProfilesPage({ profiles, channels, routers, filter, reload }) {
             return <tr key={config.id}><td><strong>{config.title}</strong><br /><small>{config[fields.providerProfileId] || ''}</small></td><td>{config.source_type}</td><td>{config.config_version}</td><td>{config.protocol}</td><td><small>{config.last_refreshed_at || config.last_synced_at || 'нет'}<br />{config.synced_external_change ? 'есть внешнее изменение' : ''}</small></td><td>{channel?.code || config.assigned_channel_code || 'не назначен'}</td><td><StatusBadge status={config.status} /></td><td>{neutralText(config.connection_url_masked)}</td><td className="row-actions"><select defaultValue="" disabled={isDeletedProfile(config)} onChange={(event) => event.target.value && api(`/api/access-profiles/${config.id}/assign-channel`, { method: 'POST', body: JSON.stringify({ internet_channel_id: event.target.value }) }).then(reload)}><option value="">Назначить</option>{channels.filter((item) => !isDeletedChannel(item)).map((item) => <option key={item.id} value={item.id}>{item.code}</option>)}</select><button className="small" onClick={() => editProfile(config)}>Редактировать</button><button className="small secondary" disabled={config.status === 'paused' || isDeletedProfile(config)} onClick={() => updateProfile(config, { status: 'paused' }, 'Профиль на паузе')}>Пауза</button><button className="small secondary" disabled={config.status === 'assigned' || config.status === 'free'} onClick={() => updateProfile(config, { status: config.assigned_channel_code ? 'assigned' : 'free' }, 'Профиль активен')}>Возобновить</button><button className="small danger" disabled={isDeletedProfile(config)} onClick={() => removeProfile(config)}>Удалить</button><button className="small" disabled={isDeletedProfile(config)} onClick={() => refreshProfile(config, 'refresh_only')}>Обновить профиль</button><button className="small" disabled={!devices[0] || isDeletedProfile(config)} title={devices[0] ? '' : 'нет устройства на канале'} onClick={() => refreshProfile(config, 'refresh_and_push')}>Обновить и отправить</button></td></tr>;
           })}
         </tbody></table>
-      </article>
+      </details>
     </section>
   );
 }
@@ -1898,7 +1993,7 @@ function App() {
   const reloadClients = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles']);
   const reloadSites = reloadPage(['clients', 'sites']);
   const reloadChannels = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents']);
-  const reloadRouters = reloadPage(['routers', 'channels', 'tasks', 'incidents']);
+  const reloadRouters = reloadPage(['routers', 'channels', 'profiles', 'tasks', 'incidents']);
   const reloadProviders = reloadPage(['clients', 'accounts']);
   const reloadProfiles = reloadPage(['profiles', 'channels', 'routers']);
   const reloadEnrollment = reloadPage(['clients', 'sites', 'channels', 'tokens', 'systemLinks']);
@@ -1911,7 +2006,7 @@ function App() {
     clients: ['clients', 'sites', 'channels', 'routers', 'profiles'],
     sites: ['clients', 'sites'],
     channels: ['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents'],
-    routers: ['routers', 'channels', 'tasks', 'incidents'],
+    routers: ['routers', 'channels', 'profiles', 'tasks', 'incidents'],
     providers: ['clients', 'accounts'],
     profiles: ['profiles', 'channels', 'routers'],
     enrollment: ['clients', 'sites', 'channels', 'tokens', 'systemLinks'],
@@ -2016,7 +2111,7 @@ function App() {
         {page === 'clients' && <ClientsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} reload={reloadClients} />}
         {page === 'sites' && <SitesPage clients={data.clients} sites={data.sites} reload={reloadSites} />}
         {page === 'channels' && <ChannelsPage clients={data.clients} sites={data.sites} channels={data.channels} routers={data.routers} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={reloadChannels} />}
-        {page === 'routers' && <RoutersPage routers={data.routers} channels={data.channels} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={reloadRouters} />}
+        {page === 'routers' && <RoutersPage routers={data.routers} channels={data.channels} profiles={data.profiles} tasks={data.tasks} incidents={data.incidents} backupStatus={data.backupStatus} filter={pageFilter} reload={reloadRouters} />}
         {page === 'providers' && <ProvidersPage clients={data.clients} accounts={data.accounts} reload={reloadProviders} />}
         {page === 'profiles' && <AccessProfilesPage profiles={data.profiles} channels={data.channels} routers={data.routers} filter={pageFilter} reload={reloadProfiles} />}
         {page === 'tasks' && <TasksPage tasks={data.tasks} reload={reloadTasks} />}

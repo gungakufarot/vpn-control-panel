@@ -3176,6 +3176,50 @@ def list_routers(_: dict[str, Any] = Depends(require_user)) -> list[dict[str, An
     )
 
 
+@app.post("/api/routers")
+def create_router(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    data = allowed_fields(payload, ROUTER_FIELDS)
+    channel_id = payload.get("internet_channel_id")
+    if channel_id:
+        channel = query_one("select id, client_id, site_id from internet_channels where id = %s and coalesce(status, 'active') <> 'disabled'", (channel_id,))
+        if not channel:
+            raise HTTPException(status_code=404, detail="channel_not_found")
+        data["client_id"] = data.get("client_id") or channel.get("client_id")
+        data["site_id"] = data.get("site_id") or channel.get("site_id")
+    if data.get("site_id"):
+        site = query_one("select id, client_id from sites where id = %s", (data["site_id"],))
+        if not site:
+            raise HTTPException(status_code=404, detail="site_not_found")
+        if data.get("client_id") and str(data["client_id"]) != str(site["client_id"]):
+            raise HTTPException(status_code=400, detail="site_client_mismatch")
+        data["client_id"] = data.get("client_id") or site["client_id"]
+    if not data.get("client_id"):
+        raise HTTPException(status_code=400, detail="client_id_required")
+    data["name"] = data.get("name") or payload.get("router_name") or "OpenWrt"
+    data["status"] = data.get("status") or "waiting_config"
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "insert into routers(client_id, site_id, name, model, board, architecture, openwrt_version, kernel_version, agent_version, status, podkop_status, current_external_ip, current_wan_interface, notes) "
+                "values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *",
+                (
+                    data.get("client_id"), data.get("site_id"), data.get("name"), data.get("model"), data.get("board"), data.get("architecture"),
+                    data.get("openwrt_version"), data.get("kernel_version"), data.get("agent_version"), data.get("status"), data.get("podkop_status"),
+                    data.get("current_external_ip"), data.get("current_wan_interface"), data.get("notes"),
+                ),
+            )
+            router = cur.fetchone()
+            if channel_id:
+                cur.execute(
+                    "insert into router_channel_bindings(router_id, internet_channel_id, is_primary, priority, status) "
+                    "values (%s, %s, true, 100, 'active') on conflict (router_id, internet_channel_id) do update set is_primary = true, status = 'active', updated_at = now()",
+                    (router["id"], channel_id),
+                )
+        conn.commit()
+    audit_log("router_created", "router", str(router["id"]), {"internet_channel_id": str(channel_id or "")}, str(user["id"]), request.client.host if request.client else None)
+    return router
+
+
 @app.get("/api/routers/{router_id}")
 def get_router(router_id: str, _: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
     row = query_one("select * from routers where id = %s", (router_id,))
@@ -5015,6 +5059,11 @@ def request_device_rollback_test(request: Request, router_id: str, user: dict[st
 @app.post("/api/devices/{router_id}/commands/apply-current-config")
 def request_device_apply(request: Request, router_id: str, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_admin)) -> dict[str, Any]:
     return request_apply_current_config(request, router_id, payload, user)
+
+
+@app.post("/api/devices")
+def create_neutral_device(request: Request, payload: dict[str, Any] = Body(...), user: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
+    return create_router(request, payload, user)
 
 
 @app.get("/api/channels")

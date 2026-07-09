@@ -70,10 +70,16 @@ nav button.active, nav button:hover { border-color: var(--line); background: rgb
 .userbox { display: flex; gap: 8px; align-items: center; color: var(--muted); }
 .profile-button { display: flex; gap: 10px; align-items: center; max-width: 280px; padding: 7px 10px; color: var(--text); background: rgba(255,255,255,0.08); border: 1px solid var(--line); border-radius: 999px; }
 .refresh-indicator { padding: 7px 10px; border: 1px solid var(--line); border-radius: 999px; background: rgba(255,255,255,0.05); font-size: 0.82rem; white-space: nowrap; }
+.inline-select { width: 100%; margin-top: 8px; }
 .profile-avatar { display: inline-grid; width: 34px; height: 34px; place-items: center; flex: 0 0 auto; border-radius: 50%; color: #06111f; background: linear-gradient(135deg, var(--accent), var(--blue)); font-weight: 950; }
 .profile-avatar.large { width: 52px; height: 52px; font-size: 1.25rem; }
 .profile-label { display: grid; min-width: 0; text-align: left; line-height: 1.2; }
 .profile-label small { overflow: hidden; max-width: 200px; text-overflow: ellipsis; white-space: nowrap; }
+.profile-groups { display: grid; gap: 12px; }
+.profile-group { padding: 12px; border: 1px solid var(--line); border-radius: 18px; background: rgba(255,255,255,0.04); }
+.profile-group summary { cursor: pointer; font-weight: 900; }
+.profile-row { align-items: flex-start; }
+.profile-actions { min-width: min(360px, 100%); }
 .panel { min-width: 0; padding: 16px; border-radius: 22px; }
 .page-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
 .stat-card { min-height: 108px; padding: 16px; border: 1px solid var(--line); border-radius: 22px; color: var(--text); background: linear-gradient(160deg, rgba(255,255,255,0.08), rgba(255,255,255,0.03)); text-align: left; }
