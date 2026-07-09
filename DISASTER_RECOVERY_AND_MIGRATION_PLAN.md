@@ -136,11 +136,13 @@ Ready:
 - Fresh snapshots are visible remotely.
 - Backup DB rows are recorded.
 - Restore-test script exists and has hardened local permissions.
+- Repeatable redeploy/bootstrap scripts exist and keep secrets out of source sync.
 - Restore helper script documents the current manual-safe restore flow and configured repository without printing secrets.
 - Public health/version endpoints are stable.
 
 Remaining blockers:
 
 - A full restore drill to a temporary server was not executed in Phase 5C.4.
-- Install-domain artifact hosting is not finalized.
+- New-server bootstrap still requires private restoration of `.env`, app master key, rclone config, and restic password before stack start.
+- Install-domain artifact hosting is staged but not finalized as a signed public release pipeline.
 - Router reconnect on a restored server has not been tested in this phase.

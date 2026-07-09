@@ -11,6 +11,7 @@ Self-hosted control panel for clients, sites, channels, edge devices, access pro
 - Authenticated system status and audit log views.
 - Frontend login, dashboard, hierarchy, device, task, incident, backup, and security settings views.
 - Backup helper scripts and restore-test workflow.
+- Repeatable deploy/bootstrap helper scripts that exclude secrets and runtime data.
 - Real OpenWrt device integration path with vpn-agent/watchdog scripts and readiness gates.
 - Mock device flow remains available for development and UI/backend testing.
 - Production router installer is not yet GO; current scripts are lab-preview/skeleton pending hosted install artifacts and lab-router validation.
@@ -44,6 +45,7 @@ docs              Architecture and operations notes
 - `ROUTER_PROVISIONING_PLAN.md`
 - `DISASTER_RECOVERY_AND_MIGRATION_PLAN.md`
 - `PUBLIC_RELEASE_AND_INSTALLATION_PLAN.md`
+- `docs/bootstrap-and-redeploy.md`
 
 ## Development Smoke Test
 
