@@ -690,6 +690,72 @@ def send_telegram_message(text: str) -> dict[str, Any]:
     return {"status": "sent"}
 
 
+def record_telegram_notification(event_type: str, entity_type: str, entity_id: str, notification_key: str, text: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    event = execute_one(
+        "insert into notification_events(event_type, entity_type, entity_id, notification_key, channel, status, payload_json) "
+        "values (%s, %s, %s, %s, 'telegram', 'queued', %s::jsonb) on conflict (notification_key) do nothing returning *",
+        (event_type, entity_type, entity_id, notification_key, json.dumps(sanitize_value(payload or {}))),
+    )
+    if not event:
+        return None
+    if not telegram_status()["configured"]:
+        execute("update notification_events set status = 'skipped', error_message = 'telegram_not_configured', updated_at = now() where id = %s", (event["id"],))
+        return event
+    try:
+        send_telegram_message(text)
+        execute("update notification_events set status = 'sent', sent_at = now(), updated_at = now() where id = %s", (event["id"],))
+    except HTTPException as exc:
+        execute("update notification_events set status = 'failed', error_message = %s, updated_at = now() where id = %s", (str(exc.detail), event["id"]))
+    except Exception as exc:
+        execute("update notification_events set status = 'failed', error_message = %s, updated_at = now() where id = %s", (exc.__class__.__name__, event["id"]))
+    return event
+
+
+def notify_incident_event(event_type: str, incident: dict[str, Any], decision: dict[str, Any] | None = None) -> None:
+    try:
+        incident_id = str(incident.get("id") or "")
+        if not incident_id:
+            return
+        router = query_one(
+            "select r.name router_name, ic.code channel_code, c.name client_name, vc.title profile_title "
+            "from incidents i "
+            "left join routers r on r.id = i.router_id "
+            "left join internet_channels ic on ic.id = i.internet_channel_id "
+            "left join clients c on c.id = ic.client_id "
+            "left join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+            "where i.id = %s",
+            (incident_id,),
+        ) or {}
+        title = incident.get("title") or incident_title(str(incident.get("incident_type") or "unknown"))
+        decision_text = ""
+        if decision:
+            decision_text = f"\nDecision: {decision.get('decision_mode') or 'n/a'} / {decision.get('reason') or 'n/a'}"
+        text = "\n".join([
+            "EdgeLink Manager",
+            "",
+            f"Incident: {title}",
+            f"Status: {incident.get('status') or 'open'} / severity: {incident.get('severity') or 'warning'}",
+            f"Client: {router.get('client_name') or 'not set'}",
+            f"Channel: {router.get('channel_code') or incident.get('internet_channel_id') or 'not set'}",
+            f"Router: {router.get('router_name') or incident.get('router_id') or 'not set'}",
+            f"Profile: {router.get('profile_title') or 'not set'}",
+            f"Health: {incident.get('incident_type') or 'unknown'} / failed_seconds: {incident.get('failed_seconds') or 0}{decision_text}",
+        ])
+        record_telegram_notification(event_type, "incident", incident_id, f"telegram:{event_type}:{incident_id}", text, {"decision": decision or {}, "incident_type": incident.get("incident_type")})
+    except Exception:
+        return
+
+
+def notify_automation_event(event_type: str, action: dict[str, Any], text: str, payload: dict[str, Any] | None = None) -> None:
+    try:
+        action_id = str(action.get("id") or "")
+        if not action_id:
+            return
+        record_telegram_notification(event_type, "automation_action", action_id, f"telegram:{event_type}:{action_id}", text, payload or {})
+    except Exception:
+        return
+
+
 def format_expiry_notification(profile: dict[str, Any], days_left: int) -> str:
     client = profile.get("client_name") or "не указан"
     channel = profile.get("channel_code") or "не назначен"
@@ -2496,18 +2562,20 @@ def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, An
             execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), decision.get("policy_id")))
             release_automation_lock(scope_key)
             append_automation_state(str(action["id"]), "blocked_by_policy", push_result)
+            notify_automation_event("automation_push_blocked", action, "EdgeLink Manager\n\nАвтозамена обновила профиль, но автоотправка на роутер заблокирована политикой.\n\nПричины: " + ", ".join(decision.get("auto_push_gate_reasons") or []), push_result)
             return query_one("select * from automation_actions where id = %s", (action["id"],))
-        readiness = router_apply_readiness(router_id)
+        readiness = router_recovery_apply_readiness(router_id, profile_id, int(updated.get("config_version") or 0))
         if not readiness["enabled"]:
             push_result = {"status": "blocked", "reasons": readiness["reasons"]}
             execute("update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), action["id"]))
             execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), decision.get("policy_id")))
             release_automation_lock(scope_key)
             append_automation_state(str(action["id"]), "push_failed", push_result)
+            notify_automation_event("automation_push_blocked", action, "EdgeLink Manager\n\nАвтозамена обновила профиль, но отправка на роутер заблокирована.\n\nПричины: " + ", ".join(readiness["reasons"]), push_result)
             return query_one("select * from automation_actions where id = %s", (action["id"],))
         context = get_router_apply_context(router_id)
         command_payload = {
-            "podkop_url_field": context.get("podkop_url_field"),
+            "podkop_url_field": context.get("podkop_url_field") or "podkop.main.proxy_string",
             "mixed_proxy_port": int(context.get("mixed_proxy_port") or 2080),
             "url_secret_id": str(updated.get("connection_url_secret_id")),
             "rollback_on_fail": True,
@@ -2528,6 +2596,7 @@ def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, An
         execute("update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s", (json.dumps(sanitize_value(push_result)), decision.get("policy_id")))
         append_automation_state(str(action["id"]), "push_started", push_result)
         audit_log("active_profile_push_queued", "automation_action", str(action["id"]), {"profile_id": profile_id, "router_id": router_id, **push_result})
+        notify_automation_event("automation_push_queued", action, "EdgeLink Manager\n\nАвтозамена VPN запущена. Новый профиль обновлён через API и задача отправки поставлена роутеру.\n\nCommand: " + str(command["id"]), push_result)
         return query_one("select * from automation_actions where id = %s", (action["id"],))
     except HTTPException as exc:
         error_result = {"status": "failed", "reason": str(exc.detail)}
@@ -2539,6 +2608,7 @@ def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, An
         release_automation_lock(scope_key)
         append_automation_state(str(action["id"]), "refresh_failed", error_result)
         audit_log("active_profile_refresh_failed", "automation_action", str(action["id"]), error_result)
+        notify_automation_event("automation_refresh_failed", action, "EdgeLink Manager\n\nАвтозамена VPN не смогла обновить профиль у поставщика.\n\nReason: " + error_result["reason"], error_result)
         return query_one("select * from automation_actions where id = %s", (action["id"],))
     except Exception as exc:
         error_result = {"status": "failed", "reason": exc.__class__.__name__}
@@ -2550,6 +2620,7 @@ def execute_active_auto_refresh(incident: dict[str, Any], decision: dict[str, An
         release_automation_lock(scope_key)
         append_automation_state(str(action["id"]), "refresh_failed", error_result)
         audit_log("active_profile_refresh_failed", "automation_action", str(action["id"]), error_result)
+        notify_automation_event("automation_refresh_failed", action, "EdgeLink Manager\n\nАвтозамена VPN не смогла обновить профиль у поставщика.\n\nReason: " + error_result["reason"], error_result)
         return query_one("select * from automation_actions where id = %s", (action["id"],))
 
 
@@ -2591,6 +2662,7 @@ def resolve_health_incidents_after_success(router_id: str, channel_id: str | Non
             str(incident["id"]),
             {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident.get("incident_type"), "source": source},
         )
+        notify_incident_event("incident_resolved", {**incident, "router_id": router_id, "internet_channel_id": channel_id})
     return resolved
 
 
@@ -2668,11 +2740,14 @@ def upsert_watchdog_incident(router_id: str, channel_id: str | None, payload: di
             (router_id, channel_id, incident_type, incident_title(incident_type), json.dumps(sanitize_value(details)), event["failed_seconds"], json.dumps(event)),
         )
         audit_log("incident_created", "incident", str(incident["id"]), {"router_id": router_id, "internet_channel_id": channel_id, "incident_type": incident_type, "source": source})
+        notify_incident_event("incident_created", incident)
     if not incident:
         raise HTTPException(status_code=500, detail="incident_write_failed")
     decision_options = {**(options or {}), "source": source, "is_simulation": source == "simulation"}
     decision = evaluate_auto_refresh_decision(incident, decision_options)
     decision_row = record_decision(incident, decision, source)
+    if not existing:
+        notify_incident_event("incident_decision", incident, decision)
     action = execute_active_auto_refresh(incident, decision, decision_row, source)
     if action:
         decision["active_action_id"] = str(action["id"])
@@ -3732,6 +3807,8 @@ async def router_enroll(request: Request) -> dict[str, Any]:
         "podkop_status": podkop_status,
         "current_external_ip": payload.get("external_ip") or None,
         "current_wan_interface": payload.get("wan_interface"),
+        "podkop_url_field": "podkop.main.proxy_string",
+        "mixed_proxy_port": 2080,
         "last_seen_at": now_utc(),
     }
     if token_row.get("router_id"):
@@ -3768,6 +3845,11 @@ async def router_enroll(request: Request) -> dict[str, Any]:
     execute(
         "update enrollment_tokens set status = 'used', used_count = coalesce(used_count, 0) + 1, used_at = now(), router_id = %s where id = %s",
         (router["id"], token_row["id"]),
+    )
+    execute(
+        "update commands set status = 'failed', result_status = 'superseded_by_enrollment', error_message = 'superseded_by_enrollment', "
+        "finished_at = now(), updated_at = now() where router_id = %s and status in ('queued', 'running')",
+        (router["id"],),
     )
     initial_command = queue_initial_provision_if_ready(str(router["id"]))
     audit_log("router_enrolled", "router", str(router["id"]), {"podkop_status": podkop_status, "internet_channel_id": str(token_row.get("internet_channel_id") or "")})
@@ -3807,7 +3889,8 @@ async def router_install_result(request: Request) -> dict[str, str]:
     execute(
         "update routers set last_seen_at = now(), agent_version = coalesce(%s, agent_version), "
         "podkop_status = coalesce(%s, podkop_status), sing_box_status = coalesce(%s, sing_box_status), "
-        "last_healthcheck_status = coalesce(%s, last_healthcheck_status), last_healthcheck_at = now(), updated_at = now() "
+        "last_healthcheck_status = coalesce(%s, last_healthcheck_status), last_healthcheck_at = now(), "
+        "podkop_url_field = coalesce(podkop_url_field, 'podkop.main.proxy_string'), mixed_proxy_port = coalesce(mixed_proxy_port, 2080), updated_at = now() "
         "where id = %s",
         (payload.get("agent_version"), podkop_status, sing_box_status, health_status, router["id"]),
     )
@@ -3881,8 +3964,6 @@ async def router_incident_report(request: Request) -> dict[str, Any]:
         return result
     audit_log("watchdog_health_failure", "router", str(router["id"]), {"internet_channel_id": str(channel_id or ""), "health_status": status_value, "failed_seconds": failed_seconds})
     record_watchdog_router_state(str(router["id"]), {**payload, "health_status": status_value})
-    if not policy.get("enabled") or policy.get("mode") not in {"dry_run", "active"}:
-        return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "policy_disabled"}
     if failed_seconds < int(policy.get("fail_threshold_seconds") or 30):
         return {"status": "ok", "incident": None, "decision": None, "task": None, "reason": "threshold_not_reached"}
     return upsert_watchdog_incident(str(router["id"]), str(channel_id) if channel_id else None, {**payload, "health_status": status_value, "incident_type": status_value}, "watchdog")
@@ -3912,6 +3993,7 @@ def handle_automation_command_result(command: dict[str, Any], router_id: str, st
         append_automation_state(str(action_id), "push_succeeded", {"command_id": str(command["id"]), "status": status_value})
         append_automation_state(str(action_id), "healthcheck_started", {"command_id": str(command["id"]), "health_status": payload.get("health_status") or status_value})
         append_automation_state(str(action_id), "success_verified", {"command_id": str(command["id"]), "health_status": payload.get("health_status") or status_value})
+        notify_automation_event("automation_success_verified", action, "EdgeLink Manager\n\nАвтозамена VPN завершилась успешно. Роутер подтвердил новый профиль.", result)
         release_automation_lock(scope_key)
     elif status_value == "failed_rolled_back":
         execute("update automation_actions set push_result_json = %s::jsonb, rollback_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), json.dumps(result), action_id))
@@ -3919,6 +4001,7 @@ def handle_automation_command_result(command: dict[str, Any], router_id: str, st
         append_automation_state(str(action_id), "push_failed", {"command_id": str(command["id"]), "status": status_value})
         append_automation_state(str(action_id), "rollback_started", {"command_id": str(command["id"]), "status": status_value})
         append_automation_state(str(action_id), "rollback_succeeded", {"command_id": str(command["id"]), "status": status_value})
+        notify_automation_event("automation_rollback_succeeded", action, "EdgeLink Manager\n\nАвтозамена VPN не прошла проверку, rollback выполнен успешно.", result)
         release_automation_lock(scope_key)
     elif status_value == "rollback_failed":
         execute("update automation_actions set push_result_json = %s::jsonb, rollback_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), json.dumps(result), action_id))
@@ -3936,6 +4019,7 @@ def handle_automation_command_result(command: dict[str, Any], router_id: str, st
             (router_id, channel_id or None, json.dumps(sanitize_value({"automation_action_id": str(action_id), "command_id": str(command["id"]), "profile_id": profile_id}))),
         )
         audit_log("active_automation_kill_switch_enabled", "automation_action", str(action_id), {"reason": "rollback_failed", "command_id": str(command["id"])})
+        notify_automation_event("automation_rollback_failed", action, "EdgeLink Manager\n\nКритично: автозамена VPN не прошла проверку, rollback не завершился. Стоп-кран включён.", result)
         release_automation_lock(scope_key)
     elif command_status == "failed":
         execute("update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), updated_at = now() where id = %s", (json.dumps(result), action_id))
@@ -3943,6 +4027,7 @@ def handle_automation_command_result(command: dict[str, Any], router_id: str, st
         append_automation_state(str(action_id), "push_failed", {"command_id": str(command["id"]), "status": status_value})
         if status_value == "healthcheck_failed":
             append_automation_state(str(action_id), "healthcheck_failed", {"command_id": str(command["id"]), "status": status_value})
+        notify_automation_event("automation_push_failed", action, "EdgeLink Manager\n\nАвтозамена VPN: отправка/проверка нового профиля не прошла.\n\nStatus: " + str(status_value), result)
         release_automation_lock(scope_key)
 
 
@@ -3995,6 +4080,8 @@ async def router_command_result(request: Request) -> dict[str, str]:
             "last_apply_at = case when %s then now() else last_apply_at end, "
             "applied_config_version = coalesce(%s, applied_config_version), "
             "applied_vpn_config_id = coalesce(%s::uuid, applied_vpn_config_id), "
+            "podkop_url_field = case when %s then 'podkop.main.proxy_string' else podkop_url_field end, "
+            "mixed_proxy_port = case when %s then 2080 else mixed_proxy_port end, "
             "status = case when %s then 'podkop_running' else status end, "
             "podkop_status = case when %s then 'podkop_running' else podkop_status end, "
             "updated_at = now() where id = %s",
@@ -4009,6 +4096,8 @@ async def router_command_result(request: Request) -> dict[str, str]:
                 apply_command and final_command,
                 config_version_value if real_apply_success else None,
                 result_vpn_config_id if real_apply_success else None,
+                real_apply_success,
+                real_apply_success,
                 health_success,
                 health_success,
                 router_id,

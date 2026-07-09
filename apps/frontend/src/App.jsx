@@ -49,6 +49,7 @@ const criticalIncidentConfirmation = 'i-understand-this-can-change-customer-acce
 const navItems = [
   ['dashboard', 'Главная'],
   ['clients', 'Клиенты'],
+  ['enrollment', 'Подключение'],
   ['routers', 'Устройства'],
   ['profiles', 'Профили доступа'],
   ['providers', 'Поставщики'],
@@ -857,16 +858,19 @@ function SitesPage({ clients, sites, reload }) {
 function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupStatus, reload, onRefreshProfile, onReplaceProfile, onMessage }) {
   const [automationStatus, setAutomationStatus] = useState(null);
   const [replacementProfileId, setReplacementProfileId] = useState('');
+  const [selectedRouterId, setSelectedRouterId] = useState('');
   const channelRouters = routers.filter((router) => router.internet_channel_id === channel.id && !isArchivedRouter(router));
   const profile = profiles.find((item) => item.id === channel[fields.channelProfileId] || item.assigned_internet_channel_id === channel.id);
   const channelTasks = tasks.filter((task) => task.internet_channel_id === channel.id);
   const channelIncidents = incidents.filter((incident) => incident.internet_channel_id === channel.id);
   const channelDeleted = isDeletedChannel(channel);
-  const primaryDevice = channelRouters[0];
-  const readiness = primaryDevice ? routerApplyReasons(primaryDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
-  const profileSendReadiness = primaryDevice ? routerProfileSendReasons(primaryDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
-  const disabledReason = readiness.map(reasonText).join(', ');
+  const selectedDevice = channelRouters.find((router) => router.id === selectedRouterId) || channelRouters[0];
+  const channelSendReadiness = [];
+  if (!backupStatus) channelSendReadiness.push('backup_status_unknown');
+  else if (backupStatus.status !== 'ready') channelSendReadiness.push('backup_status_not_ready');
+  const profileSendReadiness = selectedDevice ? routerProfileSendReasons(selectedDevice, backupStatus) : ['router_not_bound_to_internet_channel'];
   const profileSendDisabledReason = profileSendReadiness.map(reasonText).join(', ');
+  const channelSendDisabledReason = channelSendReadiness.map(reasonText).join(', ');
   const policy = {
     enabled: Boolean(channel.automation_enabled),
     mode: channel.automation_mode || 'dry_run',
@@ -905,8 +909,8 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
   }, [channel.id]);
 
   async function runMock(actionName) {
-    if (!primaryDevice?.is_mock) return;
-    await api(`/api/mock/devices/${primaryDevice.id}/${actionName}`, { method: 'POST', body: JSON.stringify({}) });
+    if (!selectedDevice?.is_mock) return;
+    await api(`/api/mock/devices/${selectedDevice.id}/${actionName}`, { method: 'POST', body: JSON.stringify({}) });
     reload();
   }
 
@@ -932,6 +936,51 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
     onMessage(enabled ? 'Dry-run мониторинг включён' : 'Мониторинг выключен');
     reload();
     return data;
+  }
+
+  async function enableActiveReplacement() {
+    if (!profile || channelRouters.length === 0) {
+      onMessage('Нужны назначенный профиль и хотя бы один роутер на канале');
+      return;
+    }
+    const thresholdText = window.prompt('Через сколько секунд плохого VPN менять профиль?', String(policy.fail_threshold_seconds || 60));
+    if (thresholdText === null) return;
+    const threshold = Number(thresholdText);
+    if (!Number.isFinite(threshold) || threshold < 10) {
+      onMessage('Минимальный порог 10 секунд');
+      return;
+    }
+    const typed = window.prompt(`Включение активной автозамены может изменить доступ клиента.\n\nКанал: ${channel.code}\nПрофиль: ${profile.title}\nРоутеры: ${channelRouters.map((router) => router.name || router.hostname || router.id).join(', ')}\nПорог: ${threshold} сек\n\nВведите точно: ${criticalIncidentConfirmation}`);
+    if (typed !== criticalIncidentConfirmation) {
+      onMessage('Активная автозамена не включена: подтверждение не совпало');
+      return;
+    }
+    await api(`/api/channels/${channel.id}/automation-policy`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        enabled: true,
+        mode: 'active',
+        fail_threshold_seconds: threshold,
+        check_interval_seconds: 10,
+        cooldown_seconds: 120,
+        max_attempts_per_window: 3,
+        attempt_window_seconds: 900,
+        min_devices_down: 1,
+        auto_refresh_allowed: true,
+        auto_push_allowed: true,
+        dry_run_only: false,
+        global_automation_enabled: true,
+        kill_switch_enabled: false,
+        allowed_client_ids: channel.client_id ? [channel.client_id] : [],
+        allowed_site_ids: channel.site_id ? [channel.site_id] : [],
+        allowed_router_ids: channelRouters.map((router) => router.id),
+        allowed_channel_ids: [channel.id],
+        allowed_profile_ids: [profile.id],
+        confirm_dangerous_change: criticalIncidentConfirmation,
+      }),
+    });
+    onMessage('Активная автозамена включена для этого канала');
+    reload();
   }
 
   async function engageStopSwitch() {
@@ -968,15 +1017,18 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         <div><span>Назначенный профиль</span><strong>{profile?.title || channel[fields.channelProfileTitle] || 'не назначен'}</strong></div>
         <div><span>Версия профиля</span><strong>{profile?.config_version || 'нет'}</strong></div>
         <div><span>Устройства на канале</span><strong>{channelRouters.length}</strong></div>
-        <div><span>Последняя проверка</span><strong>{neutralText(primaryDevice?.last_healthcheck_status || 'нет')}</strong></div>
-        <div><span>Последняя задача</span><strong>{neutralText(primaryDevice?.last_apply_status || channelTasks[0]?.result_status || 'нет')}</strong></div>
+        <div><span>Выбранный роутер</span><strong>{selectedDevice?.name || selectedDevice?.hostname || 'нет'}</strong></div>
+        <div><span>Последняя проверка</span><strong>{neutralText(selectedDevice?.last_healthcheck_status || 'нет')}</strong></div>
+        <div><span>Последняя задача</span><strong>{neutralText(selectedDevice?.last_apply_status || channelTasks[0]?.result_status || 'нет')}</strong></div>
         <div><span>Ошибки / incidents</span><strong>{channelIncidents.filter((incident) => incident.status === 'open').length}</strong></div>
       </div>
       <div className="action-row">
-        <button className="small" disabled={channelDeleted || !primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('health/success')}>Проверить</button>
-        <button className="small" disabled={channelDeleted || !profile || channelRouters.length === 0 || profileSendReadiness.length > 0} title={profileSendDisabledReason || ''} onClick={() => onReplaceProfile(channel, profile.id, channelRouters)}>Отправить текущий профиль</button>
-        <button className="small" disabled={channelDeleted || !profile || !primaryDevice || profileSendReadiness.length > 0} title={profileSendDisabledReason || ''} onClick={() => onRefreshProfile(profile, 'refresh_and_push', primaryDevice)}>Обновить API и отправить</button>
-        <button className="small" disabled={channelDeleted || !primaryDevice?.is_mock} title={primaryDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('apply/success')}>Создать задачу</button>
+        {channelRouters.length > 1 && <select value={selectedDevice?.id || ''} disabled={channelDeleted} onChange={(event) => setSelectedRouterId(event.target.value)}>{channelRouters.map((router) => <option key={router.id} value={router.id}>{router.name || router.hostname || router.id}</option>)}</select>}
+        <button className="small" disabled={channelDeleted || !selectedDevice?.is_mock} title={selectedDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('health/success')}>Проверить</button>
+        <button className="small" disabled={channelDeleted || !profile || channelRouters.length === 0 || channelSendReadiness.length > 0} title={channelSendDisabledReason || ''} onClick={() => onReplaceProfile(channel, profile.id, channelRouters)}>Отправить текущий профиль всем</button>
+        <button className="small" disabled={channelDeleted || !profile || !selectedDevice || profileSendReadiness.length > 0} title={profileSendDisabledReason || ''} onClick={() => onRefreshProfile(profile, 'refresh_and_push', selectedDevice)}>Обновить API и отправить выбранному</button>
+        <button className="small danger" disabled={channelDeleted || !profile || channelRouters.length === 0} onClick={enableActiveReplacement}>Включить автозамену</button>
+        <button className="small" disabled={channelDeleted || !selectedDevice?.is_mock} title={selectedDevice?.is_mock ? '' : 'доступно для тестового устройства'} onClick={() => runMock('apply/success')}>Создать задачу</button>
         <button className="small" disabled title="политика автоматизации пока не включена">Пауза автоматизации</button>
         {profileSendReadiness.length > 0 && <small className="muted">Отправка недоступна: {profileSendDisabledReason}</small>}
       </div>
@@ -989,7 +1041,7 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
         <div><h3>Инциденты</h3>{channelIncidents.slice(0, 5).map((incident) => <p key={incident.id}>{incident.title} <Badge tone={statusTone(incident.status)}>{incident.status}</Badge></p>)}{channelIncidents.length === 0 && <p className="muted">Нет инцидентов</p>}</div>
       </div>
       <section className="automation-card">
-        <div className="detail-header"><div><p className="eyebrow">Автоматизация</p><h3>Dry-run мониторинг</h3></div><Badge tone={policy.enabled ? 'ok' : 'neutral'}>{policy.enabled ? 'dry-run' : 'выключена'}</Badge></div>
+        <div className="detail-header"><div><p className="eyebrow">Автоматизация</p><h3>Watchdog и автозамена</h3></div><Badge tone={policy.mode === 'active' && policy.global_automation_enabled && !policy.kill_switch_enabled ? 'warn' : (policy.enabled ? 'ok' : 'neutral')}>{policy.mode === 'active' && policy.global_automation_enabled && !policy.kill_switch_enabled ? 'active' : (policy.enabled ? 'dry-run' : 'выключена')}</Badge></div>
         <div className="detail-grid compact">
           <div><span>Порог ошибки</span><strong>{policy.fail_threshold_seconds} сек</strong></div>
           <div><span>Интервал проверки</span><strong>{policy.check_interval_seconds} сек</strong></div>
@@ -1004,7 +1056,6 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
           <button className="small" disabled={channelDeleted || policy.enabled} onClick={() => updateAutomation(true)}>Включить dry-run мониторинг</button>
           <button className="small secondary" disabled={channelDeleted || !policy.enabled} onClick={() => updateAutomation(false)}>Выключить мониторинг</button>
           <button className="small secondary" disabled={channelDeleted || (policy.kill_switch_enabled && !policy.global_automation_enabled)} onClick={engageStopSwitch}>Включить стоп-кран</button>
-          <button className="small" disabled title="требуется серверная команда с явным подтверждением">Активный режим через CLI</button>
           <button className="small" disabled={channelDeleted} onClick={() => simulate('simulate_profile_path_failed')}>Симулировать ошибку профиля</button>
           <button className="small" disabled={channelDeleted} onClick={() => simulate('simulate_wan_down')}>Симулировать WAN down</button>
         </div>
@@ -1023,9 +1074,9 @@ function ChannelDetail({ channel, routers, profiles, tasks, incidents, backupSta
           <div><span>Последний результат поставщика</span><strong>{neutralText(policy.last_provider_refresh_result?.status || recentAction?.provider_result_json?.status || 'нет')}</strong></div>
           <div><span>Последняя отправка</span><strong>{neutralText(policy.last_push_result?.status || recentAction?.push_result_json?.status || 'нет')}</strong></div>
           <div><span>Последний rollback</span><strong>{neutralText(policy.last_rollback_result?.status || recentAction?.rollback_result_json?.status || 'нет')}</strong></div>
-          <div><span>Последняя проверка</span><strong>{neutralText(primaryDevice?.watchdog_last_health_status || primaryDevice?.last_healthcheck_status || 'нет')}</strong></div>
+          <div><span>Последняя проверка</span><strong>{neutralText(selectedDevice?.watchdog_last_health_status || selectedDevice?.last_healthcheck_status || 'нет')}</strong></div>
         </div>
-        <p className="muted">Активный режим не включается из интерфейса. Для включения нужен серверный CLI с явным подтверждением и точный allowlist scope.</p>
+        <p className="muted">Активный режим требует точного текстового подтверждения. Allowlist ограничивается текущими клиентом, объектом, каналом, профилем и роутерами этого канала.</p>
       </section>
     </article>
   );
@@ -1177,7 +1228,8 @@ function routerApplyReasons(router, backupStatus) {
   if (!router.internet_channel_id) reasons.push('router_not_bound_to_internet_channel');
   if (!router[fields.assignedProfileId]) reasons.push('internet_channel_has_no_assigned_profile');
   if (!router[fields.assignedProfileMask]) reasons.push('assigned_profile_has_no_encrypted_url');
-  if (backupStatus && backupStatus.status !== 'ready') reasons.push('backup_status_not_ready');
+  if (!backupStatus) reasons.push('backup_status_unknown');
+  else if (backupStatus.status !== 'ready') reasons.push('backup_status_not_ready');
   return reasons;
 }
 
@@ -1186,7 +1238,8 @@ function routerProfileSendReasons(router, backupStatus) {
   if (!router.internet_channel_id) reasons.push('router_not_bound_to_internet_channel');
   if (!router[fields.assignedProfileId]) reasons.push('internet_channel_has_no_assigned_profile');
   if (!router[fields.assignedProfileMask]) reasons.push('assigned_profile_has_no_encrypted_url');
-  if (backupStatus && backupStatus.status !== 'ready') reasons.push('backup_status_not_ready');
+  if (!backupStatus) reasons.push('backup_status_unknown');
+  else if (backupStatus.status !== 'ready') reasons.push('backup_status_not_ready');
   return reasons;
 }
 
@@ -1200,6 +1253,7 @@ function reasonText(reason) {
     router_not_bound_to_internet_channel: 'канал не назначен',
     internet_channel_has_no_assigned_profile: 'профиль не назначен',
     assigned_profile_has_no_encrypted_url: 'нет зашифрованной ссылки профиля',
+    backup_status_unknown: 'статус резервных копий ещё загружается',
     backup_status_not_ready: 'резервные копии не готовы',
     vpn_agent_down: 'agent не на связи',
     command_queue_dirty: 'уже есть активная задача',
@@ -2051,7 +2105,7 @@ function App() {
   }
 
   function loadInitialData() {
-    return loadData(['status', 'clients', 'sites', 'channels', 'routers', 'accounts', 'profiles', 'tokens', 'backups', 'backupSettings', 'systemLinks', 'logs', 'tasks', 'incidents']);
+    return loadData(['status', 'clients', 'sites', 'channels', 'routers', 'accounts', 'profiles', 'tokens', 'backupStatus', 'backups', 'backupSettings', 'systemLinks', 'logs', 'tasks', 'incidents']);
   }
 
   function reloadPage(keys) {
@@ -2061,10 +2115,10 @@ function App() {
   const reloadDashboard = reloadPage(['status', 'clients', 'channels', 'routers', 'profiles', 'incidents']);
   const reloadClients = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles']);
   const reloadSites = reloadPage(['clients', 'sites']);
-  const reloadChannels = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents']);
-  const reloadRouters = reloadPage(['routers', 'channels', 'profiles', 'tasks', 'incidents']);
+  const reloadChannels = reloadPage(['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents', 'backupStatus']);
+  const reloadRouters = reloadPage(['routers', 'channels', 'profiles', 'tasks', 'incidents', 'backupStatus']);
   const reloadProviders = reloadPage(['clients', 'accounts']);
-  const reloadProfiles = reloadPage(['profiles', 'channels', 'routers']);
+  const reloadProfiles = reloadPage(['profiles', 'channels', 'routers', 'backupStatus']);
   const reloadEnrollment = reloadPage(['clients', 'sites', 'channels', 'tokens', 'systemLinks']);
   const reloadBackups = reloadPage(['backupStatus', 'backups', 'backupSettings', 'systemLinks']);
   const reloadIncidents = reloadPage(['incidents']);
@@ -2074,10 +2128,10 @@ function App() {
     dashboard: ['status', 'clients', 'channels', 'routers', 'profiles', 'incidents'],
     clients: ['clients', 'sites', 'channels', 'routers', 'profiles'],
     sites: ['clients', 'sites'],
-    channels: ['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents'],
-    routers: ['routers', 'channels', 'profiles', 'tasks', 'incidents'],
+    channels: ['clients', 'sites', 'channels', 'routers', 'profiles', 'tasks', 'incidents', 'backupStatus'],
+    routers: ['routers', 'channels', 'profiles', 'tasks', 'incidents', 'backupStatus'],
     providers: ['clients', 'accounts'],
-    profiles: ['profiles', 'channels', 'routers'],
+    profiles: ['profiles', 'channels', 'routers', 'backupStatus'],
     enrollment: ['clients', 'sites', 'channels', 'tokens', 'systemLinks'],
     backups: ['backupStatus', 'backups', 'backupSettings', 'systemLinks'],
     incidents: ['incidents'],

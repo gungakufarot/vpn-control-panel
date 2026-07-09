@@ -82,11 +82,6 @@ run_check() {
   assigned_version="$(parse_value ASSIGNED_CONFIG_VERSION "$policy_file")"
   rm -f "$policy_file"
 
-  if [ "$enabled" != "1" ]; then
-    printf 'watchdog_status=disabled\n'
-    return 0
-  fi
-
   health_out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
   status_value="$(value_from_text STATUS "$health_out")"
   [ -n "$status_value" ] || status_value="unknown"
@@ -120,6 +115,7 @@ run_check() {
 
   api_post_incident "router_id=${ROUTER_ID}
 internet_channel_id=${channel_id}
+policy_enabled=${enabled}
 report_type=${report_type}
 incident_type=${status_value}
 health_status=${status_value}
