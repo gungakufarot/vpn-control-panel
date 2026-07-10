@@ -4618,6 +4618,17 @@ async def router_command_result(request: Request) -> dict[str, str]:
                 router_id,
             ),
         )
+    if apply_command and final_command and command.get("internet_channel_id"):
+        policy_push_result = {
+            **sanitized,
+            "status": status_value,
+            "command_id": str(command_id),
+            "config_version": config_version_value,
+        }
+        execute(
+            "update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where internet_channel_id = %s",
+            (json.dumps(sanitize_value(policy_push_result)), command.get("internet_channel_id")),
+        )
     event = payload.get("event")
     if not event:
         if command["command_type"] == "run_healthcheck":
