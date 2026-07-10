@@ -746,6 +746,58 @@ def assign_locked_access_profile_to_channel(cur: Any, channel_id: str, profile_i
     return updated_channel
 
 
+def active_policy_scope_for_bound_channel(cur: Any, channel_id: str) -> dict[str, Any] | None:
+    cur.execute(
+        "select ic.id channel_id, ic.client_id, ic.site_id, ic.assigned_vpn_config_id, array_agg(distinct r.id) router_ids "
+        "from internet_channels ic "
+        "join vpn_configs vc on vc.id = ic.assigned_vpn_config_id "
+        "join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id and ssa.api_key_secret_id is not null "
+        "join router_channel_bindings rcb on rcb.internet_channel_id = ic.id and rcb.status = 'active' "
+        "join routers r on r.id = rcb.router_id and coalesce(r.status, 'active') not in ('disabled', 'blocked') "
+        "where ic.id = %s and coalesce(ic.status, 'active') <> 'disabled' "
+        "and vc.connection_url_secret_id is not null and coalesce(vc.status, 'assigned') <> 'disabled' "
+        "group by ic.id",
+        (channel_id,),
+    )
+    scope = cur.fetchone()
+    if not scope or not scope.get("assigned_vpn_config_id") or not scope.get("router_ids"):
+        return None
+    return scope
+
+
+def ensure_active_policy_for_bound_channel(cur: Any, channel_id: str) -> dict[str, Any] | None:
+    scope = active_policy_scope_for_bound_channel(cur, channel_id)
+    if not scope:
+        return None
+    client_ids = [str(scope["client_id"])] if scope.get("client_id") else []
+    site_ids = [str(scope["site_id"])] if scope.get("site_id") else []
+    router_ids = [str(item) for item in scope.get("router_ids") or []]
+    channel_ids = [str(scope["channel_id"])]
+    profile_ids = [str(scope["assigned_vpn_config_id"])]
+    cur.execute(
+        "insert into channel_automation_policies(internet_channel_id, enabled, mode, fail_threshold_seconds, check_interval_seconds, "
+        "cooldown_seconds, max_attempts_per_window, attempt_window_seconds, min_devices_down, auto_refresh_allowed, auto_push_allowed, "
+        "dry_run_only, global_automation_enabled, kill_switch_enabled, allowed_client_ids, allowed_site_ids, allowed_router_ids, "
+        "allowed_channel_ids, allowed_profile_ids, active_enabled_at) "
+        "values (%s, true, 'active', 15, 5, 120, 3, 900, 1, true, true, false, true, false, %s::uuid[], %s::uuid[], %s::uuid[], %s::uuid[], %s::uuid[], now()) "
+        "on conflict (internet_channel_id) do update set enabled = true, mode = 'active', fail_threshold_seconds = 15, check_interval_seconds = 5, "
+        "cooldown_seconds = 120, auto_refresh_allowed = true, auto_push_allowed = true, dry_run_only = false, global_automation_enabled = true, "
+        "kill_switch_enabled = false, allowed_client_ids = excluded.allowed_client_ids, allowed_site_ids = excluded.allowed_site_ids, "
+        "allowed_router_ids = excluded.allowed_router_ids, allowed_channel_ids = excluded.allowed_channel_ids, allowed_profile_ids = excluded.allowed_profile_ids, "
+        "active_enabled_at = coalesce(channel_automation_policies.active_enabled_at, now()), updated_at = now() returning *",
+        (channel_id, client_ids, site_ids, router_ids, channel_ids, profile_ids),
+    )
+    return cur.fetchone()
+
+
+def ensure_active_policy_for_bound_channel_id(channel_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            row = ensure_active_policy_for_bound_channel(cur, channel_id)
+        conn.commit()
+    return row
+
+
 def telegram_status() -> dict[str, Any]:
     return {
         "configured": bool(settings.telegram_bot_token and settings.telegram_chat_id),
@@ -3281,20 +3333,7 @@ def create_client_router(request: Request, client_id: str, payload: dict[str, An
             token_row = cur.fetchone()
             automation_policy = None
             if bool_from_payload(payload.get("auto_replacement_enabled"), True):
-                cur.execute(
-                    "insert into channel_automation_policies(internet_channel_id, enabled, mode, fail_threshold_seconds, check_interval_seconds, "
-                    "cooldown_seconds, max_attempts_per_window, attempt_window_seconds, min_devices_down, auto_refresh_allowed, auto_push_allowed, "
-                    "dry_run_only, global_automation_enabled, kill_switch_enabled, allowed_client_ids, allowed_site_ids, allowed_router_ids, "
-                    "allowed_channel_ids, allowed_profile_ids, active_enabled_at) "
-                    "values (%s, true, 'active', 15, 5, 120, 3, 900, 1, true, true, false, true, false, ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], ARRAY[%s]::uuid[], now()) "
-                    "on conflict (internet_channel_id) do update set enabled = true, mode = 'active', fail_threshold_seconds = 15, check_interval_seconds = 5, "
-                    "cooldown_seconds = 120, auto_refresh_allowed = true, auto_push_allowed = true, dry_run_only = false, global_automation_enabled = true, "
-                    "kill_switch_enabled = false, allowed_client_ids = excluded.allowed_client_ids, allowed_site_ids = excluded.allowed_site_ids, "
-                    "allowed_router_ids = excluded.allowed_router_ids, allowed_channel_ids = excluded.allowed_channel_ids, allowed_profile_ids = excluded.allowed_profile_ids, "
-                    "active_enabled_at = coalesce(channel_automation_policies.active_enabled_at, now()), updated_at = now() returning *",
-                    (channel["id"], client_id, site["id"], router["id"], channel["id"], profile["id"]),
-                )
-                automation_policy = cur.fetchone()
+                automation_policy = ensure_active_policy_for_bound_channel(cur, str(channel["id"]))
         conn.commit()
     command = build_enrollment_command(token, install_mode, installer_channel)
     public_token = {key: value for key, value in (token_row or {}).items() if key != "token_hash"}
@@ -3614,6 +3653,7 @@ def assign_channel_config(request: Request, channel_id: str, payload: dict[str, 
                 raise HTTPException(status_code=404, detail="channel_not_found")
             profile = lock_access_profile_for_channel(cur, str(config_id), channel_id)
             channel = assign_locked_access_profile_to_channel(cur, channel_id, str(profile["id"]))
+            ensure_active_policy_for_bound_channel(cur, channel_id)
         conn.commit()
     audit_log("vpn_config_assigned", "internet_channel", channel_id, {"vpn_config_id": str(config_id)}, str(user["id"]), request.client.host if request.client else None)
     return channel
@@ -3722,6 +3762,7 @@ def create_router(request: Request, payload: dict[str, Any] = Body(...), user: d
                     "values (%s, %s, true, 100, 'active') on conflict (router_id, internet_channel_id) do update set is_primary = true, status = 'active', updated_at = now()",
                     (router["id"], channel_id),
                 )
+                ensure_active_policy_for_bound_channel(cur, str(channel_id))
         conn.commit()
     audit_log("router_created", "router", str(router["id"]), {"internet_channel_id": str(channel_id or "")}, str(user["id"]), request.client.host if request.client else None)
     return router
@@ -3797,13 +3838,18 @@ def bind_router_channel(router_id: str, payload: dict[str, Any] = Body(...), _: 
     channel_id = payload.get("internet_channel_id")
     if not channel_id:
         raise HTTPException(status_code=400, detail="internet_channel_id_required")
-    row = execute_one(
-        "insert into router_channel_bindings(router_id, internet_channel_id, wan_interface, is_primary, priority, status) "
-        "values (%s, %s, %s, %s, %s, 'active') "
-        "on conflict (router_id, internet_channel_id) do update set wan_interface = excluded.wan_interface, "
-        "is_primary = excluded.is_primary, priority = excluded.priority, status = 'active', updated_at = now() returning *",
-        (router_id, channel_id, payload.get("wan_interface"), payload.get("is_primary", True), payload.get("priority", 100)),
-    )
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "insert into router_channel_bindings(router_id, internet_channel_id, wan_interface, is_primary, priority, status) "
+                "values (%s, %s, %s, %s, %s, 'active') "
+                "on conflict (router_id, internet_channel_id) do update set wan_interface = excluded.wan_interface, "
+                "is_primary = excluded.is_primary, priority = excluded.priority, status = 'active', updated_at = now() returning *",
+                (router_id, channel_id, payload.get("wan_interface"), payload.get("is_primary", True), payload.get("priority", 100)),
+            )
+            row = cur.fetchone()
+            ensure_active_policy_for_bound_channel(cur, str(channel_id))
+        conn.commit()
     return row or {"status": "ok"}
 
 
@@ -4227,6 +4273,8 @@ async def router_enroll(request: Request) -> dict[str, Any]:
         (router["id"],),
     )
     initial_command = queue_initial_provision_if_ready(str(router["id"]))
+    if token_row.get("internet_channel_id"):
+        ensure_active_policy_for_bound_channel_id(str(token_row["internet_channel_id"]))
     audit_log("router_enrolled", "router", str(router["id"]), {"podkop_status": podkop_status, "internet_channel_id": str(token_row.get("internet_channel_id") or "")})
     return {
         "status": "ok",
