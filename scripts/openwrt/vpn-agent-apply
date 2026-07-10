@@ -13,7 +13,7 @@ fi
 CONFIG_PODKOP_URL_FIELD="${PODKOP_URL_FIELD:-podkop.main.proxy_string}"
 CONFIG_MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
 RAW_URL_RETENTION_DAYS="${RAW_URL_RETENTION_DAYS:-7}"
-PODKOP_RESTART_TIMEOUT_SECONDS="${PODKOP_RESTART_TIMEOUT_SECONDS:-45}"
+PODKOP_RESTART_TIMEOUT_SECONDS="${PODKOP_RESTART_TIMEOUT_SECONDS:-25}"
 
 parse_command_value() {
   key="$1"
@@ -87,7 +87,7 @@ ${extra}"
 run_with_timeout() {
   seconds="$1"
   shift
-  case "$seconds" in ''|*[!0-9]*) seconds=45 ;; esac
+  case "$seconds" in ''|*[!0-9]*) seconds=25 ;; esac
   if command -v timeout >/dev/null 2>&1; then
     timeout "$seconds" "$@"
     return $?

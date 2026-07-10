@@ -8,7 +8,7 @@ CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 
 API_BASE="${API_BASE%/}"
 POLL_INTERVAL="${POLL_INTERVAL:-8}"
-APPLY_TIMEOUT_SECONDS="${APPLY_TIMEOUT_SECONDS:-180}"
+APPLY_TIMEOUT_SECONDS="${APPLY_TIMEOUT_SECONDS:-90}"
 STATE_FILE="${VPN_AGENT_STATE_FILE:-/tmp/vpn-agent.state}"
 
 save_poll_state() {
@@ -75,7 +75,7 @@ mixed_proxy_port=${MIXED_PROXY_PORT:-2080}"
 run_apply_command() {
   command_file="$1"
   seconds="$APPLY_TIMEOUT_SECONDS"
-  case "$seconds" in ''|*[!0-9]*) seconds=180 ;; esac
+  case "$seconds" in ''|*[!0-9]*) seconds=90 ;; esac
   if command -v timeout >/dev/null 2>&1; then
     timeout "$seconds" /usr/bin/vpn-agent-apply "$command_file"
     return $?
