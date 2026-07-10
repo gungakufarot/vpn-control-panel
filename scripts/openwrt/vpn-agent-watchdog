@@ -7,6 +7,7 @@ CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 
 API_BASE="${API_BASE%/}"
 STATE_FILE="${WATCHDOG_STATE_FILE:-/tmp/vpn-agent-watchdog.state}"
+REPAIR_STATE_FILE="${WATCHDOG_REPAIR_STATE_FILE:-/tmp/vpn-agent-watchdog-repair.state}"
 
 api_get_policy() {
   out="$1"
@@ -66,6 +67,29 @@ save_state() {
   } > "$STATE_FILE"
 }
 
+restart_agent_for_stale_command() {
+  stale_command_id="$1"
+  stale_age_seconds="$(safe_int "$2" 0)"
+  restart_after_seconds="$(safe_int "$3" 300)"
+  [ -n "$stale_command_id" ] || return 0
+  [ "$stale_age_seconds" -ge "$restart_after_seconds" ] || return 0
+  LAST_RESTARTED_STALE_COMMAND_ID=""
+  [ -f "$REPAIR_STATE_FILE" ] && . "$REPAIR_STATE_FILE" 2>/dev/null || true
+  [ "${LAST_RESTARTED_STALE_COMMAND_ID:-}" = "$stale_command_id" ] && return 0
+  api_post_incident "router_id=${ROUTER_ID}
+report_type=agent_repair
+incident_type=profile_path_failed
+health_status=profile_path_failed
+command_runner_restarted=1
+stale_command_id=${stale_command_id}
+stale_command_age_seconds=${stale_age_seconds}"
+  /etc/init.d/vpn-agent restart >/dev/null 2>&1 || service vpn-agent restart >/dev/null 2>&1 || true
+  {
+    printf 'LAST_RESTARTED_STALE_COMMAND_ID=%s\n' "$stale_command_id"
+    printf 'LAST_RESTARTED_AT=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date)"
+  } > "$REPAIR_STATE_FILE" 2>/dev/null || true
+}
+
 run_check() {
   policy_file="/tmp/vpn-agent-watchdog-policy.$$"
   rm -f "$policy_file"
@@ -80,7 +104,12 @@ run_check() {
   threshold="$(safe_int "$(parse_value FAIL_THRESHOLD_SECONDS "$policy_file")" 15)"
   channel_id="$(parse_value INTERNET_CHANNEL_ID "$policy_file")"
   assigned_version="$(parse_value ASSIGNED_CONFIG_VERSION "$policy_file")"
+  stale_command_id="$(parse_value STALE_RUNNING_COMMAND_ID "$policy_file")"
+  stale_command_age_seconds="$(parse_value STALE_RUNNING_COMMAND_AGE_SECONDS "$policy_file")"
+  command_runner_restart_after_seconds="$(parse_value COMMAND_RUNNER_RESTART_AFTER_SECONDS "$policy_file")"
   rm -f "$policy_file"
+
+  restart_agent_for_stale_command "$stale_command_id" "$stale_command_age_seconds" "$command_runner_restart_after_seconds"
 
   health_out="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
   status_value="$(value_from_text STATUS "$health_out")"
@@ -126,7 +155,9 @@ proxy_ip=${proxy_ip}
 backend_health=${backend_health}
 sing_box_status=${sing_box_status}
 listener_2080=${listener_2080}
-applied_config_version=${assigned_version}"
+applied_config_version=${assigned_version}
+stale_command_id=${stale_command_id}
+stale_command_age_seconds=${stale_command_age_seconds}"
 
   printf 'watchdog_status=%s\n' "$status_value"
   printf 'consecutive_failures=%s\n' "$consecutive"

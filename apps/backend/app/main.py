@@ -870,6 +870,7 @@ def health_status_label(value: Any) -> str:
         "failed_rolled_back": "новый профиль не прошёл проверку, откат выполнен",
         "rollback_failed": "новый профиль не прошёл проверку, откат не завершён",
         "healthcheck_failed": "проверка после применения не прошла",
+        "command_timeout": "команда применения зависла и была остановлена по таймауту",
     }
     return labels.get(str(value or ""), str(value or "не указано"))
 
@@ -903,6 +904,10 @@ def decision_reason_label(value: Any) -> str:
         "access_profile_expired": "профиль доступа истёк",
         "access_profile_offline": "профиль доступа offline",
         "access_profile_already_assigned": "профиль уже назначен другому активному каналу",
+        "command_queue_dirty": "у роутера уже есть незавершённая команда применения",
+        "command_runner_not_polling": "агент применения на роутере не опрашивает backend",
+        "command_timeout": "команда применения зависла и была остановлена по таймауту",
+        "vpn_agent_down": "агент применения на роутере недоступен",
     }
     return labels.get(str(value or ""), str(value or "не указано"))
 
@@ -956,7 +961,7 @@ def format_automation_notification(event_type: str, action: dict[str, Any], fall
         (action_id,),
     ) or action
     titles = {
-        "automation_push_blocked": "Автозамена профиля остановлена политикой",
+        "automation_push_blocked": "Автозамена профиля приостановлена",
         "automation_push_queued": "Автозамена профиля запущена",
         "automation_refresh_failed": "Не удалось обновить профиль у поставщика",
         "automation_success_verified": "Автозамена профиля завершена успешно",
@@ -965,7 +970,7 @@ def format_automation_notification(event_type: str, action: dict[str, Any], fall
         "automation_push_failed": "Роутер не подтвердил новый профиль",
     }
     details = {
-        "automation_push_blocked": "Профиль у поставщика мог быть обновлён, но отправка на роутер заблокирована настройками безопасности.",
+        "automation_push_blocked": "Профиль у поставщика мог быть обновлён, но отправка на роутер сейчас небезопасна или command-runner не готов.",
         "automation_push_queued": "Поставщик выдал обновлённый профиль, задача применения поставлена в очередь роутеру.",
         "automation_refresh_failed": "Система не смогла получить новый профиль у поставщика. Старый профиль на роутер не отправлялся.",
         "automation_success_verified": "Роутер применил профиль и healthcheck подтвердил рабочий VPN-путь.",
@@ -1468,6 +1473,8 @@ ACTIVE_AUTOMATION_STATES = {
     "blocked_by_ineligible_health_status",
 }
 ACTIVE_LOCK_TTL_SECONDS = 900
+ROUTER_COMMAND_RUNNING_TIMEOUT_SECONDS = 300
+ROUTER_COMMAND_APPLY_TIMEOUT_SECONDS = 180
 ACTIVE_AUTOMATION_CONFIRMATION = "i-understand-this-can-change-customer-access"
 CANARY_BACKUP_MAX_AGE_SECONDS = 24 * 60 * 60
 CANARY_RUNNER_SOURCE = "canary_runner"
@@ -1619,8 +1626,10 @@ def router_apply_readiness(router_id: str, include_backup: bool = True) -> dict[
         reasons.append("last_healthcheck_not_proxy_verified")
     if context.get("sing_box_status") != "running":
         reasons.append("sing_box_down")
-    if not context.get("agent_token_hash") or not router_agent_recent(context):
+    if not context.get("agent_token_hash"):
         reasons.append("vpn_agent_down")
+    elif not router_command_runner_recent(context):
+        reasons.append("command_runner_not_polling")
     if count_router_commands_in_progress(router_id) > 0:
         reasons.append("command_queue_dirty")
     if count_open_critical_incidents(router_id, channel_id) > 0:
@@ -1644,8 +1653,10 @@ def router_initial_apply_readiness(router_id: str, include_backup: bool = True) 
     context = get_router_apply_context(router_id)
     reasons = router_apply_base_reasons(context, require_running_profile_path=False)
     channel_id = str(context.get("internet_channel_id") or "")
-    if not context.get("agent_token_hash") or not router_agent_recent(context):
+    if not context.get("agent_token_hash"):
         reasons.append("vpn_agent_down")
+    elif not router_command_runner_recent(context):
+        reasons.append("command_runner_not_polling")
     if count_router_commands_in_progress(router_id) > 0:
         reasons.append("command_queue_dirty")
     if count_open_critical_incidents(router_id, channel_id) > 0:
@@ -1704,8 +1715,59 @@ def latest_profile_path_failure_event(router_id: str, channel_id: str) -> dict[s
 
 
 def count_router_commands_in_progress(router_id: str) -> int:
+    expire_stale_router_commands(router_id)
     row = query_one("select count(*) command_count from commands where router_id = %s and status in ('queued', 'running')", (router_id,))
     return int((row or {}).get("command_count") or 0)
+
+
+def stale_running_command_for_router(router_id: str, timeout_seconds: int = ROUTER_COMMAND_RUNNING_TIMEOUT_SECONDS) -> dict[str, Any] | None:
+    return query_one(
+        "select *, extract(epoch from (now() - coalesce(started_at, picked_up_at, updated_at, created_at)))::int age_seconds "
+        "from commands where router_id = %s and status = 'running' "
+        "and coalesce(started_at, picked_up_at, updated_at, created_at) < now() - (%s::text || ' seconds')::interval "
+        "order by coalesce(started_at, picked_up_at, updated_at, created_at) asc limit 1",
+        (router_id, timeout_seconds),
+    )
+
+
+def expire_stale_router_commands(router_id: str, timeout_seconds: int = ROUTER_COMMAND_RUNNING_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    rows = query_all(
+        "update commands set status = 'failed', result_status = 'command_timeout', error_message = 'command_timeout', "
+        "finished_at = now(), updated_at = now() where router_id = %s and status = 'running' "
+        "and coalesce(started_at, picked_up_at, updated_at, created_at) < now() - (%s::text || ' seconds')::interval "
+        "returning *",
+        (router_id, timeout_seconds),
+    )
+    for command in rows:
+        payload = command.get("payload_json") or {}
+        action_id = payload.get("automation_action_id")
+        result = {
+            "status": "failed",
+            "reason": "command_timeout",
+            "command_id": str(command.get("id")),
+            "command_type": command.get("command_type"),
+            "timeout_seconds": timeout_seconds,
+        }
+        audit_log("router_command_timed_out", "command", str(command.get("id")), result)
+        if not action_id:
+            continue
+        action = query_one("select * from automation_actions where id = %s", (action_id,))
+        if not action or action.get("finished_at") or action.get("state") in CANARY_TERMINAL_STATES:
+            continue
+        execute(
+            "update automation_actions set push_result_json = %s::jsonb, push_finished_at = now(), error_message = %s, updated_at = now() where id = %s",
+            (json.dumps(sanitize_value(result)), "command_timeout", action_id),
+        )
+        if action.get("policy_id"):
+            execute(
+                "update channel_automation_policies set last_push_result = %s::jsonb, updated_at = now() where id = %s",
+                (json.dumps(sanitize_value(result)), action.get("policy_id")),
+            )
+        append_automation_state(str(action_id), "push_failed", result)
+        scope_key = automation_scope_key(str(action.get("router_id") or router_id), str(action.get("internet_channel_id") or command.get("internet_channel_id") or ""), str(action.get("vpn_config_id") or payload.get("vpn_config_id") or ""))
+        release_automation_lock(scope_key)
+        notify_automation_event("automation_push_failed", action, "EdgeLink Manager\n\nАвтозамена VPN: команда применения на роутере зависла и остановлена по таймауту.", result)
+    return rows
 
 
 def count_open_critical_incidents(router_id: str | None = None, channel_id: str | None = None) -> int:
@@ -1727,6 +1789,15 @@ def count_stuck_automation_locks() -> int:
 
 def router_agent_recent(context: dict[str, Any], max_age_seconds: int = 180) -> bool:
     last_seen = context.get("last_seen_at")
+    if not isinstance(last_seen, datetime):
+        return False
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=UTC)
+    return last_seen >= now_utc() - timedelta(seconds=max_age_seconds)
+
+
+def router_command_runner_recent(context: dict[str, Any], max_age_seconds: int = 180) -> bool:
+    last_seen = context.get("command_runner_last_seen_at")
     if not isinstance(last_seen, datetime):
         return False
     if last_seen.tzinfo is None:
@@ -1768,8 +1839,10 @@ def router_recovery_apply_readiness(router_id: str, profile_id: str, config_vers
             reasons.append("wan_down")
     if context.get("sing_box_status") != "running":
         reasons.append("sing_box_down")
-    if not context.get("agent_token_hash") or not router_agent_recent(context):
+    if not context.get("agent_token_hash"):
         reasons.append("vpn_agent_down")
+    elif not router_command_runner_recent(context):
+        reasons.append("command_runner_not_polling")
     if count_router_commands_in_progress(router_id) > 0:
         reasons.append("command_queue_dirty")
     if count_open_critical_incidents(router_id, channel_id) > 0:
@@ -1965,13 +2038,14 @@ def automation_context(router_id: str | None, channel_id: str | None, profile_id
     row = query_one(
         "select ic.id internet_channel_id, ic.client_id, ic.site_id, ic.assigned_vpn_config_id, "
         "coalesce(%s::uuid, rcb.router_id) router_id, vc.id vpn_config_id, vc.stealthsurf_account_id, "
-        "ssa.api_key_secret_id provider_key_secret_id "
+        "ssa.api_key_secret_id provider_key_secret_id, r.agent_token_hash, r.command_runner_last_seen_at "
         "from internet_channels ic "
         "left join router_channel_bindings rcb on rcb.internet_channel_id = ic.id and rcb.is_primary = true and rcb.status = 'active' "
+        "left join routers r on r.id = coalesce(%s::uuid, rcb.router_id) "
         "left join vpn_configs vc on vc.id = coalesce(%s::uuid, ic.assigned_vpn_config_id) "
         "left join stealthsurf_accounts ssa on ssa.id = vc.stealthsurf_account_id "
         "where ic.id = %s order by rcb.priority asc limit 1",
-        (router_id or None, profile_id or None, channel_id),
+        (router_id or None, router_id or None, profile_id or None, channel_id),
     ) if channel_id else None
     if not row:
         return {
@@ -2122,6 +2196,7 @@ def watchdog_policy_for_router(router_id: str) -> dict[str, Any]:
         return {"enabled": False, "reason": "channel_not_bound", **WATCHDOG_POLICY_DEFAULTS}
     policy = get_channel_policy(str(channel["internet_channel_id"]))
     effective_enabled = bool(policy.get("enabled") and policy.get("mode") in {"dry_run", "active"})
+    stale_command = stale_running_command_for_router(router_id)
     return {
         **policy,
         "enabled": effective_enabled,
@@ -2130,6 +2205,10 @@ def watchdog_policy_for_router(router_id: str) -> dict[str, Any]:
         "internet_channel_id": str(channel["internet_channel_id"]),
         "assigned_vpn_config_id": str(channel["assigned_vpn_config_id"] or ""),
         "assigned_config_version": channel.get("assigned_config_version"),
+        "stale_running_command_id": str(stale_command.get("id")) if stale_command else "",
+        "stale_running_command_age_seconds": int(stale_command.get("age_seconds") or 0) if stale_command else 0,
+        "command_runner_restart_after_seconds": ROUTER_COMMAND_RUNNING_TIMEOUT_SECONDS,
+        "apply_timeout_seconds": ROUTER_COMMAND_APPLY_TIMEOUT_SECONDS,
         "reason": "enabled" if effective_enabled else "policy_disabled",
     }
 
@@ -2151,6 +2230,10 @@ def watchdog_policy_text(policy: dict[str, Any]) -> str:
         "MIN_DEVICES_DOWN": policy.get("min_devices_down") or 1,
         "INTERNET_CHANNEL_ID": policy.get("internet_channel_id") or "",
         "ASSIGNED_CONFIG_VERSION": policy.get("assigned_config_version") or "",
+        "STALE_RUNNING_COMMAND_ID": policy.get("stale_running_command_id") or "",
+        "STALE_RUNNING_COMMAND_AGE_SECONDS": policy.get("stale_running_command_age_seconds") or 0,
+        "COMMAND_RUNNER_RESTART_AFTER_SECONDS": policy.get("command_runner_restart_after_seconds") or ROUTER_COMMAND_RUNNING_TIMEOUT_SECONDS,
+        "APPLY_TIMEOUT_SECONDS": policy.get("apply_timeout_seconds") or ROUTER_COMMAND_APPLY_TIMEOUT_SECONDS,
         "REASON": policy.get("reason") or "unknown",
     }
     return "\n".join(f"{key}={value}" for key, value in fields.items()) + "\n"
@@ -2308,6 +2391,8 @@ def evaluate_auto_refresh_decision(incident: dict[str, Any], options: dict[str, 
     router_id = str(router_id or context.get("router_id") or "")
     context["router_id"] = router_id
     context["vpn_config_id"] = selected_profile_id
+    if router_id:
+        expire_stale_router_commands(router_id)
     down_count = active_devices_down_count(channel_id, incident_type) if channel_id else 0
     scope_key = automation_scope_key(router_id, channel_id, selected_profile_id)
     dry_attempt_state = decision_attempt_state(policy, channel_id, options) if channel_id else {"attempts_used": 0, "attempts_remaining": 0, "cooldown_active": False, "attempt_limit_active": False}
@@ -2350,6 +2435,12 @@ def evaluate_auto_refresh_decision(incident: dict[str, Any], options: dict[str, 
                 provider_gate_reasons.append("auto_refresh_not_allowed")
             if not allowlist["matched"]:
                 provider_gate_reasons.append("blocked_by_allowlist")
+            if not context.get("agent_token_hash"):
+                provider_gate_reasons.append("vpn_agent_down")
+            elif not router_command_runner_recent(context):
+                provider_gate_reasons.append("command_runner_not_polling")
+            elif count_router_commands_in_progress(router_id) > 0:
+                provider_gate_reasons.append("command_queue_dirty")
             if active_counter_state["cooldown_active"]:
                 provider_gate_reasons.append("blocked_by_cooldown")
             if active_counter_state["attempt_limit_active"]:
@@ -4001,8 +4092,10 @@ def router_next_command(request: Request) -> PlainTextResponse:
     router_id = request.query_params.get("router_id")
     token = router_token_from_request(request)
     router = require_router_auth(router_id, token)
+    expire_stale_router_commands(str(router_id))
     with get_conn() as conn:
         with conn.cursor() as cur:
+            cur.execute("update routers set last_seen_at = now(), command_runner_last_seen_at = now(), updated_at = now() where id = %s", (router_id,))
             cur.execute(
                 "select * from commands where router_id = %s and status = 'queued' and command_type = any(%s) "
                 "order by created_at asc limit 1 for update skip locked",
@@ -4010,7 +4103,6 @@ def router_next_command(request: Request) -> PlainTextResponse:
             )
             command = cur.fetchone()
             if not command:
-                cur.execute("update routers set last_seen_at = now(), updated_at = now() where id = %s", (router_id,))
                 conn.commit()
                 return PlainTextResponse("COMMAND=none\n", media_type="text/plain")
             cur.execute("update commands set status = 'running', picked_up_at = now(), started_at = coalesce(started_at, now()), updated_at = now() where id = %s", (command["id"],))

@@ -8,6 +8,7 @@ CONFIG_FILE="${VPN_AGENT_CONFIG:-/etc/vpn-agent/config}"
 
 API_BASE="${API_BASE%/}"
 POLL_INTERVAL="${POLL_INTERVAL:-8}"
+APPLY_TIMEOUT_SECONDS="${APPLY_TIMEOUT_SECONDS:-180}"
 STATE_FILE="${VPN_AGENT_STATE_FILE:-/tmp/vpn-agent.state}"
 
 save_poll_state() {
@@ -71,6 +72,41 @@ mixed_proxy_port=${MIXED_PROXY_PORT:-2080}"
   printf 'status=%s\n' "$status_value"
 }
 
+run_apply_command() {
+  command_file="$1"
+  seconds="$APPLY_TIMEOUT_SECONDS"
+  case "$seconds" in ''|*[!0-9]*) seconds=180 ;; esac
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" /usr/bin/vpn-agent-apply "$command_file"
+    return $?
+  fi
+  rc_file="/tmp/vpn-agent-apply-rc.$$"
+  rm -f "$rc_file"
+  (
+    /usr/bin/vpn-agent-apply "$command_file"
+    printf '%s\n' "$?" > "$rc_file" 2>/dev/null || true
+  ) &
+  pid="$!"
+  elapsed=0
+  while [ ! -f "$rc_file" ]; do
+    if [ "$elapsed" -ge "$seconds" ]; then
+      kill "$pid" >/dev/null 2>&1 || true
+      sleep 2
+      kill -9 "$pid" >/dev/null 2>&1 || true
+      wait "$pid" >/dev/null 2>&1 || true
+      rm -f "$rc_file"
+      return 124
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  rc=1
+  read -r rc < "$rc_file" 2>/dev/null || rc=1
+  rm -f "$rc_file"
+  wait "$pid" >/dev/null 2>&1 || true
+  return "$rc"
+}
+
 run_once() {
   tmp="$(mktemp /tmp/vpn-agent-command.XXXXXX 2>/dev/null || printf '/tmp/vpn-agent-command.%s' "$$")"
   : > "$tmp"
@@ -103,7 +139,17 @@ run_once() {
       ;;
     initial_provision_podkop_profile|apply_connection_url|apply_connection_url_test_force_failure)
       save_poll_state "command_received"
-      /usr/bin/vpn-agent-apply "$tmp"
+      run_apply_command "$tmp"
+      rc="$?"
+      if [ "$rc" -eq 124 ]; then
+        save_poll_state "apply_timeout"
+        api_post "router_id=${ROUTER_ID}
+command_id=${command_id}
+status=failed
+event=router_apply_failed
+health_status=command_timeout
+error_message=apply_timeout"
+      fi
       ;;
     *)
       save_poll_state "command_rejected"

@@ -13,6 +13,7 @@ fi
 CONFIG_PODKOP_URL_FIELD="${PODKOP_URL_FIELD:-podkop.main.proxy_string}"
 CONFIG_MIXED_PROXY_PORT="${MIXED_PROXY_PORT:-2080}"
 RAW_URL_RETENTION_DAYS="${RAW_URL_RETENTION_DAYS:-7}"
+PODKOP_RESTART_TIMEOUT_SECONDS="${PODKOP_RESTART_TIMEOUT_SECONDS:-45}"
 
 parse_command_value() {
   key="$1"
@@ -81,6 +82,21 @@ status=${status}
 event=${event}
 config_version=${CONFIG_VERSION:-}
 ${extra}"
+}
+
+run_with_timeout() {
+  seconds="$1"
+  shift
+  case "$seconds" in ''|*[!0-9]*) seconds=45 ;; esac
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@"
+    return $?
+  fi
+  "$@"
+}
+
+restart_podkop_service() {
+  run_with_timeout "$PODKOP_RESTART_TIMEOUT_SECONDS" service podkop restart >/dev/null 2>&1
 }
 
 if [ -z "${COMMAND_ID:-}" ]; then
@@ -199,7 +215,8 @@ uci commit podkop || {
 error_message=uci_commit_failed"
   exit 1
 }
-service podkop restart >/dev/null 2>&1 || true
+RESTART_OK=1
+restart_podkop_service || RESTART_OK=0
 sleep 8
 
 HEALTH_OUT="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
@@ -229,11 +246,14 @@ fi
 
 FAIL_EVENT="router_apply_failed"
 [ "${INITIAL_PROVISION:-0}" = "1" ] && FAIL_EVENT="router_initial_provision_failed"
+RESTART_ERROR=""
+[ "$RESTART_OK" = "1" ] || RESTART_ERROR="error_message=podkop_restart_timeout"
 post_result "failed" "$FAIL_EVENT" "backup_path=${BACKUP_DIR}
 health_status=${HEALTH_STATUS}
 direct_ip=${DIRECT_IP}
 proxy_ip=${PROXY_IP}
-sing_box_status=${SING_BOX_STATUS}"
+sing_box_status=${SING_BOX_STATUS}
+${RESTART_ERROR}"
 if [ "${ROLLBACK_ON_FAIL:-1}" != "1" ]; then
   printf 'status=failed\nbackup_path=%s\nhealth_status=%s\n' "$BACKUP_DIR" "$HEALTH_STATUS"
   exit 1
@@ -242,7 +262,8 @@ post_result "running" "router_rollback_started" "backup_path=${BACKUP_DIR}
 health_status=${HEALTH_STATUS}"
 cp "$BACKUP_DIR/podkop.before" /etc/config/podkop
 uci commit podkop >/dev/null 2>&1 || true
-service podkop restart >/dev/null 2>&1 || true
+ROLLBACK_RESTART_OK=1
+restart_podkop_service || ROLLBACK_RESTART_OK=0
 sleep 6
 
 ROLLBACK_HEALTH_OUT="$(/usr/bin/vpn-agent-healthcheck 2>/dev/null || true)"
@@ -263,10 +284,13 @@ sing_box_status=${ROLLBACK_SING_BOX_STATUS}"
 fi
 
 printf 'rollback_failed\n' > /etc/vpn-agent/last_apply_status
+ROLLBACK_RESTART_ERROR=""
+[ "$ROLLBACK_RESTART_OK" = "1" ] || ROLLBACK_RESTART_ERROR="error_message=podkop_rollback_restart_timeout"
 post_result "rollback_failed" "router_rollback_failed" "backup_path=${BACKUP_DIR}
 health_status=${ROLLBACK_STATUS}
 direct_ip=${ROLLBACK_DIRECT_IP}
 proxy_ip=${ROLLBACK_PROXY_IP}
-sing_box_status=${ROLLBACK_SING_BOX_STATUS}"
+sing_box_status=${ROLLBACK_SING_BOX_STATUS}
+${ROLLBACK_RESTART_ERROR}"
 printf 'status=rollback_failed\nbackup_path=%s\nhealth_status=%s\n' "$BACKUP_DIR" "$ROLLBACK_STATUS"
 exit 2
